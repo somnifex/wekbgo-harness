@@ -8,7 +8,7 @@ WeKBGo-Harness 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-ha
 
 ## 功能
 
-**0.5.0 待发布**　可按[源码构建](#源码构建)生成本地包，或使用本地归档 `dist/wekbgo-harness/0.5.0/`。已发布版本见[发行页面](https://github.com/somnifex/wekbgo-harness/releases)。
+**[0.5.0 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.5.0)**　[下载 Windows x64 插件](https://github.com/somnifex/wekbgo-harness/releases/download/v0.5.0/wekbgo-harness-0.5.0.tgz) · [PDF 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.5.0/wekbgo-harness-user-guide-0.5.0.pdf) · [离线 HTML 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.5.0/wekbgo-harness-user-guide-0.5.0.html) · [SHA256SUMS](https://github.com/somnifex/wekbgo-harness/releases/download/v0.5.0/SHA256SUMS)
 
 - **多库管理**　从侧栏或设置页管理本地目录，支持收藏、置顶和最近访问排序。各库独立保存索引和任务记录，切换管理库不影响对话选库或后台任务。
 - **按对话选库**　默认不选，可单选或跨库查找。结果标注来源，写入时只操作指定的库。

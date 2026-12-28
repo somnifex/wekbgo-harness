@@ -2,7 +2,9 @@
 
 [插件首页](README.md) · [发布指南](docs/harness/release.md) · [服务端历史](#wekbgo-服务端)
 
-## WeKBGo-Harness 0.5.0（待发布）
+## WeKBGo-Harness 0.5.0（2026-12-29）
+
+[下载发行版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.5.0) · [升级与回退](docs/harness/user-guide.md#如何升级和回退) · [验证记录](docs/harness/README.md)
 
 - 本地 PDF 按页保存断点。区分已索引、空白和待复核页，支持单页识别、继续处理和整件重做。修复长扫描件超时、大清单进度保存及少量短文无法建立本地索引的问题。
 - 后台解析与查询、目录和任务记录分开调度。两种检索均检查命中版本，提升连续短语优先级。库外变更可在任务页更新索引。

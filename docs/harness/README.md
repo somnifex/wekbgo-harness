@@ -4,7 +4,7 @@
 
 ## 交付范围
 
-2026-12-28 在 Windows x64 和 DeepSeek Harness 0.4.0-rc.1 上完成隔离安装验收。已覆盖的本地操作中没有遗留可复现的 P0 数据损坏、越权或 P1 核心流程阻断。0.5.0 为待发布候选，归档于 `dist/wekbgo-harness/0.5.0/`。升级与回退见[备份说明](user-guide.md#如何升级和回退)。
+2026-12-28 在 Windows x64 和 DeepSeek Harness 0.4.0-rc.1 上完成隔离安装验收。已覆盖的本地操作中没有遗留可复现的 P0 数据损坏、越权或 P1 核心流程阻断。[0.5.0 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.5.0) 于 2026-12-29 发布，归档于 `dist/wekbgo-harness/0.5.0/`。升级与回退见[备份说明](user-guide.md#如何升级和回退)。
 
 | 附件 | 字节数 | SHA-256 |
 | --- | ---: | --- |
