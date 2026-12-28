@@ -3,13 +3,9 @@
 /dist/
 /dist-ssr/
 /package.json.md5
-*.tsbuildinfo
 *.local
 
-# 测试报告与浏览器录制
-/coverage/
-/playwright-report/
-/test-results/
+# Cypress 录制
 /cypress/videos/
 /cypress/screenshots/
 
@@ -21,8 +17,6 @@ pnpm-debug.log*
 lerna-debug.log*
 
 # 前端编辑器设置
-/.vscode/*
-!/.vscode/extensions.json
 *.suo
 *.ntvs*
 *.njsproj

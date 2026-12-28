@@ -6,11 +6,13 @@
 
 | 任务 | 参考资料 |
 | --- | --- |
-| 首次使用 | [安装插件并保存第一条笔记](../README.md#快速开始) · [安装离线组件](../plugins/wekbgo-harness/components/README.md) |
+| 首次使用 | [安装插件并检索资料](../README.md#快速开始) · [安装离线组件](../plugins/wekbgo-harness/components/README.md) |
+| 管理与选库 | [添加本地目录](../plugins/wekbgo-harness/README.md#管理本地目录) · [在对话中选择一个或多个知识库](../plugins/wekbgo-harness/README.md#在对话中使用资料) |
 | 导入原件 | [导入、取消与恢复任务](../plugins/wekbgo-harness/README.md#导入与任务) · [文档解析与 MinerU](../plugins/wekbgo-harness/README.md#文档解析) |
 | 检索资料 | [选择向量模型、重建与回退](../plugins/wekbgo-harness/README.md#向量检索) · [会话工具](../plugins/wekbgo-harness/README.md#会话工具) |
 | 保护数据 | [备份与外部服务](../README.md#数据与隐私) · [模型来源](../plugins/wekbgo-harness/README.md#模型来源) |
-| 开发与发布 | [构建与测试](../CONTRIBUTING.md#插件开发) · [验证记录](harness/README.md) · [性能数据](harness/benchmark.csv) · [发布指南](harness/release.md) |
+| 开发与发布 | [构建与测试](../CONTRIBUTING.md#插件开发) · [当前版本验证与摘要](harness/README.md) · [发布与回退](harness/release.md) |
+| 历史数据 | [0.1.0 测试与检索基准](harness/verification-0.1.0.md) · [原始耗时数据](harness/benchmark.csv) |
 
 ## WeKBGo 服务端
 

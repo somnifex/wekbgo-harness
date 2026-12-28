@@ -28,7 +28,7 @@
 /models/
 /packages/protoc-*.zip
 
-# 原生程序与构建输出。插件包的规则见插件目录内的 .gitignore
+# 原生程序与构建输出
 /wekbgo
 /wekbgo.exe
 /wekbgo-harness
@@ -37,11 +37,17 @@
 /server.exe
 /bin/
 /build/
-/dist/
 /docreader/bin/
 /api.html
+
+# 按版本整理的本地发布附件和校验清单
+/dist/
+
+# JavaScript 依赖与工具缓存
 node_modules/
 .npm/
+.pnpm-store/
+*.tsbuildinfo
 
 # 测试、覆盖率和性能分析
 *.test
@@ -49,7 +55,9 @@ node_modules/
 *.pprof
 /coverage.out
 /coverage.html
-/coverage/
+coverage/
+playwright-report/
+test-results/
 /.resource-check/
 .coverage
 .coverage.*
@@ -59,8 +67,7 @@ htmlcov/
 .venv/
 .venv_proto/
 __pycache__/
-*.pyc
-*.pyo
+*.py[co]
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
@@ -78,8 +85,8 @@ temp/
 
 # 编辑器、开发工具和系统文件
 .idea/
-.vscode/*
-!.vscode/extensions.json
+**/.vscode/*
+!**/.vscode/extensions.json
 .cursor/
 .claude/
 .codex/

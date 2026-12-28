@@ -8,21 +8,32 @@ test('配置页按模式展示字段，保留草稿并检查修改版本', async
   let entry, render, i = 0
   const state = []
   const react = {
+    useEffect() {},
+    useRef: () => ({}),
     createElement: (type, props, ...children) => ({ type, props, children }),
     useState(initial) {
       const slot = i++
       if (!(slot in state)) state[slot] = initial
-      return [state[slot], next => { state[slot] = next }]
+      return [state[slot], next => { state[slot] = typeof next === 'function' ? next(state[slot]) : next }]
     },
   }
   runInNewContext(readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'), {
     window: { __ModuleLoader__: { load: value => { entry = value } }, confirm: () => true },
   })
   assert.equal(entry.id, 'wekbgo-harness')
+  const slots = new Map()
   entry.factory(() => react).apply({ slots: {
     inject: (_, cb) => cb(),
-    register(meta, cb) { assert.equal(meta.key, 'wekbgo-harness#wekbgo-harness'); render = cb },
+    register(meta, cb) {
+      slots.set(meta.name, meta)
+      if (meta.name === 'plugins.row.config') {
+        assert.equal(meta.key, 'wekbgo-harness#wekbgo-harness')
+        render = cb
+      }
+    },
   } })
+  assert.equal(slots.get('sidebar.panellist').id, slots.get('main').key)
+  assert.equal(slots.get('conversation.input.left').inject('chat-A').sessionId, 'chat-A')
   const form = {
     state: { value: defaults, status: 'ready', revision: 2, writable: true },
     async mutate(ops, revision) {

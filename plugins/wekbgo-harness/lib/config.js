@@ -3,8 +3,8 @@ import { modelFiles } from './model.js'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
-import { access, stat, constants } from 'node:fs/promises'
-import { isAbsolute, join, normalize, dirname } from 'node:path'
+import { access, stat, constants, realpath } from 'node:fs/promises'
+import { isAbsolute, join, normalize, dirname, relative, sep } from 'node:path'
 
 export const defaults = {
   configVersion: 1, outputBudget: 131072, root: '~/Knowledge', parser: 'auto', keepImages: true, keepTables: true, parseAll: false, parseBudget: 32,
@@ -24,10 +24,16 @@ export const choices = {
 }
 
 export function configSchema(Schema) {
-  return Schema.object(Object.fromEntries(Object.entries(defaults).map(([field, value]) => {
+  // 名录仅供界面使用，不参与运行时比对，收藏和置顶不会中止任务。
+  const fields = Object.fromEntries(Object.entries(defaults).map(([field, value]) => {
     const schema = choices[field] ? Schema.union(choices[field]) : Schema[typeof value]()
     return [field, schema.default(value).volatile()]
-  })))
+  }))
+  fields.libraries = Schema.array(Schema.object({
+    root: Schema.string().required(), name: Schema.string().required(), description: Schema.string(),
+    favorite: Schema.boolean(), pinned: Schema.boolean(), opened: Schema.number(),
+  })).default([]).volatile()
+  return Schema.object(fields)
 }
 
 const cloud = 'https://mineru.net/api/v4'
@@ -70,6 +76,28 @@ export function libraryRoot(value) {
   const root = value.startsWith('~/') ? join(homedir(), value.slice(2)) : value
   if (!isAbsolute(root) || root.includes('\0')) throw new Error('请选择知识库目录')
   return normalize(root)
+}
+
+// 新目录可能尚未建立，先解析已存在的父目录，防止通过目录别名重复登记。
+async function canonical(root) {
+  let parent = root
+  for (;;) {
+    try { return join(await realpath(parent), relative(parent, root)) }
+    catch (error) {
+      if (error.code !== 'ENOENT' || parent === dirname(parent)) throw error
+      parent = dirname(parent)
+    }
+  }
+}
+
+export async function checkOverlap(root, roots) {
+  const path = await canonical(root)
+  const inside = diff => !isAbsolute(diff) && diff !== '..' && !diff.startsWith('..' + sep)
+  for (const other of roots) {
+    const target = await canonical(libraryRoot(other))
+    if (!relative(path, target)) return '该目录已登记为知识库'
+    if (inside(relative(path, target)) || inside(relative(target, path))) return '知识库目录不能互相包含'
+  }
 }
 
 // 只检查宿主可访问的目录，用户确认并保存之前不创建文件夹。

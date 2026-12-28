@@ -38,7 +38,8 @@ async function boot(mode) {
   const anchor = pathToFileURL(join(dirname(process.execPath), 'resources/app.asar/dsh/node_modules/@deepseek-ai')).href
   const { runProfile } = await import(anchor + '/dsh/lib/profile-boot.js')
   const { loadLayeredEnv } = await import(anchor + '/dsh-app-boot/lib/index.js')
-  const { ctx } = await runProfile({ profile: 'smoke', args: [], patchFiles: [], environment: loadLayeredEnv('dsh') })
+  const args = mode === 'chat' ? ['--no-open', '--host', '127.0.0.1', '--port', '0'] : []
+  const { ctx } = await runProfile({ profile: 'smoke', args, patchFiles: [], environment: loadLayeredEnv('dsh') })
   try {
     const tools = ctx.get('tools')
     const names = ['kb_search', 'kb_list', 'kb_save', 'kb_update', 'kb_read', 'kb_inspect', 'kb_import', 'kb_reindex']
@@ -50,6 +51,70 @@ async function boot(mode) {
       else assert.ok(skill?.content.length > 100, name)
     }
     if (mode === 'disabled') return
+    if (mode === 'chat') {
+      const handler = ctx.get('connection').createSharedFetchHandler('/api')
+      const sessionId = 'session-' + crypto.randomUUID()
+      const request = (ids, kind = 'owner') => handler.fetch(new Request('http://localhost/api/wekbgo-harness', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ op: 'selection', args: { sessionId, ids } }),
+      }), { principal: { kind } })
+      const select = async ids => (await request(ids)).json()
+      assert.equal((await request([], 'guest')).status, 403)
+      const before = await select()
+      assert.deepEqual(before.ids, [])
+      const ids = [before.libraries[0].id]
+      assert.match((await select(ids)).error, /有效会话/)
+      // 使用宿主的真实首轮调度；只有模型输出由本地适配器提供。
+      const { LlmAdapter, createUserMessage } = await import(anchor + '/dsh-llm/lib/index.js')
+      const provider = 'wekbgo-test', model = 'offline-chat'
+      const turns = []
+      class ChatAdapter extends LlmAdapter {
+        async resolveModel() { return { provider, id: model, name: model, inputModalities: ['text'] } }
+        async listModels() { return [await this.resolveModel()] }
+        async *stream(options) {
+          const first = turns.length === 0
+          turns.push(options.messages)
+          const block = first ? { type: 'tool-call', id: 'test-list', name: 'kb_list', arguments: '{}' } : { type: 'text', text: '完成' }
+          yield { type: 'block-start', index: 0, blockType: block.type }
+          if (first) yield { type: 'tool-call-delta', index: 0, id: block.id, name: block.name, argumentsDelta: block.arguments }
+          else yield { type: 'text-delta', index: 0, text: block.text }
+          yield { type: 'block-end', index: 0, block }
+          yield { type: 'usage', usage: { inputTokens: 35, outputTokens: 24 } }
+          yield { type: 'finish', reason: { kind: first ? 'tool-calls' : 'stop' } }
+        }
+      }
+      const unregister = ctx.get('llm').registerAdapter([provider], new ChatAdapter())
+      const create = async id => {
+        const { agent } = await ctx.get('agents').create({ sessionId: id, meta: { cwd: process.cwd() },
+          agentOptions: { provider, model } })
+        await agent.whenIdle()
+        return agent
+      }
+      const agent = await create(sessionId)
+      const other = await create('session-' + crypto.randomUUID())
+      assert.equal(tools.getRegistration('kb_list', agent), undefined)
+      await select(ids)
+      await agent.runMaintenance(async () => assert.match((await select([])).error, /当前对话/))
+      const tool = tools.getRegistration('kb_list', agent)
+      assert.ok(tool)
+      assert.equal(tools.getRegistration('kb_list', other), undefined)
+      const list = () => tool.execute({}, { agent, signal: AbortSignal.timeout(10000) })
+      assert.equal(JSON.parse(await list()).library, ids[0])
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: '列出所选库的资料' }], source: { kind: 'user' } }))
+      await agent.whenIdle()
+      unregister()
+      assert.equal(agent.session.id, sessionId)
+      assert.ok(turns.length >= 2, '未完成首条消息的工具调用：' + turns.length)
+      assert.ok(JSON.stringify(turns[0]).includes(ids[0]), '未传递知识库编号')
+      const result = turns.flat().find(message => message.role === 'tool')
+      assert.ok(JSON.stringify(result?.content || []).includes(ids[0]), '工具未返回所选库')
+      await select([])
+      assert.equal(tools.getRegistration('kb_list', agent), undefined)
+      await assert.rejects(list(), /未选择/)
+      await select(ids)
+      assert.ok(tools.getRegistration('kb_list', agent))
+      return
+    }
     if (mode === 'rollback') {
       // 只在隔离档案的测试进程内让写入后的首次重载失败，交由真实配置编辑器回滚。
       const editor = ctx.get('configEditor'), settings = ctx.get('settings')
@@ -183,6 +248,8 @@ try {
     writeFileSync(patch, '- id: wekbgo-harness\n  config:\n    root: ' + JSON.stringify(join(dir, 'web-vault')) + '\n')
     if (process.env.WEKBGO_PYTHON) env.WEKBGO_PYTHON = process.env.WEKBGO_PYTHON
     if (process.env.WEKBGO_TEST_MINERU_PDF && process.env.MINERU_MODEL_BASE_DIR) env.MINERU_MODEL_BASE_DIR = process.env.MINERU_MODEL_BASE_DIR
+    launch('chat')
+    console.log('真实 Web 会话隔离、首条消息离线工具调度、忙时改选拒绝及清空撤权通过')
     const web = spawn(join(host, 'DeepSeek Harness.exe'), [
       '--expose-internals', cliPath, '--profile', 'smoke', '--no-open', '--host', '127.0.0.1', '--port', '0',
     ], { cwd: dir, env, windowsHide: true })

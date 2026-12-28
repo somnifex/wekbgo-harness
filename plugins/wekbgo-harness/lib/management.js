@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { checkLayoutService } from './worker.js'
 import { probeVision } from './vision.js'
 import { check } from './tools.js'
-import { checkRoot, routeNames, validateSettings } from './config.js'
+import { checkOverlap, checkRoot, routeNames, validateSettings } from './config.js'
 import { createJobs, estimate, usesVision } from './jobs.js'
 
 // 只写入当前配置档案下本插件创建的引用，已有的外部引用由其所有者管理。
@@ -43,7 +43,7 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
   const instance = randomUUID()
   const historyKey = createHash('sha256').update('suggestions-v1').digest('hex')
   let pendingLayout, pendingMove, pendingRequest, pendingSuggestions, upload
-  const status = async () => ({ ...await jobs.status(), instance })
+  const status = async () => ({ ...await jobs.status(), instance, root: config.root })
   const reply = data => Response.json(data, { headers: { 'Cache-Control': 'no-store' } })
   return {
     path: '/api/wekbgo-harness', methods: ['POST'], requestBody: 'buffered',
@@ -51,6 +51,7 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
       if (request.headers.get('content-type') !== 'application/json') return new Response(null, { status: 415 })
       try {
         const { op, args = {}, session, consent } = await request.json()
+        if (op === 'selection' && host.selection) return reply(await host.selection(args))
         if (op === 'status') return reply(await status())
         if (op === 'credential') {
           try {
@@ -91,7 +92,11 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
           }
         }
         if (op === 'checkRoot') {
-          try { return reply({ root: await checkRoot(args.root) }) }
+          try {
+            const root = await checkRoot(args.root)
+            const error = await checkOverlap(root, args.others || [])
+            return reply(error ? { error } : { root })
+          }
           catch { return reply({ error: '请选择可读写的知识库目录' }) }
         }
         if (session !== instance) return reply({ error: '设置已更改，请重新打开' })

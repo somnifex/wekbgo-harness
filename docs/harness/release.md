@@ -4,50 +4,57 @@
 
 ## 版本与附件
 
-插件版本取自 [package.json](../../plugins/wekbgo-harness/package.json)。仓库根目录的 `VERSION`、前端版本和 Swagger 契约属于独立服务端。插件发布时单独维护插件版本及对应的安装示例。
+插件版本以 [package.json](../../plugins/wekbgo-harness/package.json) 为准。根目录 `VERSION`、前端版本和 Swagger 契约属于独立服务端，不随插件升级。**0.2.0** 的目标平台为 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。本版仅发布主包和校验清单。
 
-当前候选版本为 **0.1.0**，验证平台为 Windows x64，宿主为 DeepSeek Harness 0.4.0-rc.1。以下文件位于 `plugins/wekbgo-harness/`，通过发行页附件分发，不纳入 Git。
+发布附件在仓库根目录按 `dist/wekbgo-harness/<版本号>/` 存放，不纳入 Git。每个版本的目录独立，不能用旧版的 `SHA256SUMS` 校验新包。
 
 | 附件 | 内容 |
 | --- | --- |
-| `wekbgo-harness-0.1.0.tgz` | DSH 插件、原生程序、两份技能、中文 BGE 模型及许可 |
-| `wekbgo-components-win-x64-cp312.zip` | 可选的文档、OCR、向量依赖，适用于 DSH 桌面版 CPython 3.12 |
-| `SHA256SUMS` | 同次发布的附件摘要，文件名与下载件一致 |
+| `wekbgo-harness-0.2.0.tgz` | DSH 插件、原生程序、两份技能、中文 BGE 模型及许可 |
+| `wekbgo-components-win-x64-cp312.zip` | 可选的本地文档、OCR 和向量依赖，适用于 DSH 桌面版 CPython 3.12 |
+| `SHA256SUMS` | 当前目录待分发附件的 SHA-256 摘要 |
 
 ## 构建与验证
 
-1. 从待发布源码开始，按[插件开发](../../CONTRIBUTING.md#插件开发)运行 Go 与 Node 测试。确认发布版本、目标架构、DSH 兼容范围及[变更说明](../../CHANGELOG.md)。
-2. 在仓库根目录打开 PowerShell，运行以下命令。`npm pack` 在当前系统上编译原生程序，并将模型及许可复制到插件目录。已有同名归档时应先保留已发布版本。
+1. 依据[插件开发](../../CONTRIBUTING.md#插件开发)准备依赖、运行 Go 短测、静态检查和 Node 测试。核对插件版本、安装示例、兼容范围和[更新日志](../../CHANGELOG.md)。
+2. 从仓库根目录执行以下命令。构建会编译原生程序并校验模型。测试使用独立的临时配置，不要使用个人知识库。
 
 ~~~powershell
 Set-Location plugins/wekbgo-harness
 npm pack
-node test/install-smoke.mjs
+node test/install-smoke.mjs --web
 ~~~
 
-3. 安装测试会使用独立 DSH 配置。具备 Chrome 和 playwright-core 时，运行 `node test/install-smoke.mjs --web`，核对导入、取消、检索、重建及换库。资源和解析专项测试见[复现命令](README.md#复现)。
-4. 如需分发组件，按[离线组件说明](../../plugins/wekbgo-harness/components/README.md#生成离线包)下载锁定依赖。压缩包顶层应直接包含 `install.cmd`、`install.py`、`README.md`、三个依赖清单与 `wheels/`。在隔离环境离线安装并检查各组功能。
-5. 用 `tar -tf` 检查主包，核对原生程序摘要、模型清单、许可和技能。用 `tar -tf` 查看组件目录结构，逐项核对 wheel 与依赖清单中的 SHA-256。排除配置、原件、测试目录、日志及凭据。
+3. 完整检查需要 Windows、已安装的 DSH 桌面版、Chrome 和 `playwright-core`。不带 `--web` 只能覆盖基础安装流程，不能替代会话选库和浏览器验收。其余测试见[专项回归](README.md#复现)。
+4. 如需发布组件，按[组件说明](../../plugins/wekbgo-harness/components/README.md#生成离线包)准备压缩包。在隔离环境验证安装。组件未更改时可复用已核验的归档。
+5. 用 `tar -tf` 检查两个包。主包须包含模型清单、技能、各项许可及原生程序摘要，不应包含本地配置、测试资料、日志或凭据。组件包顶层包含 `install.cmd`、`install.py`、`README.md`、三个依赖清单与 `wheels/`。逐一核对 wheel 和清单摘要。
 
 ## 许可与校验
 
-- 主包保留 [MITNC-1.0](../../LICENSE)、[WeKnora 许可及第三方声明](../../LICENSE-WeKnora) 和模型许可。MITNC-1.0 包含特定主体和用途限制。
-- 组件包包含 PyMuPDF 1.28.2，分发前需核对 AGPL 义务或商业授权，以及其他依赖的分发条件。若仅发布主包，校验清单只列主包，并同步调整下载说明。
+- 主包保留 [MITNC-1.0](../../LICENSE)、[WeKnora 许可及第三方声明](../../LICENSE-WeKnora)、[Lucide 许可](../../plugins/wekbgo-harness/lib/LUCIDE-LICENSE.txt)和模型许可。MITNC-1.0 包含特定主体和用途限制。
+- 组件包含 PyMuPDF 1.28.2。公开分发前核对 AGPL 义务或商业授权及其他依赖的分发条件。默认仅发布主包；通过许可检查后方可将组件加入下方 `$files`，并同步下载说明和验证记录。
 
-确认最终附件后，在插件目录运行以下命令。文件内容或文件名变动后需重新校验，并同步[验证记录](README.md#交付范围)中的字节数和摘要。
+确认附件后在插件目录执行。目标版本目录已存在时停止，避免覆盖历史归档。重新构建同一候选版本时，先将旧候选包及其摘要单独归档。
 
 ~~~powershell
+$ErrorActionPreference = 'Stop'
 $pkg = Get-Content -Raw package.json | ConvertFrom-Json
-$files = @("$($pkg.name)-$($pkg.version).tgz", 'wekbgo-components-win-x64-cp312.zip')
+$out = Join-Path $PWD "../../dist/wekbgo-harness/$($pkg.version)"
+$files = @("$($pkg.name)-$($pkg.version).tgz")
+if (Test-Path -LiteralPath $out) { throw "目录已存在：$out" }
 $lines = foreach ($file in $files) {
-    $hash = Get-FileHash -LiteralPath $file -Algorithm SHA256 -ErrorAction Stop
+    $hash = Get-FileHash -LiteralPath $file -Algorithm SHA256
     "$($hash.Hash.ToLowerInvariant())  $file"
 }
-[IO.File]::WriteAllText((Join-Path $PWD 'SHA256SUMS'), ($lines -join "`n") + "`n", [Text.Encoding]::ASCII)
+New-Item -ItemType Directory -Path $out | Out-Null
+Copy-Item -LiteralPath $files -Destination $out
+[IO.File]::WriteAllLines((Join-Path $out 'SHA256SUMS'), [string[]]$lines, [Text.Encoding]::ASCII)
 ~~~
 
 ## 发布与回退
 
-核对 `git status --short --untracked-files=all` 与 `git diff --check`，特别检查新增源码、技能、安装脚本及测试是否齐全。记录实际验证的版本、已知限制和未测试的外部服务。发布时以对应源码版本和已验证附件为准，保留历史版本的下载件与摘要。
+- [ ] 从最终目录重新校验每个附件。核对[验证记录](README.md#交付范围)中的字节数、摘要、实际验证范围和已知限制。
+- [ ] 运行 `git status --short --untracked-files=all` 和 `git diff --check`。确认新增源码、技能、许可、测试和文档截图齐全，附件和临时目录没有进入 Git。
+- [ ] 正式发布时将更新日志中的“待发布”改为实际发布日期。发行说明列出兼容平台、升级步骤、已知限制及回退方法，只附上已通过检查的文件和对应的 `SHA256SUMS`。
 
-升级前停用插件，备份整个知识库和 DSH 配置。需要回退时停用当前插件，在独立目录恢复备份并用原版本核对笔记、原件和索引。只变更过向量模型时，可参照[索引回退](../../plugins/wekbgo-harness/README.md#向量检索)恢复上一代检索配置。
+升级前停用插件，备份 DSH 配置和每个知识库的完整目录。若需回退，先单独保存升级后新增的资料，再停用当前插件并在独立目录恢复升级前的配置和数据，使用旧版核对笔记、原件和索引。仅变更向量模型时可参照[索引回退](../../plugins/wekbgo-harness/README.md#向量检索)恢复上一代检索配置。

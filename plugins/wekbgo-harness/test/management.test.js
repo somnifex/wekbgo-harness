@@ -2,6 +2,18 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { defaults, environment, routeNames, validateSettings } from '../lib/config.js'
 import { registerManagement } from '../lib/management.js'
+import { checkOverlap } from '../lib/config.js'
+import { join } from 'node:path'
+
+test('多库拒绝同目录、父子目录，允许名称前缀相同的相邻目录', async () => {
+  const root = join(import.meta.dirname, '未创建')
+  const child = join(root, '内部')
+  assert.match(await checkOverlap(root, [root]), /已登记/)
+  assert.match(await checkOverlap(root, [child]), /互相包含/)
+  assert.match(await checkOverlap(child, [root]), /互相包含/)
+  assert.equal(await checkOverlap(root + '2', [root]), undefined)
+  if (process.platform === 'win32') assert.match(await checkOverlap(root, [root.toUpperCase()]), /已登记/)
+})
 import { visionImport } from '../lib/vision.js'
 
 test('按接入方式显示实际接收方，配置只保存引用', async () => {
@@ -30,7 +42,8 @@ test('管理页换库隔离、外发确认、任务取消和禁止修改原文',
   const post = async body => (await route.fetch(new Request('https://example.org' + route.path, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   }))).json()
-  const { instance: session } = await post({ op: 'status' })
+  const { instance: session, root } = await post({ op: 'status' })
+  assert.equal(root, config.root)
   assert.ok((await post({ op: 'kb_list', session: 'old' })).error)
   assert.ok((await post({ op: 'kb_save', session })).error)
   for (const op of ['kb_search', 'kb_reindex']) {

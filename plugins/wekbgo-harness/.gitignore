@@ -6,8 +6,9 @@
 /LICENSE
 /LICENSE-WeKnora
 
-# 仅作为发布附件分发
-/*.tgz
+# npm pack 及离线打包输出。最终附件按版本归入仓库根目录的 dist/。
+/wekbgo-harness-*.tgz
+/wekbgo-harness-*.tgz.sha256
 /wekbgo-components-*.zip
 /SHA256SUMS
 /components/wheels/
@@ -16,3 +17,4 @@
 /.test/
 /test/profile-*/
 /test/vault-*/
+/test/screenshots/
