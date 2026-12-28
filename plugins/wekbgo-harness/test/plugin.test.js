@@ -4,8 +4,38 @@ import { EventEmitter, getEventListeners } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { environment, defaults } from '../lib/config.js'
 import { check, permit, previewChange } from '../lib/tools.js'
-import { Worker } from '../lib/worker.js'
+import { Worker, nativeEnvironment, startupFailure } from '../lib/worker.js'
 import { visionImport } from '../lib/vision.js'
+
+test('Windows 启动异常保留有符号和无符号退出码，不输出底层路径', () => {
+  for (const code of [-1073741515, 0xC0000135]) assert.match(startupFailure('目录检查', code).message, /0xC0000135.*动态链接库/)
+  assert.match(startupFailure('知识库程序启动', 'EPERM').message, /EPERM.*拒绝执行/)
+  assert.match(startupFailure('知识库初始化', 'private-path').message, /UNKNOWN/)
+  assert.match(startupFailure('知识库初始化', 12).message, /索引/)
+  for (const [stderr, label] of [
+    ['Exception 0xc000001d 0x0', '0xc000001d'], ['panic: private-path', 'panic'],
+    ['fatal error: out of memory', '内存'], ['runtime: failed to create new OS thread (errno=8)', '系统错误 8'],
+    ['fatal error: unknown', 'fatal error'], ['', '未识别'],
+  ]) {
+    const msg = startupFailure('知识库初始化', 2, stderr + '\nprivate-path').message
+    assert.ok(msg.includes(label))
+    assert.doesNotMatch(msg, /private-path/)
+  }
+})
+
+test('Windows 兼容层仅注入到显式启用的原生进程环境', () => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+  const env = Object.freeze({ PATH: 'unchanged' })
+  try {
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    assert.equal(nativeEnvironment(env), env)
+    assert.equal(nativeEnvironment(env, false), env)
+    assert.deepEqual(nativeEnvironment(env, true), { PATH: 'unchanged', __COMPAT_LAYER: 'WIN8RTM' })
+    assert.equal(env.__COMPAT_LAYER, undefined)
+    Object.defineProperty(process, 'platform', { value: 'linux' })
+    assert.equal(nativeEnvironment(env, true), env)
+  } finally { Object.defineProperty(process, 'platform', platform) }
+})
 
 test('修改预览按当前版本读取，追加和恢复分别显示差异', async () => {
   const args = { path: '记录.md', mode: 'restore', version: 'old', expectedHash: 'latest' }
@@ -39,7 +69,11 @@ test('路径与未授权字段', () => {
 })
 
 test('本地配置忽略未选择的远程字段', async () => {
+  assert.equal(defaults.root, '~/WeKnowledge')
   const env = await environment({}, { ...defaults, mineruUrl: 'x', embeddingCredential: 'invalid' })
+  assert.equal(defaults.windowsCompatibility, false)
+  assert.equal(env.WEKBGO_WINDOWS_COMPATIBILITY, undefined)
+  assert.equal((await environment({}, { ...defaults, windowsCompatibility: true })).WEKBGO_WINDOWS_COMPATIBILITY, '1')
   assert.equal(env.WEKBGO_EMBEDDING_PROVIDER, 'local')
   assert.ok(!env.WEKBGO_MINERU_URL && !env.WEKBGO_EMBEDDING_KEY)
 })

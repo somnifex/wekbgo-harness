@@ -2,7 +2,7 @@
 import { registerHooks } from 'node:module'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { mkdtemp, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, rm, mkdir, writeFile } from 'node:fs/promises'
 import assert from 'node:assert/strict'
 import { startWorker } from '../lib/worker.js'
 import { defaults, environment } from '../lib/config.js'
@@ -37,6 +37,12 @@ const host = {
 try {
   // 关闭时未完成的分片需要由原生进程清理，下一次打开应能直接复用同一目录。
   const env = await environment({}, { ...defaults, root })
+  const bad = join(root, '.bad')
+  await mkdir(join(bad, '.wekbgo'), { recursive: true })
+  const file = join(bad, '.wekbgo', 'index.sqlite')
+  await writeFile(file, 'invalid sqlite database')
+  await assert.rejects(startWorker({ ...env, WEKBGO_ROOT: bad }), /知识库初始化失败（12）/)
+  await assert.rejects(startWorker({ ...env, WEKBGO_ROOT: file }), /知识库初始化失败（11）/)
   for (let n = 0; n < 3; n++) {
     const worker = await startWorker(env)
     try {

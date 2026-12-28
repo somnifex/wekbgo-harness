@@ -1,4 +1,4 @@
-# npm pack 生成的程序、模型及根目录许可副本
+# 构建生成的程序、模型、临时头文件及根目录许可副本
 /bin/
 /model/
 /.model-*/
@@ -18,3 +18,4 @@
 /test/profile-*/
 /test/vault-*/
 /test/screenshots/
+/test/user-mode-vault/

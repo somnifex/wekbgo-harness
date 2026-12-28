@@ -4,6 +4,73 @@ import { defaults, environment, routeNames, validateSettings } from '../lib/conf
 import { registerManagement } from '../lib/management.js'
 import { checkOverlap } from '../lib/config.js'
 import { join } from 'node:path'
+import { cp, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import pkg from '../package.json' with { type: 'json' }
+import { pathToFileURL } from 'node:url'
+
+test('旧配置里的凭据失效时保留原因，未知错误不透传', async () => {
+  let route, reason = '找不到所选凭据'
+  registerManagement({ connection: { fetch: { register: value => { route = value } } } }, defaults, async () => { throw new Error(reason) })
+  const status = async () => (await route.fetch(new Request('http://localhost' + route.path, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op: 'status' }),
+  }))).json()
+  assert.equal((await status()).error, reason)
+  reason = 'private-path'
+  assert.doesNotMatch((await status()).error, /private-path/)
+})
+
+test('目录检查在普通账号下由宿主完成，并保留 ACL 错误类别', async () => {
+  let route
+  registerManagement({ connection: { fetch: { register: value => { route = value } } } }, defaults, async () => {
+    throw Object.assign(new Error('denied'), { code: 'EACCES' })
+  })
+  const post = async (args, consent) => (await route.fetch(new Request('http://localhost' + route.path, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op: 'checkRoot', args, consent }),
+  }))).json()
+  const first = await post({ root: join(import.meta.dirname, 'user-mode-vault'), others: [] })
+  assert.ok(first.root)
+  if (process.platform === 'win32') {
+    const checked = await post({}, first.token)
+    assert.equal(checked.root, first.root)
+  }
+})
+
+test('未构建或校验失败的插件不能误报目录权限或泄漏本机路径', async t => {
+  const dir = await mkdtemp(join(import.meta.dirname, 'profile-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await cp(join(import.meta.dirname, '../lib'), join(dir, 'lib'), { recursive: true })
+  await cp(join(import.meta.dirname, '../package.json'), join(dir, 'package.json'))
+  const { managementRoute } = await import(pathToFileURL(join(dir, 'lib/management.js')))
+  const { startWorker } = await import(pathToFileURL(join(dir, 'lib/worker.js')))
+  const route = managementRoute(defaults, () => startWorker({ WEKBGO_ROOT: dir }))
+  const post = async (op, root = dir, consent) => (await route.fetch(new Request('http://localhost' + route.path, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op, args: { root }, consent }),
+  }))).json()
+  assert.equal((await post('version')).version, pkg.version)
+  assert.match((await post('checkRoot', 'relative')).error, /绝对路径/)
+  assert.match((await post('checkRoot', import.meta.filename)).error, /文件夹/)
+  const before = await readdir(dir)
+  for (const root of [dir, join(dir, '新建 知识库', '资料')]) {
+    const initial = await post('checkRoot', root)
+    assert.equal(initial.root, root)
+    assert.deepEqual(await readdir(dir), before)
+    if (process.platform === 'win32') {
+      assert.ok(initial.token)
+      assert.equal((await post('checkRoot', dir, initial.token)).root, root)
+      assert.match((await post('checkRoot', dir, initial.token)).error, /重新确认/)
+      assert.deepEqual(await readdir(dir), before)
+    }
+  }
+  const { error } = await post('status')
+  assert.match(error, /缺少知识库程序.*npm run build/)
+  assert.ok(!error.includes(dir))
+  const bin = join(dir, 'bin', 'wekbgo-harness' + (process.platform === 'win32' ? '.exe' : ''))
+  await mkdir(join(dir, 'bin'))
+  await writeFile(bin, 'invalid')
+  await writeFile(bin + '.sha256', '0'.repeat(64))
+  assert.match((await post('status')).error, /知识库程序校验失败/)
+  assert.equal((await post('checkRoot')).root, dir)
+})
 
 test('多库拒绝同目录、父子目录，允许名称前缀相同的相邻目录', async () => {
   const root = join(import.meta.dirname, '未创建')

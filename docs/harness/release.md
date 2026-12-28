@@ -4,13 +4,13 @@
 
 ## 版本与附件
 
-插件版本以 [package.json](../../plugins/wekbgo-harness/package.json) 为准。根目录 `VERSION`、前端版本和 Swagger 契约属于独立服务端，不随插件升级。**0.2.0** 的目标平台为 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。本版仅发布主包和校验清单。
+插件版本以 [package.json](../../plugins/wekbgo-harness/package.json) 为准。根目录 `VERSION`、前端版本和 Swagger 契约属于独立服务端，不随插件升级。**0.2.2** 的目标平台为 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。本版准备主包和校验清单。
 
 发布附件在仓库根目录按 `dist/wekbgo-harness/<版本号>/` 存放，不纳入 Git。每个版本的目录独立，不能用旧版的 `SHA256SUMS` 校验新包。
 
 | 附件 | 内容 |
 | --- | --- |
-| `wekbgo-harness-0.2.0.tgz` | DSH 插件、原生程序、两份技能、中文 BGE 模型及许可 |
+| `wekbgo-harness-0.2.2.tgz` | DSH 插件、原生程序、两份技能、中文 BGE 模型及许可 |
 | `wekbgo-components-win-x64-cp312.zip` | 可选的本地文档、OCR 和向量依赖，适用于 DSH 桌面版 CPython 3.12 |
 | `SHA256SUMS` | 当前目录待分发附件的 SHA-256 摘要 |
 
@@ -27,7 +27,9 @@ node test/install-smoke.mjs --web
 
 3. 完整检查需要 Windows、已安装的 DSH 桌面版、Chrome 和 `playwright-core`。不带 `--web` 只能覆盖基础安装流程，不能替代会话选库和浏览器验收。其余测试见[专项回归](README.md#复现)。
 4. 如需发布组件，按[组件说明](../../plugins/wekbgo-harness/components/README.md#生成离线包)准备压缩包。在隔离环境验证安装。组件未更改时可复用已核验的归档。
-5. 用 `tar -tf` 检查两个包。主包须包含模型清单、技能、各项许可及原生程序摘要，不应包含本地配置、测试资料、日志或凭据。组件包顶层包含 `install.cmd`、`install.py`、`README.md`、三个依赖清单与 `wheels/`。逐一核对 wheel 和清单摘要。
+5. 用 `tar -tf` 检查待分发的包。主包须包含模型清单、技能、各项许可及原生程序摘要，不应包含本地配置、测试资料、日志或凭据。Windows EXE 应嵌入 `asInvoker` 清单。若分发组件包，其顶层包含 `install.cmd`、`install.py`、`README.md`、三个依赖清单与 `wheels/`，并需逐一核对摘要。
+
+只调整 JavaScript 或文档且继续使用已经验证的原生程序时，可以执行 `npm pack --ignore-scripts` 重新归档。发布前仍须确认原生程序与目标源码一致，记录 EXE 摘要并完成归档验证。
 
 ## 许可与校验
 
@@ -58,3 +60,5 @@ Copy-Item -LiteralPath $files -Destination $out
 - [ ] 正式发布时将更新日志中的“待发布”改为实际发布日期。发行说明列出兼容平台、升级步骤、已知限制及回退方法，只附上已通过检查的文件和对应的 `SHA256SUMS`。
 
 升级前停用插件，备份 DSH 配置和每个知识库的完整目录。若需回退，先单独保存升级后新增的资料，再停用当前插件并在独立目录恢复升级前的配置和数据，使用旧版核对笔记、原件和索引。仅变更向量模型时可参照[索引回退](../../plugins/wekbgo-harness/README.md#向量检索)恢复上一代检索配置。
+
+0.2.2 不修改索引格式。新配置的默认目录为 `~/WeKnowledge`，旧配置中已保存的目录继续生效。此前依赖隐式默认目录的用户，可在设置中选择原来的 `~/Knowledge`。Windows 兼容模式默认关闭，保存开关会重启知识库进程，应在当前任务完成后操作。

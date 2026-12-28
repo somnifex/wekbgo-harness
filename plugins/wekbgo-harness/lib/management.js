@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { checkLayoutService } from './worker.js'
+import pkg from '../package.json' with { type: 'json' }
+import { checkLayoutService, ProgramError } from './worker.js'
 import { probeVision } from './vision.js'
 import { check } from './tools.js'
 import { checkOverlap, checkRoot, routeNames, validateSettings } from './config.js'
@@ -42,7 +43,7 @@ export function registerManagement(ctx, config, getWorker, jobs) {
 export function managementRoute(config, getWorker, jobs = createJobs(config, getWorker), host = {}) {
   const instance = randomUUID()
   const historyKey = createHash('sha256').update('suggestions-v1').digest('hex')
-  let pendingLayout, pendingMove, pendingRequest, pendingSuggestions, upload
+  let pendingLayout, pendingMove, pendingRequest, pendingSuggestions, pendingRoot, upload
   const status = async () => ({ ...await jobs.status(), instance, root: config.root })
   const reply = data => Response.json(data, { headers: { 'Cache-Control': 'no-store' } })
   return {
@@ -51,8 +52,19 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
       if (request.headers.get('content-type') !== 'application/json') return new Response(null, { status: 415 })
       try {
         const { op, args = {}, session, consent } = await request.json()
+        if (op === 'version') return reply({ version: pkg.version })
         if (op === 'selection' && host.selection) return reply(await host.selection(args))
-        if (op === 'status') return reply(await status())
+        if (op === 'status') {
+          try { return reply(await status()) }
+          catch (err) {
+            if (err instanceof ProgramError) throw err
+            if (['该目录已登记为知识库', '知识库目录不能互相包含', '找不到所选凭据', '模型服务地址无效', '找不到本地布局模型', '请检查分词器路径与输入词元上限'].includes(err.message)) {
+              return reply({ error: err.message })
+            }
+            if (['ENOENT', 'EACCES', 'EPERM'].includes(err.code)) return reply({ error: '无法访问已配置的目录或模型文件（' + err.code + '）' })
+            return reply({ error: '无法读取知识库状态，请核对已有的库目录、解析和检索设置' })
+          }
+        }
         if (op === 'credential') {
           try {
             const result = await credential(host, config, args)
@@ -74,7 +86,10 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
           try {
             await checkLayoutService(host, test, request.signal)
             return reply({ ok: true })
-          } catch { return reply({ error: '布局服务检测失败，请检查地址、凭据和返回格式' }) }
+          } catch (err) {
+            if (err instanceof ProgramError) throw err
+            return reply({ error: '布局服务检测失败，请检查地址、凭据和返回格式' })
+          }
         }
         if (op === 'validateSettings') {
           pendingLayout = undefined
@@ -87,17 +102,36 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
             }
             return reply({ ok: true })
           } catch (err) {
+            if (err instanceof ProgramError) throw err
             const safe = /^(请同时填写提供方和视觉模型|请选择支持图片的模型|找不到本地布局模型|请选择本地布局模型|请使用 HTTPS 地址|找不到所选凭据|请检查本地布局模型及 ONNX Runtime|布局服务需要 HTTPS 或本机地址|模型服务地址无效)$/
             return reply({ error: safe.test(err.message) ? err.message : '请检查服务地址、模型和凭据' })
           }
         }
         if (op === 'checkRoot') {
           try {
+            if (consent) {
+              const pending = pendingRoot
+              if (!pending || pending.token !== consent || pending.expires < Date.now()) return reply({ error: '请重新确认知识库目录' })
+              pendingRoot = undefined
+              const error = await checkOverlap(pending.root, pending.others)
+              if (error) return reply({ error })
+              return reply({ root: await checkRoot(pending.root, true) })
+            }
             const root = await checkRoot(args.root)
-            const error = await checkOverlap(root, args.others || [])
-            return reply(error ? { error } : { root })
+            const others = args.others || []
+            const error = await checkOverlap(root, others)
+            if (error) return reply({ error })
+            if (process.platform !== 'win32') return reply({ root })
+            pendingRoot = { root, others, token: randomUUID(), expires: Date.now() + 60000 }
+            return reply({ root, token: pendingRoot.token })
           }
-          catch { return reply({ error: '请选择可读写的知识库目录' }) }
+          catch (err) {
+            if (err.message === '请选择知识库目录') return reply({ error: '请填写知识库目录的绝对路径或以 ~/ 开头的路径' })
+            if (err.message === '请选择文件夹' || err.code === 'ENOTDIR') return reply({ error: '所选路径包含普通文件，请选择文件夹' })
+            if (['EACCES', 'EPERM'].includes(err.code)) return reply({ error: '当前账号没有在该目录创建文件的权限（' + err.code + '）' })
+            if (err.code === 'EROFS') return reply({ error: '该目录所在磁盘为只读（EROFS）' })
+            return reply({ error: '请选择可读写的知识库目录' })
+          }
         }
         if (session !== instance) return reply({ error: '设置已更改，请重新打开' })
         if (op === 'review') {
@@ -246,6 +280,7 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
         const worker = await getWorker()
         return reply({ data: await worker.request(op, args, request.signal) })
       } catch (err) {
+        if (err instanceof ProgramError) return reply({ error: err.message })
         if (err.message.startsWith('索引空间不足')) return reply({ error: err.message })
         if (err.message === '版本冲突，请重新读取') return reply({ error: '文件已存在或版本冲突' })
         return reply({ error: '请检查文件、服务配置和知识库目录' })

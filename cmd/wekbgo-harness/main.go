@@ -1,10 +1,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"github.com/somnifex/wekbgo/internal/harness"
 	"github.com/somnifex/wekbgo/internal/harness/parser"
 	"github.com/somnifex/wekbgo/internal/harness/transport"
+	"github.com/somnifex/wekbgo/internal/harness/vault"
 	"github.com/somnifex/wekbgo/internal/logger"
 	"io"
 	"os"
@@ -14,9 +16,20 @@ import (
 func main() {
 	if e := run(); e != nil {
 		fmt.Fprintln(os.Stderr, "WeKBGo-Harness:", e)
+		// 宿主仅接收分类退出码，不向管理页传递本机路径和底层错误文本。
+		var initErr *startupError
+		if errors.As(e, &initErr) {
+			os.Exit(initErr.code)
+		}
 		os.Exit(1)
 	}
 }
+
+type startupError struct {
+	error
+	code int
+}
+
 func run() error {
 	// Only protocol frames may reach stdout, including during MinerU requests.
 	logger.SetOutput(io.Discard)
@@ -39,7 +52,17 @@ func run() error {
 	}
 	core, e := harness.Open(dir)
 	if e != nil {
-		return e
+		var pathErr *os.PathError
+		switch {
+		case errors.Is(e, vault.ErrPath):
+			return &startupError{e, 10}
+		case errors.As(e, &pathErr):
+			return &startupError{e, 11}
+		case errors.Is(e, harness.ErrSearchInit):
+			return &startupError{e, 12}
+		default:
+			return &startupError{e, 13}
+		}
 	}
 	defer core.Close()
 	return transport.ServeSession(os.Stdin, os.Stdout, core.Run)

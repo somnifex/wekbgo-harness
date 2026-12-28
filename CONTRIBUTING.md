@@ -25,11 +25,13 @@ npm --prefix plugins/wekbgo-harness test
 | 文档解析 | [本地解析器](internal/harness/parser) · [共享解析库](internal/infrastructure/docparser) |
 | 组件与模型 | [离线组件](plugins/wekbgo-harness/components/README.md) · [模型校验](plugins/wekbgo-harness/lib/model.js) |
 
-在插件目录运行 `npm pack` 构建主包。离线构建时将 `WEKBGO_BUILD_MODEL` 设为已校验的模型目录绝对路径，其中需包含 `model.onnx`、`tokenizer.json` 和 `LICENSE`。已有 `model` 目录时构建程序优先检查该目录。Go 模块需预先缓存。
+在插件目录运行 `npm pack` 构建主包。Windows 构建机还需要 MinGW 的 `windres` 来嵌入 `asInvoker` 应用清单，用户运行时不需要安装编译工具。离线构建时将 `WEKBGO_BUILD_MODEL` 设为已校验的模型目录绝对路径，其中需包含 `model.onnx`、`tokenizer.json` 和 `LICENSE`。已有 `model` 目录时构建程序优先检查该目录。Go 模块需预先缓存。
 
 涉及文件写入、取消或关库时，覆盖中断后重试、旧版本冲突和资源释放。涉及对话选库时，检查默认零选、跨会话隔离、同名文件、目标库校验和清空撤权。使用独立配置及合成样本，避免测试命令触碰个人知识库。
 
 在 Windows 上运行 `node test/install-smoke.mjs --web` 前，先在插件目录执行 `npm pack`，并确保本机已安装 DSH 桌面版、Chrome，且 Node 能解析 `playwright-core`。如需更新首页截图，将 `WEKBGO_SCREENSHOTS` 指向临时目录，仅选用检查过的 `overview.png`。安装包、校验清单和其他测试截图不提交到 Git。详细命令见[专项回归](docs/harness/README.md#复现)和[发布指南](docs/harness/release.md)。
+
+发布时将主包和 `SHA256SUMS` 放入 `dist/wekbgo-harness/<版本号>/`。清理插件目录的重复 `.tgz`、废弃的本地候选包和测试临时目录，保留正式历史版本及正在使用的 `bin/`、`model/`。Windows 构建临时生成的 `cmd/wekbgo-harness/manifest_windows.syso` 由脚本清理，不加入 Git。
 
 ## WeKBGo 服务端
 

@@ -80,6 +80,8 @@ func (c *Core) Run(ctx context.Context, method string, raw json.RawMessage) (any
 		return nil, vault.ErrPath
 	}
 	switch method {
+	case "kb_ready":
+		return true, nil
 	case "kb_save", "kb_update":
 		return c.change(ctx, a, method == "kb_save")
 	case "kb_list":

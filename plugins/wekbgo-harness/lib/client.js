@@ -42,6 +42,8 @@ window.__ModuleLoader__.load({
     }
     const button = (label, onClick, disabled = false) => h('button', { type: 'button', onClick, disabled }, label)
     const panelId = 'wekbgo-harness'
+    const rootExample = 'D:\\WeKnowledge\\项目资料 或 ~/WeKnowledge'
+    class ManagementError extends Error {}
     const tool = (name, label, onClick, disabled, pressed) => h('button', { type: 'button', className: 'wk-icon',
       'aria-label': label, title: label, onClick, disabled, 'aria-pressed': pressed }, icon(name, 16, pressed && name === 'Star'))
     const setting = (key, value) => ({ op: 'set', path: [key], value })
@@ -49,9 +51,15 @@ window.__ModuleLoader__.load({
     function catalog({ root, libraries = [] }) {
       return libraries.some(item => item.root === root) ? libraries : [{ root, name: directoryName(root) }, ...libraries]
     }
-    async function checkedRoot(root, others) {
-      const result = await settingsRequest('checkRoot', { root, others: others.map(item => item.root) })
+    async function checkedRoot(root, others, signal) {
+      const result = await settingsRequest('checkRoot', { root, others: others.map(item => item.root) }, signal)
       if (!result.root) throw new Error('目录不可用')
+      signal?.throwIfAborted()
+      if (!approveSwitch(result.root)) return null
+      if (result.token) {
+        const checked = await settingsRequest('checkRoot', {}, signal, result.token)
+        if (checked.root !== result.root) throw new Error('请重新确认知识库目录')
+      }
       return result.root
     }
     const approveSwitch = root => window.confirm('切换管理中的知识库并中止当前任务？对话中的选库保持不变。\n' + root)
@@ -87,7 +95,7 @@ window.__ModuleLoader__.load({
         h('form', { className: 'wk-editor', onSubmit: submit },
           h('label', null, '知识库名称', h('input', { value: name, maxLength: 80, required: true, disabled: busy, onChange: e => setName(e.target.value) })),
           h('label', null, '知识库目录', h('input', { value: root, required: true, disabled: busy || !!row,
-            placeholder: '本地文件夹的完整路径', onChange: e => setRoot(e.target.value) })),
+            placeholder: rootExample, onChange: e => setRoot(e.target.value) })),
           !row && picker && button('选择目录', pick, busy),
           h('label', null, '描述', h('textarea', { rows: 3, maxLength: 500, value: description, disabled: busy, onChange: e => describe(e.target.value) })),
           (warning || error) && h('output', { role: 'alert' }, warning || error), h('footer', null, button('取消', close, busy),
@@ -180,7 +188,7 @@ window.__ModuleLoader__.load({
           const ops = []
           if (target && target.root !== value.root) {
             const path = await checkedRoot(target.root, rows.filter(row => row !== target))
-            if (!approveSwitch(path)) return
+            if (!path) return
             ops.push(setting('root', target.root))
           }
           ops.push(setting('libraries', rows))
@@ -268,6 +276,7 @@ window.__ModuleLoader__.load({
       const [total, setTotal] = useState(0)
       const listing = useRef({})
       const [instance, setInstance] = useState('')
+      const [connectionError, setConnectionError] = useState('')
       const [search, setSearch] = useState('')
       const [items, setItems] = useState([])
       const [selected, select] = useState(null)
@@ -289,10 +298,9 @@ window.__ModuleLoader__.load({
           method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
           body: JSON.stringify({ session: instance, op, args, consent }),
         })
-        if (!response.ok) throw new Error()
         const result = await response.json()
         signal.throwIfAborted()
-        if (result.error) throw new Error(result.error)
+        if (!response.ok || result.error) throw new ManagementError(result.error || '管理服务未连接')
         if (result.targets) {
           if ((consent && !result.nextChannel) || !window.confirm(result.targets.join('\n'))) throw new Error('已取消')
           return request(op, args, result.token, signal)
@@ -301,8 +309,9 @@ window.__ModuleLoader__.load({
       }
       require('react').useEffect(() => {
         const ctl = controller.current = new AbortController()
+        setConnectionError('')
         return () => ctl.abort()
-      }, [instance])
+      }, [instance, root])
       useEffect(() => {
         if (instance && full) run('kb_list')
       }, [instance])
@@ -313,6 +322,7 @@ window.__ModuleLoader__.load({
           try {
             const status = await request('status', {}, undefined, poll.signal)
             if (poll.signal.aborted) return
+            setConnectionError('')
             const id = status.root === root ? status.instance : ''
             if (instance !== id) {
               setItems([]); select(null); next(null); mark([]); showIssues([]); propose([]); pick([]); report('')
@@ -322,9 +332,9 @@ window.__ModuleLoader__.load({
             if (!id) report('知识库已切换，请重新打开')
             setJob(id ? status : {})
             timer = setTimeout(refresh, status.state === '进行中' ? 1000 : 6000)
-          } catch {
+          } catch (err) {
             if (!poll.signal.aborted) {
-              report('管理服务未连接')
+              setConnectionError(err instanceof ManagementError ? err.message : '管理服务未连接')
               timer = setTimeout(refresh, 6000)
             }
           }
@@ -507,13 +517,14 @@ window.__ModuleLoader__.load({
               h('div', { className: 'kb-actions' }, pages.map(page => h('button', { key: page, type: 'button', disabled: busy, onClick: () => run('review', { path, page, id: job.id }) }, '第 ' + page + ' 页')))) : null))),
           tasks && compatible && h('div', { className: 'kb-actions', key: 'test' }, h('select', { value: probe, 'aria-label': '检测内容', onChange: e => setProbe(e.target.value) },
             Object.entries({ basic: '版面与文字', full: '全部', image: '图像', table: '表格', formula: '公式' }).map(([k,v]) => h('option',{key:k,value:k},v))), action('检测 MinerU','kb_inspect',{probe})),
-        ], h('output', null, busy ? '处理中' : message))
+        ], h('output', null, connectionError || (busy ? '处理中' : message)))
     }
-    async function settingsRequest(op, args, signal) {
+    async function settingsRequest(op, args, signal, consent) {
       const response = await fetch('/api/wekbgo-harness', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ op, args }), signal,
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ op, args, consent }), signal,
       })
       const data = await response.json()
+      signal?.throwIfAborted()
       if (!response.ok || data.error) throw new Error(data.error || '管理服务未连接')
       return data
     }
@@ -574,6 +585,12 @@ window.__ModuleLoader__.load({
         provider && model && h('div', { className: 'kb-actions' }, button('测试图片', probe, disabled || busy), h('output', null, status)))
     }
     function Settings({ form, ctx, standalone, onDirty, onSaving }) {
+      const [version, setVersion] = useState('')
+      useEffect(() => {
+        const controller = new AbortController()
+        settingsRequest('version', {}, controller.signal).then(data => setVersion(data.version), () => {})
+        return () => controller.abort()
+      }, [])
       const [section, choose] = useState('基本信息')
       const [manage, open] = useState(false)
       const [draft, setDraft] = useState({})
@@ -584,10 +601,11 @@ window.__ModuleLoader__.load({
       const pending = useRef()
       useEffect(() => () => pending.current?.abort(), [])
       useEffect(() => { onDirty?.(dirty) }, [dirty, onDirty])
+      useEffect(() => { setMessage('') }, [form?.state?.value.root])
       if (!form?.state || form.state.status !== 'ready') return h('p', { role: 'status' }, '设置未就绪')
       const { value, writable, revision } = form.state
       if (value.configVersion != null && value.configVersion !== 1) return h('p', { role: 'alert' }, '配置版本不兼容')
-      const current = { keepImages: true, keepTables: true, ...value, ...draft }
+      const current = { keepImages: true, keepTables: true, windowsCompatibility: false, ...value, ...draft }
       const edit = (key, next, extra) => {
         setBase(prev => prev || { revision, value })
         const resetConsent = key === 'mineruMode' || key === 'parser'
@@ -606,8 +624,17 @@ window.__ModuleLoader__.load({
       const compatible = current.parser === 'mineru' && current.mineruMode === 'compatible'
       const secret = key => h(Credential, { key: key + current[key + 'Credential'], channel: key, name: current[key + 'Credential'], change: name => edit(key + 'Credential', name), disabled: busy || !writable })
       const picker = globalThis.__DSH_DIRECTORY_PICKER__ || ctx.get?.('uiWorkspace')
+      const addresses = {
+        mineru: compatible ? ['https://mineru.example.com/v1', '自动补全 /chat/completions'] : ['http://127.0.0.1:8000', '服务根地址，不含 /v1 或 /file_parse'],
+        layout: ['https://layout.example.com/predict', '完整接口地址，包含布局服务的请求路径'],
+        embedding: current.embeddingProvider === 'ollama' ? ['http://127.0.0.1:11434', '服务根地址，自动补全 /api/embed'] : ['https://api.openai.com/v1', '自动补全 /embeddings'],
+        rerank: ['https://api.example.com/v1/rerank', '完整接口地址，包含重排服务的请求路径'],
+      }
       const channel = (key, model = true) => [
-        field(key + 'Url', '服务地址', null, { type: 'url', required: true }),
+        field(key + 'Url', key === 'layout' ? '布局服务地址' : '服务地址', null, {
+          type: 'url', required: true, placeholder: addresses[key][0], 'aria-description': addresses[key][1],
+        }),
+        h('small', { key: key + '-url-format', className: 'wk-url-format' }, addresses[key][1]),
         model && field(key + 'Model', '模型名称', null, { required: true }),
         secret(key),
       ]
@@ -635,29 +662,25 @@ window.__ModuleLoader__.load({
             const rows = catalog(value)
             const existing = rows.find(row => row.root === root.value)
             let path
-            try { path = await checkedRoot(root.value, rows.filter(row => row !== existing)) }
+            try { path = await checkedRoot(root.value, rows.filter(row => row !== existing), controller.signal) }
             catch (err) { setMessage(err.message); return }
-            if (controller.signal.aborted || !approveSwitch(path)) return
+            if (controller.signal.aborted || !path) return
             root.value = existing?.root || path
             ops.push(setting('libraries', existing ? rows : [...rows, { root: path, name: directoryName(path) }]))
           }
-          const response = await fetch('/api/wekbgo-harness', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ op: 'validateSettings', args: draft }), signal: controller.signal,
-          })
-          let validation = await response.json()
+          let validation = await settingsRequest('validateSettings', draft, controller.signal)
           if (validation.layout) {
             if (!window.confirm('发送一张合成样张检测布局服务？\n' + validation.layout)) return
             setMessage('正在检测布局服务')
-            const probe = await fetch('/api/wekbgo-harness', {
-              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ op: 'probeLayout', consent: validation.consent }), signal: controller.signal,
-            })
-            validation = await probe.json()
+            validation = await settingsRequest('probeLayout', {}, controller.signal, validation.consent)
           }
           if (!validation.ok) { setMessage(validation.error || '设置无效'); return }
           controller.signal.throwIfAborted()
           if (!await form.mutate(ops, base.revision)) { setMessage('未保存，请重新载入设置'); return }
           setBase(null); setDraft({}); setMessage('已保存')
-        } catch { setMessage('保存失败') } finally { setBusy(false); onSaving?.(false) }
+        } catch (err) {
+          if (!controller.signal.aborted) setMessage(err.message || '保存失败')
+        } finally { setBusy(false); onSaving?.(false) }
       }
       const sections = { 基本信息: 'Folder', 文档解析: 'ScanText', 混合检索: 'Search', 重排: 'Layers' }
       const group = (name, ...fields) => h('fieldset', { 'data-group': name, hidden: standalone && name !== section }, h('legend', null, name), ...fields.flat())
@@ -666,7 +689,10 @@ window.__ModuleLoader__.load({
         h('style', null, css),
         standalone && h('nav', null, Object.entries(sections).map(([name, glyph]) => h('button', { type: 'button', key: name,
           'aria-pressed': section === name, onClick: () => choose(name) }, icon(glyph), name))),
-        group('基本信息', field('root', '知识库目录', null, { required: true }),
+        group('基本信息', field('root', '知识库目录', null, { required: true, placeholder: rootExample }),
+          field('windowsCompatibility', 'Windows 兼容模式'),
+          h('small', null, '以 Windows 8 兼容层启动插件原生程序，子程序可能继承；默认关闭。'),
+          version && h('small', null, 'WeKBGo-Harness v' + version),
           h('div', { className: 'kb-actions' },
             picker && button('选择目录', async () => {
               try { const path = await (picker.pick ? picker.pick() : picker.pickDirectory()); if (path) edit('root', path) }
@@ -680,8 +706,8 @@ window.__ModuleLoader__.load({
           current.parser === 'mineru' && ['compatible','self'].includes(current.mineruMode) && channel('mineru', compatible),
           current.parser === 'mineru' && current.mineruMode === 'cloud' && secret('mineru'),
           compatible && field('mineruLayout', '版面分析', { auto: '自动选择', native: 'MinerU', local: '本地模型', service: '独立服务', vision: '视觉模型', page: '整页识别' }),
-          compatible && current.mineruLayout === 'local' && field('layoutModel', '布局模型文件', null, { required: true, pattern: '.*[.]onnx' }),
-          compatible && current.mineruLayout === 'service' && [field('layoutUrl', '布局服务地址', null, { type: 'url', required: true }), secret('layout')],
+          compatible && current.mineruLayout === 'local' && field('layoutModel', '布局模型文件', null, { required: true, pattern: '.*[.]onnx', placeholder: 'D:\\Models\\layout.onnx' }),
+          compatible && current.mineruLayout === 'service' && channel('layout', false),
           (current.parser === 'vlm' || compatible && current.mineruLayout === 'vision') && h(VisionPicker, {
             current, disabled: busy || !writable, change: (provider, model) => edit('visionProvider', provider, { visionModel: model }),
             manual: [field('visionProvider', '视觉模型提供方'), field('visionModel', '视觉模型')],
@@ -693,8 +719,8 @@ window.__ModuleLoader__.load({
           current.parser === 'mineru' && ['cloud','self'].includes(current.mineruMode) && field('parseAll', '允许上传完整原件'),
           current.parser === 'mineru' && current.mineruMode === 'cloud' && field('parseBudget', '最多上传分片数', null, { type: 'number', min: 1, max: 512, required: true })),
         group('混合检索', field('embeddingProvider', '向量模型来源', { local: '本地', bge: '本地语义检索 · BGE', openai: 'OpenAI 兼容接口', ollama: 'Ollama' }),
-          current.embeddingProvider === 'local' ? field('embeddingPackage', '自定义模型目录', null, { placeholder: '默认使用词形匹配' }) : current.embeddingProvider !== 'bge' && channel('embedding'),
-          ['openai','ollama'].includes(current.embeddingProvider) && [field('embeddingTokenizer', '分词器文件'), current.embeddingTokenizer && [
+          current.embeddingProvider === 'local' ? field('embeddingPackage', '自定义模型目录', null, { placeholder: 'D:\\Models\\bge（留空使用词形匹配）' }) : current.embeddingProvider !== 'bge' && channel('embedding'),
+          ['openai','ollama'].includes(current.embeddingProvider) && [field('embeddingTokenizer', '分词器文件', null, { placeholder: 'D:\\Models\\bge\\tokenizer.json' }), current.embeddingTokenizer && [
             field('embeddingLimit', '输入词元上限', null, { type: 'number', min: 8, max: 1048576, required: true }), field('queryPrefix', '查询前缀')]],
           current.embeddingProvider === 'local' && current.embeddingPackage && !current.embeddingPackage.includes('#sha256=') && field('embeddingDigest', '清单校验值', null, { required: true, pattern: '[0-9a-fA-F]{64}' }),
           field('queryExpansion', '扩展查询')),
@@ -789,6 +815,8 @@ window.__ModuleLoader__.load({
       .wk-reader h3{margin:16px 0}
       .wekbgo-settings{width:100%;max-width:800px;padding:8px 4px 16px}
       .wekbgo-settings input:not([type=checkbox]),.wekbgo-settings select{width:100%;min-height:36px}
+      .wekbgo-settings .wk-url-format{display:block;overflow-wrap:anywhere;margin-bottom:6px}
+      @container (width>=460px){.wekbgo-settings .wk-url-format{margin-left:calc(35% + 10px)}}
       .wekbgo-settings fieldset{min-width:0;border:0;padding:18px 0;margin:0;border-top:1px solid var(--app-divider)}
       .wekbgo-settings legend{font-weight:600;font-size:16px;padding-right:12px;color:var(--app-brand-ink)}
       .wekbgo-settings fieldset label:not(.kb-row){display:grid;grid-template-columns:minmax(130px,35%) minmax(0,1fr);gap:10px;align-items:center;padding:6px 0}

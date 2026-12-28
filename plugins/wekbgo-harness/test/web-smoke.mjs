@@ -3,6 +3,7 @@ import { once } from 'node:events'
 import { basename, join } from 'node:path'
 import { readFile, writeFile, mkdir } from 'node:fs/promises'
 import assert from 'node:assert/strict'
+import pkg from '../package.json' with { type: 'json' }
 
 const { chromium } = createRequire(import.meta.url)('playwright-core')
 
@@ -61,14 +62,17 @@ export async function webSmoke(server, dir) {
       const current = async () => (await (await page.request.post(new URL('/api/wekbgo-harness', page.url()).href, { data: { op: 'status' } })).json()).instance
       const initial = await current()
       assert.ok(initial)
-      await action('收藏 web-vault')
-      await workspace.locator('button[aria-label="收藏 web-vault"][aria-pressed=true]').waitFor()
+      await action('打开 WeKnowledge')
+      await workspace.getByText('暂无结果').waitFor()
+      await action('知识库')
+      await action('收藏 WeKnowledge')
+      await workspace.locator('button[aria-label="收藏 WeKnowledge"][aria-pressed=true]').waitFor()
       assert.equal(await current(), initial)
       await action('新建知识库')
       const dialog = workspace.getByRole('dialog')
       await dialog.getByLabel('知识库名称').fill('工程手册')
       await dialog.getByLabel('描述').fill('开发规范、设计文档与部署流程')
-      await dialog.getByLabel('知识库目录').fill(join(dir, 'web-vault', '子库'))
+      await dialog.getByLabel('知识库目录').fill(join(dir, 'WeKnowledge', '子库'))
       await action('创建并打开')
       await dialog.getByText('知识库目录不能互相包含').waitFor()
       const second = join(dir, 'manuals')
@@ -85,9 +89,21 @@ export async function webSmoke(server, dir) {
       await workspace.locator('pre').filter({ hasText: '离心泵' }).waitFor()
       await action('返回')
       await action('知识库设置')
+      await dialog.getByText('WeKBGo-Harness v' + pkg.version, { exact: true }).waitFor()
+      assert.equal(await dialog.getByRole('checkbox', { name: 'Windows 兼容模式', exact: true }).isChecked(), false)
       await action('混合检索')
       await dialog.locator('[name=embeddingProvider]').waitFor()
       await capture('settings')
+      await dialog.locator('[name=embeddingProvider]').selectOption('openai')
+      const embedding = dialog.locator('[name=embeddingUrl]')
+      assert.equal(await embedding.getAttribute('placeholder'), 'https://api.openai.com/v1')
+      await embedding.fill('https://example.org/v1')
+      await dialog.getByText('自动补全 /embeddings').waitFor()
+      await dialog.locator('[name=embeddingProvider]').selectOption('ollama')
+      assert.equal(await embedding.getAttribute('placeholder'), 'http://127.0.0.1:11434')
+      assert.equal(await embedding.inputValue(), 'https://example.org/v1')
+      await dialog.getByText('服务根地址，自动补全 /api/embed').waitFor()
+      await dialog.getByRole('button', { name: '重置' }).click()
       await action('关闭')
       await action('知识库')
       await action('置顶 工程手册')
@@ -95,7 +111,7 @@ export async function webSmoke(server, dir) {
       await capture('libraries')
       if (process.env.WEKBGO_SCREENSHOTS) {
         // 文档截图只包含插件面板，使用示例名称和描述，避免显示本机路径。
-        await action('编辑 web-vault')
+        await action('编辑 WeKnowledge')
         await dialog.getByLabel('知识库名称').fill('项目笔记')
         await dialog.getByLabel('描述').fill('会议纪要、调研记录与每周总结')
         await action('保存')
@@ -104,7 +120,7 @@ export async function webSmoke(server, dir) {
         assert.ok(!(await workspace.innerText()).includes(dir))
         await workspace.locator('.wk-content').screenshot({ path: join(process.env.WEKBGO_SCREENSHOTS, 'overview.png') })
         await action('编辑 项目笔记')
-        await dialog.getByLabel('知识库名称').fill('web-vault')
+        await dialog.getByLabel('知识库名称').fill('WeKnowledge')
         await dialog.getByLabel('描述').fill('')
         await action('保存')
         await dialog.waitFor({ state: 'hidden' })
@@ -143,7 +159,7 @@ export async function webSmoke(server, dir) {
         await capture('libraries-' + width)
         assert.ok(await workspace.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
       }
-      await action('打开 web-vault')
+      await action('打开 WeKnowledge')
       await workspace.locator('.kb-manager').waitFor()
       await action('知识库')
       await action('移除 工程手册')
@@ -210,12 +226,12 @@ export async function webSmoke(server, dir) {
     assert.equal(await root.inputValue(), originalRoot)
     await root.fill(join(dir, 'profiles/smoke/package.json'))
     await save.click()
-    await page.getByText('请选择可读写的知识库目录').waitFor()
+    await page.getByText('所选路径包含普通文件，请选择文件夹').waitFor()
     if (process.env.WEKBGO_DENIED_DIR) {
       await root.fill(process.env.WEKBGO_DENIED_DIR)
-      const checked = page.waitForResponse(r => r.url().endsWith('/api/wekbgo-harness') && r.request().postDataJSON()?.op === 'checkRoot')
       await save.click()
-      assert.equal((await (await checked).json()).error, '请选择可读写的知识库目录')
+      await page.getByText('请选择可读写的知识库目录').waitFor()
+      assert.equal(await root.inputValue(), process.env.WEKBGO_DENIED_DIR)
       console.log('只读目录拒绝通过')
     }
     const other = await page.context().newPage()

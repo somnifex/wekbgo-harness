@@ -17,6 +17,8 @@ import (
 
 var imageReference = regexp.MustCompile(`!\[[^\]]*\]\((?:attachment:|wekbgo://)[^)]*\)`)
 
+var ErrSearchInit = errors.New("检索初始化失败")
+
 type Core struct {
 	store      *vault.Store
 	index      *search.Index
@@ -51,7 +53,7 @@ func Open(root string) (*Core, error) {
 	}
 	idx, e := search.Open(filepath.Join(root, ".wekbgo", "index.sqlite"))
 	if e != nil {
-		return nil, e
+		return nil, errors.Join(ErrSearchInit, e)
 	}
 	ok = true
 	return &Core{store: s, index: idx}, nil

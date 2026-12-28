@@ -2,11 +2,13 @@
 import { spawnSync, spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
 import assert from 'node:assert/strict'
 
 if (process.versions.electron) {
   assert.equal(process.env.DSH_HOME, process.cwd())
+  assert.equal(homedir(), process.cwd())
   assert.equal(dirname(process.cwd()), import.meta.dirname)
   await boot(process.argv[2])
   console.log('ok')
@@ -17,6 +19,7 @@ const host = process.env.DSH_DESKTOP || join(process.env.LOCALAPPDATA, 'Programs
 const cliPath = join(host, 'resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js')
 const pkg = JSON.parse(readFileSync(join(import.meta.dirname, '../package.json')))
 const tarball = join(import.meta.dirname, '..', pkg.name + '-' + pkg.version + '.tgz')
+const upgradeFrom = process.env.WEKBGO_UPGRADE_FROM && resolve(process.env.WEKBGO_UPGRADE_FROM)
 const dir = mkdtempSync(join(import.meta.dirname, 'profile-'))
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(path|pathext|systemroot|windir|comspec|programfiles|processor_architecture)$/i.test(k))),
@@ -207,7 +210,7 @@ try {
   writeFileSync(invalid, 'invalid archive')
   assert.throws(() => cli('plugin', '--profile', 'smoke', 'add', invalid))
   assert.doesNotMatch(cli('--profile', 'smoke', '--dump-config'), /^- id: wekbgo-harness\s*$/m)
-  cli('plugin', '--profile', 'smoke', 'add', tarball)
+  cli('plugin', '--profile', 'smoke', 'add', upgradeFrom || tarball)
   const loaded = cli('--profile', 'smoke', '--dump-config')
   assert.equal(loaded.match(/^- id: wekbgo-harness\s*$/gm)?.length, 1)
   const patch = join(dir, 'profiles/smoke/cordis.patch.yml')
@@ -229,6 +232,13 @@ try {
     writeFileSync(patch, isolated)
   }
   launch('install')
+  if (upgradeFrom) {
+    cli('plugin', '--profile', 'smoke', 'add', tarball)
+    const installed = join(dir, 'profiles/smoke/node_modules', pkg.name, 'package.json')
+    assert.equal(JSON.parse(readFileSync(installed)).version, pkg.version)
+    launch('restart')
+    console.log('旧版原地升级后，原有配置、笔记、任务和检索通过')
+  }
   launch('rollback')
   launch('restart')
   writeFileSync(patch, base + '- id: wekbgo-harness\n  disabled: true\n')
@@ -245,7 +255,7 @@ try {
     const { webSmoke } = await import('./web-smoke.mjs')
     cli('--profile', 'smoke', '--from-default-profile', 'web', '--dump-config')
     cli('plugin', '--profile', 'smoke', 'add', tarball)
-    writeFileSync(patch, '- id: wekbgo-harness\n  config:\n    root: ' + JSON.stringify(join(dir, 'web-vault')) + '\n')
+    writeFileSync(patch, '- id: wekbgo-harness\n')
     if (process.env.WEKBGO_PYTHON) env.WEKBGO_PYTHON = process.env.WEKBGO_PYTHON
     if (process.env.WEKBGO_TEST_MINERU_PDF && process.env.MINERU_MODEL_BASE_DIR) env.MINERU_MODEL_BASE_DIR = process.env.MINERU_MODEL_BASE_DIR
     launch('chat')
@@ -255,7 +265,7 @@ try {
     ], { cwd: dir, env, windowsHide: true })
     await webSmoke(web, dir)
     cli('plugin', '--profile', 'smoke', 'remove', pkg.name)
-    assert.match(readFileSync(join(dir, 'web-vault/资料/样本.md'), 'utf8'), /超压报警/)
+    assert.match(readFileSync(join(dir, 'WeKnowledge/资料/样本.md'), 'utf8'), /超压报警/)
   }
   console.log('DSH 临时配置安装、八个工具、两份技能、授权、检索、重载失败回滚、重启、禁用和卸载后保留原文均通过')
 } finally {

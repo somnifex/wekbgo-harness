@@ -1,45 +1,117 @@
 import { promisify } from 'node:util'
+import { once } from 'node:events'
 import { execFile, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const executable = 'wekbgo-harness' + (process.platform === 'win32' ? '.exe' : '')
 const bin = fileURLToPath(new URL('../bin/' + executable, import.meta.url))
+// 桌面宿主的启动目录可能属于旧安装或另一个用户，不让子进程依赖它。
+const launch = { cwd: dirname(bin), windowsHide: true, shell: false }
 const MAX_FRAME = 24 * 1024 * 1024
 
+// 管理页只展示固定的诊断，不透传系统路径、命令行和子进程输出。
+export class ProgramError extends Error {}
+
+export function nativeEnvironment(env, windowsCompatibility = false) {
+  if (process.platform !== 'win32' || !windowsCompatibility) return env
+  return { ...env, __COMPAT_LAYER: 'WIN8RTM' }
+}
+
+function runtimeFailure(stderr) {
+  // Go 在进入 main 之前也可能退出，不能将原始堆栈、参数或文件名回传给客户端。
+  const exception = stderr.match(/^Exception (0x[0-9a-f]{8})\b/im)
+  if (exception) return 'Windows 异常 ' + exception[1]
+  const errno = stderr.match(/\berrno=(\d{1,10})\b/)
+  const detail = errno ? '，系统错误 ' + errno[1] : ''
+  if (/out of memory|cannot allocate memory|VirtualAlloc|failed to reserve/i.test(stderr)) return '运行时内存分配失败' + detail
+  if (/newosproc|failed to create new OS thread/.test(stderr)) return '运行时无法创建线程' + detail
+  if (/dll not found|LoadLibraryExW failed/i.test(stderr)) return '运行时无法加载系统库' + detail
+  if (/^panic:/m.test(stderr)) return 'Go 程序异常（panic）' + detail
+  if (/^fatal error:/m.test(stderr)) return 'Go 运行时异常（fatal error）' + detail
+  return '程序在就绪前异常退出，未识别到运行时错误' + detail
+}
+
+export function startupFailure(stage, code, stderr = '') {
+  let id = 'UNKNOWN'
+  if (Number.isInteger(code)) {
+    const value = code >>> 0
+    id = value >= 0x80000000 ? '0x' + value.toString(16).toUpperCase() : String(value)
+  } else if (typeof code === 'string' && /^E[A-Z0-9_]{1,30}$/.test(code)) id = code
+  const reason = id === '2' ? runtimeFailure(stderr) : {
+    EACCES: '系统拒绝执行，请核对当前账号的执行权限', EPERM: '系统拒绝执行，请检查应用控制记录',
+    ENOENT: '未找到程序或启动目录，请重新安装插件', ETIMEDOUT: '程序未及时响应',
+    '0xC0000135': '系统找不到所需的动态链接库', '0xC0000139': '系统找不到所需的函数入口',
+    '0xC000007B': '程序或依赖库的格式与系统不兼容', '0xC000001D': '处理器不支持所需指令',
+    '0xC0000005': '程序发生内存访问异常', '0xC0000142': '动态链接库初始化失败',
+    10: '请检查知识库路径和索引目录中的链接', 11: '无法访问本地文件，请检查目录和模型文件权限',
+    12: '请检查向量模型配置和 .wekbgo 索引是否可用', 13: '无法打开知识库目录',
+    0: '程序在就绪前退出，请确认已完整升级插件',
+  }[id]
+  return new ProgramError(stage + '失败（' + id + '）' + (reason ? '：' + reason : '，请检查系统应用程序日志'))
+}
+
 async function verifyBinary() {
-  const digest = await readFile(bin + '.sha256', 'utf8')
-  if (createHash('sha256').update(await readFile(bin)).digest('hex') !== digest.trim()) {
-    throw new Error('知识库程序校验失败')
+  let digest, bytes
+  try {
+    digest = await readFile(bin + '.sha256', 'utf8')
+    bytes = await readFile(bin)
+  } catch (err) {
+    if (err.code === 'ENOENT') throw new ProgramError('缺少知识库程序或校验文件。请安装完整的 .tgz 插件包，或在插件源码目录运行 npm run build')
+    throw new ProgramError('无法读取知识库程序或校验文件，请检查插件目录的读取权限')
+  }
+  if (createHash('sha256').update(bytes).digest('hex') !== digest.trim()) {
+    throw new ProgramError('知识库程序校验失败，请重新安装完整的 .tgz 插件包')
   }
 }
 
 export async function checkLayout(env, signal) {
   await verifyBinary()
-  try { await promisify(execFile)(bin, ['--check-layout'], { env, windowsHide: true, timeout: 35000, signal }) }
+  const { WEKBGO_WINDOWS_COMPATIBILITY, ...checkEnv } = env
+  const native = nativeEnvironment(checkEnv, WEKBGO_WINDOWS_COMPATIBILITY === '1')
+  try { await promisify(execFile)(bin, ['--check-layout'], { ...launch, env: native, timeout: 35000, signal }) }
   catch { throw new Error('请检查本地布局模型及 ONNX Runtime') }
 }
 
-export async function checkLayoutService(host, { url, ref }, signal) {
-  await verifyBinary()
+export async function checkLayoutService(host, { url, ref, windowsCompatibility }, signal) {
   const env = { SYSTEMROOT: process.env.SYSTEMROOT, WEKBGO_LAYOUT_URL: url }
   if (ref) {
     const key = (await host.credentials?.resolve(ref))?.value
     if (!key) throw new Error('找不到所选凭据')
     env.WEKBGO_LAYOUT_KEY = key
   }
-  await promisify(execFile)(bin, ['--check-layout-service'], { env, windowsHide: true, timeout: 35000, signal })
-}
-
-export async function checkDirectory(dir) {
   await verifyBinary()
-  await promisify(execFile)(bin, ['--check-directory', dir], { windowsHide: true, timeout: 10000, env: { SYSTEMROOT: process.env.SYSTEMROOT } })
+  const native = nativeEnvironment(env, windowsCompatibility === true)
+  await promisify(execFile)(bin, ['--check-layout-service'], { ...launch, env: native, timeout: 35000, signal })
 }
 
 export async function startWorker(env) {
   await verifyBinary()
-  return new Worker(spawn(bin, [], { env, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore'] }))
+  const { WEKBGO_WINDOWS_COMPATIBILITY, ...workerEnv } = env
+  const native = nativeEnvironment(workerEnv, WEKBGO_WINDOWS_COMPATIBILITY === '1')
+  let worker, diagnostic = ''
+  const collect = chunk => { if (diagnostic.length < 4096) diagnostic += chunk.toString('utf8', 0, 4096 - diagnostic.length) }
+  try {
+    worker = new Worker(spawn(bin, [], { ...launch, env: native, stdio: ['pipe', 'pipe', 'pipe'] }))
+    worker.child.stderr.on('data', collect)
+    worker.child.stderr.on('error', () => {})
+    await once(worker.child, 'spawn')
+  } catch (err) {
+    throw startupFailure('知识库程序启动', err.code)
+  }
+  // spawn 只表示系统已创建进程；打开目录、加载模型和索引后才能接收请求。
+  try {
+    if (await worker.request('kb_ready', {}, undefined, 30000) !== true) throw new Error()
+  } catch (err) {
+    await worker.dispose()
+    throw startupFailure('知识库初始化', err.message === '知识库请求超时' ? 'ETIMEDOUT' : worker.child.exitCode, diagnostic)
+  } finally {
+    worker.child.stderr.off('data', collect).resume()
+    diagnostic = ''
+  }
+  return worker
 }
 
 export class Worker {

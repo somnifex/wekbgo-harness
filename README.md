@@ -19,11 +19,11 @@ WeKBGo-Harness 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-ha
 
 以下示例适用于 **Windows x64**，已在 DeepSeek Harness（DSH）`0.4.0-rc.1` 上验证。请先安装 DSH 桌面版，确认终端可执行 `dsh`。
 
-从 [v0.2.0 发行页](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.2.0) 下载 [Windows x64 插件包](https://github.com/somnifex/wekbgo-harness/releases/download/v0.2.0/wekbgo-harness-0.2.0.tgz) 和 [SHA256SUMS](https://github.com/somnifex/wekbgo-harness/releases/download/v0.2.0/SHA256SUMS)。在下载目录打开 PowerShell，核对安装包摘要后安装。
+从 [Releases](https://github.com/somnifex/wekbgo-harness/releases) 下载同一版本的 Windows x64 插件包和 SHA256SUMS。以下以 0.2.2 为例，在下载目录打开 PowerShell，核对安装包摘要后安装。
 
 ~~~powershell
-$package = 'wekbgo-harness-0.2.0.tgz'
-$hash = (Get-FileHash $package -Algorithm SHA256 -ErrorAction Stop).Hash
+$package = 'wekbgo-harness-0.2.2.tgz'
+$hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256 -ErrorAction Stop).Hash
 if ((Get-Content SHA256SUMS -ErrorAction Stop) -notcontains "$hash  $package") {
     throw '安装包校验失败'
 }
@@ -32,7 +32,9 @@ dsh plugin add "./$package"
 
 ### 添加资料
 
-在 DSH 侧栏打开 **WeKBGo 知识库**。可使用默认目录 `~/Knowledge`，也可选择 **新建知识库** 并指定已有文件夹。打开目标库后，点击 **导入文件**，或直接将 Markdown 笔记放入库内。
+在 DSH 侧栏打开 **WeKBGo 知识库**。新配置默认使用当前用户的 `~/WeKnowledge`，也可选择 **新建知识库** 并指定已有文件夹。已有配置中保存的目录保持不变。打开目标库后，点击 **导入文件**，或直接将 Markdown 笔记放入库内。
+
+Windows 下可使用普通账号运行，无需安装系统服务。遇到原生程序启动失败时，可在 **知识库设置 → 基本信息** 核对加载版本，并按需启用默认关闭的 **Windows 兼容模式**。适用范围和关闭方式见[Windows 启动与兼容性](plugins/wekbgo-harness/README.md#windows-启动与兼容性)。
 
 ### 在对话中检索
 
@@ -44,7 +46,7 @@ dsh plugin add "./$package"
 
 ## 可选组件
 
-Markdown、纯文本和默认词形匹配只需主包。v0.2.0 不分发可选 Python 组件包。需要本地解析 PDF、Office 文档、扫描件或使用随包的 BGE 语义模型时，可[按需安装依赖](plugins/wekbgo-harness/README.md#本地组件)或[自行生成离线包](plugins/wekbgo-harness/components/README.md#生成离线包)。旧版 Office 格式还需要 LibreOffice。
+Markdown、纯文本和默认词形匹配只需主包。0.2.2 主包包含原生程序和 BGE 模型，可选 Python 组件包单独构建。需要本地解析 PDF、Office 文档、扫描件或使用 BGE 语义模型时，可[按需安装依赖](plugins/wekbgo-harness/README.md#本地组件)或[自行生成离线包](plugins/wekbgo-harness/components/README.md#生成离线包)。旧版 Office 格式还需要 LibreOffice。
 
 检索也可接入 Ollama 或 OpenAI 兼容的嵌入服务。更换向量模型后需为各库重建索引。详见[向量检索与回退](plugins/wekbgo-harness/README.md#向量检索)。
 
@@ -56,7 +58,7 @@ Markdown、纯文本和默认词形匹配只需主包。v0.2.0 不分发可选 P
 
 ## 源码构建
 
-需要 Go 1.26 或更新版本、支持 CGO 的 C 编译器、npm，以及符合[插件清单](plugins/wekbgo-harness/package.json)要求的 Node.js。
+需要 Go 1.26 或更新版本、支持 CGO 的 C 编译器、npm，以及符合[插件清单](plugins/wekbgo-harness/package.json)要求的 Node.js。Windows 构建还需要 MinGW 的 `windres`，用于嵌入普通权限运行的应用清单。
 
 ~~~powershell
 git clone https://github.com/somnifex/wekbgo-harness.git

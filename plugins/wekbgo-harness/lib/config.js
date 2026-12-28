@@ -1,13 +1,13 @@
-import { checkDirectory, checkLayout } from './worker.js'
+import { checkLayout } from './worker.js'
 import { modelFiles } from './model.js'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
-import { access, stat, constants, realpath } from 'node:fs/promises'
+import { access, stat, constants, realpath, opendir, open, unlink, mkdtemp, rmdir } from 'node:fs/promises'
 import { isAbsolute, join, normalize, dirname, relative, sep } from 'node:path'
 
 export const defaults = {
-  configVersion: 1, outputBudget: 131072, root: '~/Knowledge', parser: 'auto', keepImages: true, keepTables: true, parseAll: false, parseBudget: 32,
+  configVersion: 1, outputBudget: 131072, root: '~/WeKnowledge', windowsCompatibility: false, parser: 'auto', keepImages: true, keepTables: true, parseAll: false, parseBudget: 32,
   mineruLayout: 'auto', mineruMode: 'compatible', mineruUrl: '', mineruModel: 'MinerU-4.0', mineruCredential: '',
   layoutUrl: '', layoutCredential: '', layoutModel: '',
   visionEdge: 2200, visionProvider: '', visionModel: '', reviewPreset: '',
@@ -100,21 +100,34 @@ export async function checkOverlap(root, roots) {
   }
 }
 
-// 只检查宿主可访问的目录，用户确认并保存之前不创建文件夹。
-export async function checkRoot(value) {
+// Windows 的 fs.access(W_OK) 不检查目录 ACL。用户确认后才用宿主身份试写。
+async function probeDirectory(parent, existing) {
+  const temp = await mkdtemp(join(parent, '.wekbgo-check-'))
+  try {
+    const path = join(existing ? parent : temp, '.wekbgo-check-' + randomUUID())
+    const file = await open(path, 'wx', 0o600)
+    try { await file.close() } finally { await unlink(path) }
+  } finally { await rmdir(temp) }
+}
+
+export async function checkRoot(value, write = false) {
   const root = libraryRoot(value)
   let parent = root
   for (;;) {
+    let info
     try {
-      const info = await stat(parent)
-      if (!info.isDirectory()) throw new Error('请选择文件夹')
-      if (process.platform === 'win32') await checkDirectory(parent)
-      else await access(parent, constants.R_OK | constants.W_OK | constants.X_OK)
-      return root
+      info = await stat(parent)
     } catch (error) {
       if (error.code !== 'ENOENT' || parent === dirname(parent)) throw error
       parent = dirname(parent)
+      continue
     }
+    if (!info.isDirectory()) throw new Error('请选择文件夹')
+    if (process.platform === 'win32') {
+      await (await opendir(parent)).close()
+      if (write) await probeDirectory(parent, parent === root)
+    } else await access(parent, constants.R_OK | constants.W_OK | constants.X_OK)
+    return root
   }
 }
 
@@ -138,13 +151,14 @@ export async function validateSettings(host, config, patch, signal) {
   }
   const env = await environment(host, candidate, true)
   if (env.WEKBGO_LAYOUT_MODEL) await checkLayout(env, signal)
-  if (env.WEKBGO_LAYOUT_URL) return { url: env.WEKBGO_LAYOUT_URL, ref: candidate.layoutCredential }
+  if (env.WEKBGO_LAYOUT_URL) return { url: env.WEKBGO_LAYOUT_URL, ref: candidate.layoutCredential, windowsCompatibility: candidate.windowsCompatibility }
 }
 
 export async function environment(ctx, config, checkOnly = false) {
   if (config.configVersion !== 1) throw new Error('配置版本不兼容')
   if (!Number.isSafeInteger(config.outputBudget) || config.outputBudget < 256 || config.outputBudget > 2097152) throw new Error('输出预算无效')
   const env = {}
+  if (config.windowsCompatibility === true) env.WEKBGO_WINDOWS_COMPATIBILITY = '1'
   for (const k of ['PATH','ProgramFiles','SYSTEMROOT','WINDIR','TMPDIR','TMP','TEMP','HOME','USERPROFILE','LOCALAPPDATA','APPDATA','LANG','TESSDATA_PREFIX','WEKBGO_PYTHON','WEKBGO_EMBEDDING_PYTHON','WEKBGO_SHEET_ROWS']) {
     if (process.env[k]) env[k] = process.env[k]
   }
