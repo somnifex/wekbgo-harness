@@ -35,7 +35,7 @@
                 variant="light"
                 size="small"
                 style="margin-left: 8px;"
-              >{{ systemInfo.edition === 'lite' ? 'Lite' : 'Standard' }}</t-tag>
+              >{{ systemInfo.edition === 'lite' ? 'Harness' : 'Standard' }}</t-tag>
               <span v-if="systemInfo?.commit_id && systemInfo.commit_id !== 'unknown'" class="commit-info">
                 ({{ systemInfo.commit_id }})
               </span>

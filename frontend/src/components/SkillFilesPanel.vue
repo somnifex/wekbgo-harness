@@ -117,7 +117,7 @@
 import { toCssPx } from '@/utils/zoom'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import hljs from 'highlight.js'
+import { highlightCode } from '@/utils/codeHighlight'
 import 'katex/dist/katex.min.css'
 import { copyWithToast } from '@/utils/clipboard'
 import { getFileIcon } from '@/utils/files'
@@ -411,18 +411,7 @@ const imageSrc = computed(() => {
 function highlightText(text: string, path: string): string {
   const ext = extOf(path)
   const lang = langMap[ext] || ext
-  if (lang && hljs.getLanguage(lang)) {
-    try {
-      return hljs.highlight(text, { language: lang }).value
-    } catch {
-      /* fall through */
-    }
-  }
-  try {
-    return hljs.highlightAuto(text).value
-  } catch {
-    return text.replace(/[&<>]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[ch] || ch))
-  }
+  return highlightCode(text, lang).html
 }
 
 function formatFrontmatterValue(raw: string): { value: string; code: boolean } {

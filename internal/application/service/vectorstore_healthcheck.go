@@ -2,11 +2,14 @@ package service
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,10 +24,13 @@ import (
 	secutils "github.com/somnifex/wekbgo/internal/utils"
 	"github.com/tencent/vectordatabase-sdk-go/tcvectordb"
 	"github.com/weaviate/weaviate-go-client/v5/weaviate"
-	"github.com/weaviate/weaviate-go-client/v5/weaviate/auth"
 	wgrpc "github.com/weaviate/weaviate-go-client/v5/weaviate/grpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	health "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -39,7 +45,7 @@ func (s *vectorStoreService) TestConnection(
 ) (string, error) {
 	switch engineType {
 	case types.ElasticsearchRetrieverEngineType:
-		return testElasticsearchConnection(ctx, config)
+		return DetectElasticsearchVersion(ctx, config)
 	case types.PostgresRetrieverEngineType:
 		return testPostgresConnection(ctx, config)
 	case types.QdrantRetrieverEngineType:
@@ -63,7 +69,7 @@ func (s *vectorStoreService) TestConnection(
 	}
 }
 
-func testElasticsearchConnection(ctx context.Context, config types.ConnectionConfig) (string, error) {
+func DetectElasticsearchVersion(ctx context.Context, config types.ConnectionConfig) (string, error) {
 	// Use plain HTTP GET to the root endpoint instead of the go-elasticsearch SDK.
 	// The v8 SDK's TypedClient performs a product check that rejects ES7 servers,
 	// so we use a raw HTTP request to support both v7 and v8.
@@ -99,7 +105,7 @@ func testElasticsearchConnection(ctx context.Context, config types.ConnectionCon
 	// Parse version from response: {"version": {"number": "7.10.1"}, ...}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if err != nil {
-		return "", nil // connected but version unknown
+		return "", errors.NewBadRequestError("cannot read Elasticsearch version")
 	}
 
 	var esInfo struct {
@@ -107,8 +113,8 @@ func testElasticsearchConnection(ctx context.Context, config types.ConnectionCon
 			Number string `json:"number"`
 		} `json:"version"`
 	}
-	if err := json.Unmarshal(body, &esInfo); err != nil {
-		return "", nil // connected but version unparseable
+	if json.Unmarshal(body, &esInfo) != nil || !(strings.HasPrefix(esInfo.Version.Number, "7.") || strings.HasPrefix(esInfo.Version.Number, "8.")) {
+		return "", errors.NewBadRequestError("Elasticsearch 7.x or 8.x required")
 	}
 
 	return esInfo.Version.Number, nil
@@ -248,55 +254,73 @@ func testTencentVectorDBConnection(ctx context.Context, config types.ConnectionC
 }
 
 func testWeaviateConnection(ctx context.Context, config types.ConnectionConfig) (string, error) {
-	testCtx, cancel := context.WithTimeout(ctx, connectionTestTimeout)
+	_, version, err := OpenWeaviate(ctx, config, false)
+	return version, err
+}
+
+// The SDK accepts a custom HTTP transport or AuthConfig. The headers option
+// applies to both protocols and keeps the configured HTTP transport in use.
+func OpenWeaviate(ctx context.Context, config types.ConnectionConfig, useGRPC bool) (*weaviate.Client, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, connectionTestTimeout)
 	defer cancel()
-
-	host := config.Host
-	if host == "" {
-		host = "weaviate:8080"
+	if config.Host == "" {
+		config.Host = "weaviate:8080"
 	}
-	grpcAddress := config.GrpcAddress
-	if grpcAddress == "" {
-		grpcAddress = "weaviate:50051"
+	if config.GrpcAddress == "" {
+		host, _, err := net.SplitHostPort(config.Host)
+		if err != nil {
+			host = config.Host
+		}
+		config.GrpcAddress = net.JoinHostPort(host, "50051")
 	}
-	scheme := config.Scheme
-	if scheme == "" {
-		scheme = "http"
+	if config.Scheme == "" {
+		config.Scheme = "http"
 	}
-
-	weaviateCfg := weaviate.Config{
-		Host:             host,
-		ConnectionClient: secutils.NewSSRFSafeHTTPClient(secutils.DefaultSSRFSafeHTTPClientConfig()),
-		GrpcConfig: &wgrpc.Config{
-			Host: grpcAddress,
-		},
-		Scheme: scheme,
+	if config.Scheme != "http" && config.Scheme != "https" {
+		return nil, "", errors.NewValidationError("invalid Weaviate HTTP scheme")
 	}
+	if err := secutils.ValidateURLForSSRF(config.GrpcAddress); err != nil {
+		return nil, "", errors.NewBadRequestError("invalid Weaviate gRPC address")
+	}
+	cfg := weaviate.Config{Host: config.Host, Scheme: config.Scheme, ConnectionClient: secutils.NewSSRFSafeHTTPClient(secutils.DefaultSSRFSafeHTTPClientConfig()), Headers: map[string]string{}}
 	if config.APIKey != "" {
-		weaviateCfg.AuthConfig = auth.ApiKey{Value: config.APIKey}
+		cfg.Headers["Authorization"] = "Bearer " + config.APIKey
 	}
-
-	// Weaviate Go client v5 does not expose a Close() method;
-	// it uses HTTP + gRPC transports that are managed internally.
-	client, err := weaviate.NewClient(weaviateCfg)
+	httpClient, err := weaviate.NewClient(cfg)
 	if err != nil {
-		logger.Warnf(ctx, "Weaviate connection test failed: %v", err)
-		return "", errors.NewBadRequestError("failed to create weaviate client: invalid configuration")
+		return nil, "", errors.NewBadRequestError("invalid Weaviate HTTP configuration")
 	}
-
-	isReady, err := client.Misc().ReadyChecker().Do(testCtx)
-	if err != nil || !isReady {
-		logger.Warnf(ctx, "Weaviate connection test failed: ready=%v, err=%v", isReady, err)
-		return "", errors.NewBadRequestError("failed to connect to weaviate: server not ready or authentication failed")
+	ready, err := httpClient.Misc().ReadyChecker().Do(ctx)
+	if err != nil || !ready {
+		return nil, "", errors.NewBadRequestError("Weaviate HTTP channel unavailable")
 	}
-
-	// Detect version via /v1/meta
-	meta, err := client.Misc().MetaGetter().Do(testCtx)
+	meta, err := httpClient.Misc().MetaGetter().Do(ctx)
 	if err != nil || meta == nil {
-		return "", nil // connected but version unknown
+		return nil, "", errors.NewBadRequestError("cannot read Weaviate metadata")
 	}
-
-	return meta.Version, nil
+	secure := config.Scheme == "https"
+	creds := insecure.NewCredentials()
+	if secure {
+		creds = credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})
+	}
+	conn, err := grpc.NewClient(config.GrpcAddress, grpc.WithTransportCredentials(creds), grpc.WithContextDialer(secutils.SSRFSafeGRPCDialer))
+	if err != nil {
+		return nil, "", errors.NewBadRequestError("invalid Weaviate gRPC configuration")
+	}
+	defer conn.Close()
+	if config.APIKey != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, "authorization", cfg.Headers["Authorization"])
+	}
+	state, err := health.NewHealthClient(conn).Check(ctx, &health.HealthCheckRequest{})
+	if err != nil || state.GetStatus() != health.HealthCheckResponse_SERVING {
+		return nil, "", errors.NewBadRequestError("Weaviate gRPC query channel unavailable")
+	}
+	if !useGRPC {
+		return httpClient, meta.Version, nil
+	}
+	cfg.GrpcConfig = &wgrpc.Config{Host: config.GrpcAddress, Secured: secure}
+	client, err := weaviate.NewClient(cfg)
+	return client, meta.Version, err
 }
 
 // testDorisConnection 通过 MySQL 协议（database/sql + go-sql-driver）
@@ -341,6 +365,9 @@ func testDorisConnection(ctx context.Context, config types.ConnectionConfig) (st
 	}
 
 	var version string
+	if err := CheckDorisBackends(testCtx, config); err != nil {
+		return "", err
+	}
 	if err := db.QueryRowContext(testCtx, "SELECT @@version").Scan(&version); err != nil {
 		logger.Warnf(ctx, "Doris version detection failed: %v", err)
 		return "", nil
@@ -355,6 +382,40 @@ func testDorisConnection(ctx context.Context, config types.ConnectionConfig) (st
 // supported OpenSearch version, and has the k-NN plugin installed. The driver
 // owns the probe logic; a generic message is returned on failure so cluster
 // internals are not surfaced to the API caller.
+// CheckDorisBackends uses the FE health endpoint, which reports live BEs.
+func CheckDorisBackends(ctx context.Context, config types.ConnectionConfig) error {
+	host, port, err := net.SplitHostPort(config.Addr)
+	mysqlPort, parseErr := strconv.Atoi(port)
+	if config.HTTPPort == 0 {
+		config.HTTPPort = 8030
+	}
+	if err != nil || parseErr != nil || host == "" || mysqlPort < 1 || mysqlPort > 65535 || mysqlPort == config.HTTPPort || config.HTTPPort < 1 || config.HTTPPort > 65535 {
+		return errors.NewValidationError("invalid Doris FE ports")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort(host, strconv.Itoa(config.HTTPPort))+"/api/health", nil)
+	if err != nil {
+		return errors.NewBadRequestError("invalid Doris FE endpoint")
+	}
+	req.SetBasicAuth(config.Username, config.Password)
+	client := secutils.NewSSRFSafeHTTPClient(secutils.DefaultSSRFSafeHTTPClientConfig())
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return errors.NewBadRequestError("Doris FE HTTP unavailable")
+	}
+	defer resp.Body.Close()
+	var result struct {
+		Data struct {
+			Online int `json:"online_backend_num"`
+		} `json:"data"`
+		Online int `json:"online_backend_num"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result) != nil || result.Data.Online+result.Online < 1 {
+		return errors.NewBadRequestError("Doris requires at least one available BE")
+	}
+	return nil
+}
+
 func testOpenSearchConnection(ctx context.Context, config types.ConnectionConfig) (string, error) {
 	if config.Addr == "" {
 		return "", errors.NewBadRequestError("failed to create opensearch connection: addr is required")

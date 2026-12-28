@@ -276,6 +276,8 @@ type MemoryExtractPayload struct {
 
 // ExtractChunkPayload represents the extract chunk task payload
 type ExtractChunkPayload struct {
+	DocumentClaim
+	KnowledgeBaseID string `json:"knowledge_base_id,omitempty"`
 	TracingContext
 
 	ChunkID string `json:"chunk_id"`
@@ -294,6 +296,7 @@ type ExtractChunkPayload struct {
 
 // DocumentProcessPayload represents the document process task payload
 type DocumentProcessPayload struct {
+	MultimodalFromDocument bool `json:"multimodal_from_document,omitempty"`
 	TracingContext
 	RequestId string `json:"request_id"`
 
@@ -338,6 +341,7 @@ type FAQImportPayload struct {
 
 // QuestionGenerationPayload represents the question generation task payload
 type QuestionGenerationPayload struct {
+	DocumentClaim
 	TracingContext
 
 	KnowledgeBaseID string `json:"knowledge_base_id"`
@@ -382,6 +386,7 @@ type QuestionGenerationPayload struct {
 
 // SummaryGenerationPayload represents the summary generation task payload
 type SummaryGenerationPayload struct {
+	DocumentClaim
 	TracingContext
 
 	KnowledgeBaseID string `json:"knowledge_base_id"`
@@ -516,6 +521,7 @@ type KnowledgeMoveProgress struct {
 // ManualProcessPayload represents the manual knowledge processing task payload.
 // Used for both create (publish) and update operations.
 type ManualProcessPayload struct {
+	Attempt int `json:"attempt,omitempty"`
 	TracingContext
 	RequestId string `json:"request_id"`
 
@@ -528,7 +534,12 @@ type ManualProcessPayload struct {
 
 // ImageMultimodalPayload represents the image multimodal processing task payload.
 type ImageMultimodalPayload struct {
+	// ParserCaption reuses a verified parser result when an image vector needs a caption chunk.
+	ParserCaption string `json:"parser_caption,omitempty"`
+	DocumentClaim
 	TracingContext
+	// Written only by the worker, in the same transaction as the image chunks.
+	ResultChunkIDs []string `json:"result_chunk_ids,omitempty"`
 
 	KnowledgeID     string `json:"knowledge_id"`
 	KnowledgeBaseID string `json:"knowledge_base_id"`
@@ -588,6 +599,7 @@ type ImageMultimodalPayload struct {
 
 // KnowledgePostProcessPayload represents the knowledge post process task payload.
 type KnowledgePostProcessPayload struct {
+	DocumentClaim
 	TracingContext
 	RefreshReferencesOnly bool `json:"refresh_references_only,omitempty"`
 
@@ -642,4 +654,11 @@ type KBCloneProgress struct {
 	Error     string            `json:"error" extensions:"x-agent"`     // 错误信息
 	CreatedAt int64             `json:"created_at"`                     // 任务创建时间
 	UpdatedAt int64             `json:"updated_at"`                     // 最后更新时间
+}
+
+// DocumentClaim is empty on legacy tasks. New deliveries must still own this
+// exact lease before committing an image receipt or starting post-processing.
+type DocumentClaim struct {
+	PendingOpID int64 `json:"pending_op_id,omitempty"`
+	ClaimEpoch  int64 `json:"claim_epoch,omitempty"`
 }

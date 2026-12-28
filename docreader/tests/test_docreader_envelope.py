@@ -125,6 +125,10 @@ class DocReaderEnvelopeStartupTest(unittest.TestCase):
         def create_server(pool, **kwargs):
             nonlocal port
             pools.append(pool)
+            options = dict(kwargs["options"])
+            self.assertEqual(options["grpc.experimental.tcp_max_read_buffer_size"], 4 << 20)
+            for direction in ("send", "receive"):
+                self.assertEqual(options[f"grpc.max_{direction}_message_length"], limit + (1 << 20))
             server = real_server(pool, **kwargs)
             bind = server.add_insecure_port
 
@@ -153,7 +157,7 @@ class DocReaderEnvelopeStartupTest(unittest.TestCase):
 
         try:
             with patch.object(main, "CONFIG", cfg), \
-                    patch.dict(os.environ, {"GRPC_AUTH_TOKEN": ""}), \
+                    patch.dict(os.environ, {"DOCREADER_ALLOW_UNAUTHENTICATED": "true"}, clear=True), \
                     patch.object(main.grpc, "server", create_server), \
                     patch.object(main, "DocReaderServicer", return_value=service), \
                     patch.object(main, "load_tls_credentials", return_value=None), \

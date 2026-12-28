@@ -56,8 +56,7 @@ func readStreamLoadResponse(body io.Reader) ([]byte, error) {
 
 // streamLoadResponse 是 Doris FE/BE 返回的 Stream Load 结果体。
 //
-// 关键字段：Status 应为 "Success" 或 "Publish Timeout"（后者表示数据已写入但发布事务超时，
-// 仍视为成功）。其它状态都视为失败。
+// 只有 Success 且完整写入才算成功。Publish Timeout 表示已提交，尚未确认可见性。
 type streamLoadResponse struct {
 	TxnId                  int64  `json:"TxnId"`
 	Label                  string `json:"Label"`
@@ -220,7 +219,12 @@ func (r *dorisRepository) streamLoadOnce(ctx context.Context,
 	}
 
 	switch result.Status {
-	case "Success", "Publish Timeout":
+	case "Publish Timeout":
+		return fmt.Errorf("Doris stream load committed but visibility unconfirmed (Publish Timeout): txn=%d label=%s", result.TxnId, result.Label)
+	case "Success":
+		if result.NumberFilteredRows != 0 || result.NumberLoadedRows != int64(len(rows)) || result.NumberTotalRows != int64(len(rows)) {
+			return fmt.Errorf("Doris stream load incomplete: expected %d, loaded %d, filtered %d", len(rows), result.NumberLoadedRows, result.NumberFilteredRows)
+		}
 		log.Infof("[Doris] Stream load %s OK: rows=%d, loaded=%d, label=%s",
 			table, result.NumberTotalRows, result.NumberLoadedRows, result.Label)
 		return nil

@@ -74,7 +74,7 @@
                       trigger="click"
                       @click="(action: any) => handleAction(action, store)"
                     >
-                      <t-button variant="text" shape="square" size="small" class="store-card__more">
+                      <t-button variant="text" shape="square" size="small" class="store-card__more" :aria-label="t('menu.moreActions')">
                         <AppIcon name="ellipsis" />
                       </t-button>
                     </t-dropdown>
@@ -82,6 +82,11 @@
                 </div>
                 <div class="store-card__subtitle">
                   <span class="store-card__type">{{ store.engine_type }}</span>
+                  <span v-if="store.available === false">{{ t('vectorStoreSettings.unavailable') }}</span>
+                  <template v-else-if="store.capabilities">
+                    <span v-if="store.capabilities.vector">{{ t('vectorStoreSettings.vector') }}</span>
+                    <span v-if="store.capabilities.keyword">{{ t('vectorStoreSettings.keyword') }}</span>
+                  </template>
                   <template v-if="getStoreEndpoint(store)">
                     <span class="store-card__sep">·</span>
                     <span class="store-card__endpoint" :title="getStoreEndpoint(store)">{{ getStoreEndpoint(store) }}</span>
@@ -193,7 +198,7 @@
             </div>
             <template v-if="selectedType">
               <template v-for="field in selectedType.connection_fields" :key="field.name">
-                <div v-if="field.sensitive || form.connection_config[field.name]" class="readonly-row">
+                <div v-if="field.sensitive || (form.connection_config[field.name] != null && form.connection_config[field.name] !== '')" class="readonly-row">
                   <span class="readonly-label">{{ fieldLabel(field.name) }}</span>
                   <span class="readonly-value">
                     {{ field.sensitive ? '********' : form.connection_config[field.name] }}
@@ -203,9 +208,9 @@
             </template>
             <template v-if="selectedType?.index_fields?.length">
               <template v-for="field in selectedType.index_fields" :key="field.name">
-                <div v-if="form.index_config[field.name]" class="readonly-row">
+                <div v-if="form.index_config[field.name] != null && form.index_config[field.name] !== ''" class="readonly-row">
                   <span class="readonly-label">{{ fieldLabel(field.name) }}</span>
-                  <span class="readonly-value">{{ form.index_config[field.name] }}</span>
+                  <span class="readonly-value">{{ indexValueLabel(field.name, form.index_config[field.name]) }}</span>
                 </div>
               </template>
             </template>
@@ -319,7 +324,7 @@
                   v-model="form.index_config[field.name]"
                   :placeholder="field.default?.toString() || ''"
                 >
-                  <t-option v-for="opt in field.enum" :key="opt" :value="opt" :label="opt" />
+                  <t-option v-for="opt in field.enum" :key="opt" :value="opt" :label="indexValueLabel(field.name, opt)" />
                 </t-select>
 
                 <!-- 数字 → number input -->
@@ -489,11 +494,30 @@ const formRules = computed(() => {
 const indexNamePattern = /^[a-zA-Z][a-zA-Z0-9_-]{0,127}$/
 
 // ===== Methods =====
+const indexValueLabel = (name: string, value: unknown): string => {
+  if (name === 'analyzer_mode') {
+    if (value === 'multi') return t('vectorStoreSettings.fields.analyzerMulti')
+    if (value === 'legacy') return t('vectorStoreSettings.fields.analyzerLegacy')
+    return t('vectorStoreSettings.fields.analyzerAuto')
+  }
+  return String(value ?? '')
+}
+const fieldLabels: Record<string, string> = {
+  number_of_shards: 'shards', shard_number: 'shards', shards_num: 'shards', desired_shard_count: 'shards',
+  number_of_replicas: 'replicas', replication_factor: 'replicas', replica_number: 'replicas', replication_num: 'replicas',
+  metric_type: 'metric', analyzer_mode: 'analyzer',
+}
 const fieldLabel = (name: string): string => {
-  const key = `vectorStoreSettings.fields.${name}`
+  if (form.value.engine_type === 'doris') {
+    if (name === 'addr') return t('vectorStoreSettings.fields.mysql')
+    if (name === 'collection_prefix') return t('vectorStoreSettings.fields.tablePrefix')
+  }
+  const key = 'vectorStoreSettings.fields.' + (fieldLabels[name] || name)
   const translated = t(key)
-  // If i18n key not found, vue-i18n returns the key itself — fall back to field name
-  return translated === key ? name : translated
+  if (translated !== key) return translated
+  const schema = selectedType.value
+  return [...(schema?.connection_fields || []), ...(schema?.index_fields || [])]
+    .find(f => f.name === name)?.description || t('vectorStoreSettings.advancedIndexConfig')
 }
 
 // Distinguish replica fields (max 10) from shard fields (max 64) for input bounds

@@ -17,6 +17,10 @@ func RegisterModelRoutes(
 	ch *handler.ModelChannelHandler,
 	g *rbacGuards,
 ) {
+	governance := r.Group("/model-governance", g.SystemAdmin())
+	governance.GET("/policy", handler.ModelPolicy)
+	governance.PUT("/policy", handler.UpdateModelPolicy)
+	governance.GET("/usage", handler.ModelReport)
 	models := g.apiKeyGroup(r.Group("/models"), apiKeyPlatform(types.APIKeyCapabilityManageModels))
 	{
 		models.GET("/providers", handler.ListModelProviders)

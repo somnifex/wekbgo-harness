@@ -19,8 +19,7 @@ const restartInterruptedMessage = "Task interrupted due to application restart"
 // due to an unexpected application restart.
 //
 // In Lite mode (no REDIS_ADDR) normal queued tasks live in process memory, so
-// a "processing" row at startup is orphaned unless it has a durable wiki op
-// that can be re-triggered.
+// a "processing" row at startup is orphaned unless durable work still owns it.
 //
 // Distributed mode is intentionally different: Asynq persists queued/retry
 // tasks, and another replica may still be executing the same knowledge. A
@@ -39,12 +38,15 @@ func resetPendingTasks(db *gorm.DB) {
 		staleCutoff = time.Now().Add(-resetPendingStaleWindow)
 	}
 
-	// Resolve Lite-mode orphaned knowledge rows first. A finalizing row whose
-	// ONLY remaining slot is backed by a durable wiki op is excluded and resumed
-	// by recoverPendingWikiTasks after handlers are registered. Rows with other
-	// outstanding in-memory subtasks still fail: the wiki op cannot recover them.
+	// Lite has one process. Revoke leases lost with its in-memory queue.
+	// A distributed startup must never revoke another worker's lease.
 	var stuckKnowledge []types.Knowledge
 	if !distributed {
+		if err := db.Model(&types.TaskPendingOp{}).
+			Where("scope = ? AND op IN ?", types.TaskScopeDocument, []string{"running", "sent"}).
+			Updates(map[string]any{"op": "ready", "claimed_at": nil}).Error; err != nil {
+			logger.Warnf(ctx, "reset document leases: %v", err)
+		}
 		if err := stuckKnowledgeParseQuery(db).
 			Select("id").Find(&stuckKnowledge).Error; err != nil {
 			logger.Warnf(ctx, "resetPendingTasks: list stuck knowledge failed: %v", err)
@@ -136,27 +138,32 @@ func resetPendingTasks(db *gorm.DB) {
 	}
 }
 
+// Match the same KB, document and attempt as dispatchDocumentWork. A previous
+// attempt's work must not keep an orphaned upload alive after restart.
+const currentDocumentOps = `SELECT 1 FROM task_pending_ops t
+ WHERE t.scope = ? AND t.scope_id = knowledges.id
+ AND t.dedup_key = knowledges.knowledge_base_id || '/' || CAST((SELECT COALESCE(MAX(attempt),0)
+ FROM knowledge_processing_spans WHERE knowledge_id = knowledges.id) AS TEXT)
+ AND t.op IN ('ready','sent','running')`
+
 func stuckKnowledgeParseQuery(db *gorm.DB) *gorm.DB {
-	q := db.Model(&types.Knowledge{}).
+	return db.Model(&types.Knowledge{}).
 		Where("parse_status IN ?", resettableParseStatuses()).
-		// Wiki ingest ops are persisted independently from the task trigger.
-		// When wiki owns the only outstanding slot, keeping this finalizing row
-		// alive lets startup recreate the trigger and finish cleanly. A count
-		// above one means at least one non-wiki in-memory subtask was also lost.
+		Where(`NOT (parse_status IN ? AND EXISTS (`+currentDocumentOps+`))`,
+			[]string{types.ParseStatusProcessing, types.ParseStatusFinalizing}, types.TaskScopeDocument).
 		Where(`NOT (parse_status = ? AND pending_subtasks_count = 1 AND EXISTS (
 			SELECT 1 FROM task_pending_ops
-			WHERE task_pending_ops.task_type = ?
-			  AND task_pending_ops.scope = ?
-			  AND task_pending_ops.dedup_key = knowledges.id
-			  AND task_pending_ops.op = ?
-		))`, types.ParseStatusFinalizing, types.TypeWikiIngest,
-			types.TaskScopeKnowledgeBase, "ingest")
-	return q
+			WHERE task_type = ? AND scope = ? AND scope_id = knowledges.knowledge_base_id
+			AND dedup_key = knowledges.id AND op = ?
+		))`, types.ParseStatusFinalizing, types.TypeWikiIngest, types.TaskScopeKnowledgeBase, "ingest")
 }
 
 func stuckKnowledgeSummaryQuery(db *gorm.DB) *gorm.DB {
 	return db.Model(&types.Knowledge{}).
-		Where("summary_status IN ?", []string{types.SummaryStatusPending, types.SummaryStatusProcessing})
+		Where("summary_status IN ?", []string{types.SummaryStatusPending, types.SummaryStatusProcessing}).
+		Where(`NOT (parse_status IN ? AND EXISTS (`+currentDocumentOps+` AND t.task_type IN ?))`,
+			[]string{types.ParseStatusProcessing, types.ParseStatusFinalizing}, types.TaskScopeDocument,
+			[]string{types.TypeSummaryGeneration, types.TypeKnowledgePostProcess})
 }
 
 func stuckSyncLogQuery(db *gorm.DB, distributed bool, staleCutoff time.Time) *gorm.DB {

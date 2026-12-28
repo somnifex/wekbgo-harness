@@ -3,6 +3,7 @@ package vlm
 import (
 	"context"
 	"errors"
+	"github.com/somnifex/wekbgo/internal/models/api"
 
 	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/types"
@@ -42,6 +43,7 @@ type PredictOptions struct {
 
 // Config holds the configuration needed to create a VLM instance.
 type Config struct {
+	Billing       api.Billing `json:"-"`
 	Source        types.ModelSource
 	BaseURL       string
 	ModelName     string
@@ -74,6 +76,7 @@ func ConfigFromModel(m *types.Model) *Config {
 	}
 	return &Config{
 		ModelID:        m.ID,
+		Billing:        api.Billing{ChannelID: m.ChannelID},
 		APIKey:         m.Parameters.APIKey,
 		BaseURL:        m.Parameters.BaseURL,
 		ModelName:      m.Name,
@@ -81,7 +84,7 @@ func ConfigFromModel(m *types.Model) *Config {
 		InterfaceType:  ifType,
 		Provider:       m.Parameters.Provider,
 		MaxConcurrency: m.Parameters.MaxConcurrency,
-		Spec:           m.Parameters.Spec,
+		Spec:           m.Parameters.GenerationSpec(),
 		Extra:          stringMapToAnyMap(m.Parameters.ExtraConfig),
 		CustomHeaders:  m.Parameters.CustomHeaders,
 	}

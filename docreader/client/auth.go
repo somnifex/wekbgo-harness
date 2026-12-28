@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"os"
+	"strings"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -43,6 +44,33 @@ func LoadAuthConfigFromEnv() *AuthConfig {
 	}
 }
 
+// LoadAuthConfigForAddress scopes environment credentials to the configured
+// endpoint. Only the bundled service can read the private Docker volume.
+func LoadAuthConfigForAddress(addr string) (*AuthConfig, error) {
+	cfg := LoadAuthConfigFromEnv()
+	target := strings.TrimSpace(os.Getenv("DOCREADER_ADDR"))
+	if target == "" {
+		target = "docreader:50051"
+	}
+	if addr != target {
+		cfg.AuthToken, cfg.CertFile, cfg.KeyFile, cfg.ServerName = "", "", "", ""
+	}
+	cfg.AuthToken = strings.TrimSpace(cfg.AuthToken)
+	path := strings.TrimSpace(os.Getenv("DOCREADER_BUNDLED_TOKEN_FILE"))
+	if addr != "docreader:50051" || path == "" || cfg.AuthToken != "" {
+		return cfg, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read bundled DocReader token: %w", err)
+	}
+	cfg.AuthToken = strings.TrimSpace(string(data))
+	if cfg.AuthToken == "" {
+		return nil, fmt.Errorf("empty bundled DocReader token")
+	}
+	return cfg, nil
+}
+
 // BuildDialOptions returns the gRPC DialOptions that apply the configured
 // transport credentials and per-RPC token. Callers should append their own
 // per-call options (load balancer, message size, etc.).
@@ -67,9 +95,7 @@ func (c *AuthConfig) BuildDialOptions(maxMsgSize int) ([]grpc.DialOption, error)
 	}
 
 	if c.AuthToken != "" {
-		// Only allow per-RPC tokens to ride a secured channel. This mirrors
-		// gRPC's own oauth2 credentials behaviour and prevents the bearer
-		// token from leaking on plaintext connections.
+		// Enforce TLS on secure deployments, including after reconnects.
 		opts = append(opts, grpc.WithPerRPCCredentials(&tokenAuth{
 			token:           c.AuthToken,
 			requireTLSGuard: c.TLSEnabled,

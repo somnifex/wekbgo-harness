@@ -1,17 +1,24 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../frontend/public/brand/logo-dark.svg">
-  <img src="../frontend/public/brand/logo.svg" width="90" alt="">
-</picture>
+# WeKBGo-Harness 文档
 
-# WeKBGo 文档
+[项目首页](../README.md) · [更新日志](../CHANGELOG.md) · [参与贡献](../CONTRIBUTING.md)
 
-[项目首页](../README.md) · [更新日志](../CHANGELOG.md) · [配置模板](../.env.example)
+## 个人知识库插件
 
-## 使用与部署
+| 任务 | 参考资料 |
+| --- | --- |
+| 首次使用 | [安装插件并保存第一条笔记](../README.md#快速开始) · [安装离线组件](../plugins/wekbgo-harness/components/README.md) |
+| 导入原件 | [导入、取消与恢复任务](../plugins/wekbgo-harness/README.md#导入与任务) · [文档解析与 MinerU](../plugins/wekbgo-harness/README.md#文档解析) |
+| 检索资料 | [选择向量模型、重建与回退](../plugins/wekbgo-harness/README.md#向量检索) · [会话工具](../plugins/wekbgo-harness/README.md#会话工具) |
+| 保护数据 | [备份与外部服务](../README.md#数据与隐私) · [模型来源](../plugins/wekbgo-harness/README.md#模型来源) |
+| 开发与发布 | [构建与测试](../CONTRIBUTING.md#插件开发) · [验证记录](harness/README.md) · [性能数据](harness/benchmark.csv) · [发布指南](harness/release.md) |
+
+## WeKBGo 服务端
+
+下列资料适用于[独立部署的服务端](../SERVER.md)。安装 DSH 插件无需准备 Docker、数据库服务或[部署环境文件](../.env.example)。
 
 | 任务 | 操作指南 |
 | --- | --- |
-| 首次安装 | [准备源码](../README.md#快速开始) → [配置环境](deployment.md#初次配置) → [启动服务](deployment.md#启动与检查) → [创建管理员](deployment.md#首位系统管理员) |
+| 首次安装 | [准备源码](../SERVER.md#快速开始) → [配置环境](deployment.md#初次配置) → [启动服务](deployment.md#启动与检查) → [创建管理员](deployment.md#首位系统管理员) |
 | 使用知识库 | [建库与首次检索](getting-started.md) · [切换与置顶](getting-started.md#切换与置顶知识库) · [切换主题](getting-started.md#切换主题) · [图库设置](getting-started.md#图库设置) |
 | 团队协作 | [分配权限](permissions.md#给团队分配权限) · [选择角色模板](permissions.md#选择角色模板) · [核对权限变更](permissions.md#核对权限变更) · [可见范围与发布](permissions.md#可见范围与发布) · [交接与注销](permissions.md#交接与注销) |
 | 接入应用 | [授权给应用](permissions.md#给应用和-mcp-客户端授权) · [REST API 示例](integrations.md) · [代用户调用](integrations.md#应用代用户调用) · [MCP 客户端](integrations.md#连接-mcp-客户端) |
@@ -20,11 +27,12 @@
 
 默认部署可直接打开 [WeKBGo 使用指南](http://localhost:18080/help.html)。使用子路径部署时，请保留站点前缀，例如 `/wekbgo/help.html`。
 
-## 开发与维护
+### 服务端开发与维护
 
 | 模块 | 参考资料 |
 | --- | --- |
 | 参与开发 | [本地环境](../CONTRIBUTING.md#本地开发) · [回归测试](../CONTRIBUTING.md#回归测试) · [提交前检查](../CONTRIBUTING.md#提交前检查) |
+| 共享代码 | [WeKnora 适配验证记录](weknora/verification.md) · [上游许可](../LICENSE-WeKnora) |
 | 接口契约 | [API 手册](api.md) · [全部 REST 接口](api-index.md) · [Swagger JSON](swagger.json) · [Swagger YAML](swagger.yaml) · [生成与验证](../CONTRIBUTING.md#接口和文档) |
 | 前端 | [标志与主题](design/branding.md) · [来源定位测试](../frontend/tests/source-locate/README.md) |
 | 导入与解析 | [数据源连接器](../internal/datasource/README.md) · [DocReader](../docreader/README.md) · [离线安装包](../packages/README.md) · [图片处理管线](design/image-pipeline-naming.md) |

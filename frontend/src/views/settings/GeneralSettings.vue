@@ -123,10 +123,10 @@
         </div>
       </div>
 
-      <HostApprovalDefaultSetting v-if="authStore.isLiteMode" />
+      <HostApprovalDefaultSetting v-if="authStore.isHarnessMode" />
 
-      <!-- 自动下载更新开关 (Lite edition only) -->
-      <div class="setting-row" v-if="authStore.isLiteMode">
+      <!-- 自动下载更新开关 (Harness edition only) -->
+      <div class="setting-row" v-if="authStore.isHarnessMode">
         <div class="setting-info">
           <label>{{ $t('settings.autoCheckUpdate') }}</label>
           <p class="desc">{{ $t('settings.autoCheckUpdateDesc') }}</p>

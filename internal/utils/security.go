@@ -738,6 +738,8 @@ func stripRedirectSensitiveHeaders(req *http.Request) {
 // be shared across many clients to pool keep-alive connections globally.
 func NewSSRFSafeTransport(config SSRFSafeHTTPClientConfig) *http.Transport {
 	return &http.Transport{
+		MaxIdleConns:       100,
+		IdleConnTimeout:    90 * time.Second,
 		DisableKeepAlives:  config.DisableKeepAlives,
 		DisableCompression: config.DisableCompression,
 		// Dial with SSRF protection - validates resolved IPs before connecting
@@ -789,6 +791,13 @@ func newSSRFCheckRedirect(maxRedirects int) func(*http.Request, []*http.Request)
 // this wrapper directly.
 type SSRFValidatingRoundTripper struct {
 	Base http.RoundTripper
+}
+
+// CloseIdleConnections lets http.Client release the wrapped connection pool.
+func (t *SSRFValidatingRoundTripper) CloseIdleConnections() {
+	if closer, ok := t.Base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
 }
 
 func (t *SSRFValidatingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {

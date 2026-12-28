@@ -79,6 +79,18 @@ func (s *knowledgeService) ReplaceKnowledgeFile(ctx context.Context,
 	if !ok {
 		return nil, werrors.NewValidationError("文件名包含非法字符")
 	}
+	title := existing.Title
+	if title == existing.FileName {
+		title = safeFileName
+	}
+	if err := validateKnowledgeNames(safeFileName); err != nil {
+		return nil, err
+	}
+	if title != existing.Title {
+		if err := validateKnowledgeNames(title); err != nil {
+			return nil, err
+		}
+	}
 	if folderPath != "" {
 		safeFolderPath, ok := secutils.ValidateInput(folderPath)
 		if !ok {
@@ -94,7 +106,11 @@ func (s *knowledgeService) ReplaceKnowledgeFile(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	if _, err := resolveFileImportProcessConfig(ctx, kb, fileType, overrides, nil); err != nil {
+	eff, err := resolveFileImportProcessConfig(ctx, kb, fileType, overrides, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.validateImageModel(ctx, kb, eff, fileType); err != nil {
 		return nil, err
 	}
 
@@ -139,19 +155,10 @@ func (s *knowledgeService) ReplaceKnowledgeFile(ctx context.Context,
 	// mid-replacement (e.g. a sync task hitting its timeout).
 	cleanupCtx := context.WithoutCancel(ctx)
 
-	title := existing.Title
-	if title == existing.FileName {
-		title = safeFileName
-	}
 	previousMetadata := existing.Metadata
 	if len(previousMetadata) == 0 {
 		previousMetadata = types.JSON("{}") // metadata is NOT NULL; an empty JSON writes NULL
 	}
-
-	// Drop queued parse tasks of the previous source before the row
-	// points at the new file. The new TypeDocumentProcess task is
-	// enqueued later by ReparseKnowledge.
-	s.dequeueKnowledgeTasks(cleanupCtx, existing.ID)
 
 	sourceColumns := map[string]interface{}{
 		"title":            title,
@@ -168,7 +175,8 @@ func (s *knowledgeService) ReplaceKnowledgeFile(ctx context.Context,
 		"error_message":    "",
 		"updated_at":       time.Now(),
 	}
-	if err := s.repo.UpdateKnowledgeColumns(ctx, existing.ID, sourceColumns); err != nil {
+	job, err := s.replaceSource(ctx, kb, existing.ID, existing.FilePath, sourceColumns)
+	if err != nil {
 		current, readErr := s.repo.GetKnowledgeByID(cleanupCtx, existing.ID)
 		if readErr != nil || current == nil || current.FilePath != newPath {
 			logger.Errorf(ctx, "Failed to point knowledge %s at its replacement file: %v", existing.ID, err)
@@ -183,7 +191,7 @@ func (s *knowledgeService) ReplaceKnowledgeFile(ctx context.Context,
 	if err != nil {
 		logger.Errorf(ctx, "Reparse after replacing the file of knowledge %s failed, restoring source: %v",
 			existing.ID, err)
-		if rerr := s.repo.UpdateKnowledgeColumns(cleanupCtx, existing.ID, map[string]interface{}{
+		if _, rerr := s.replaceSource(cleanupCtx, kb, existing.ID, newPath, map[string]interface{}{
 			"title":            existing.Title,
 			"file_name":        existing.FileName,
 			"folder_path":      existing.FolderPath,
@@ -199,18 +207,17 @@ func (s *knowledgeService) ReplaceKnowledgeFile(ctx context.Context,
 		}); rerr != nil {
 			logger.Errorf(ctx, "Failed to restore the source of knowledge %s: %v", existing.ID, rerr)
 		}
-		s.discardReplacementFile(cleanupCtx, fileSvc, existing.ID, newPath)
+		if s.db == nil {
+			s.discardReplacementFile(cleanupCtx, fileSvc, existing.ID, newPath)
+		}
 		return nil, err
 	}
 
-	if existing.FilePath != newPath {
-		oldFileSvc, resolveErr := s.resolveFileServiceForPath(cleanupCtx, kb, existing.FilePath)
-		if resolveErr != nil {
-			logger.Warnf(ctx, "无法解析被替换文件的存储实例: %v", resolveErr)
-		} else if err := oldFileSvc.DeleteFile(cleanupCtx, existing.FilePath); err != nil {
-			logger.Warnf(ctx, "Failed to delete replaced file %s of knowledge %s: %v",
-				existing.FilePath, existing.ID, err)
+	if job != nil {
+		if err := s.db.WithContext(cleanupCtx).Model(job).Update("next_run_at", time.Now().UTC()).Error; err != nil {
+			logger.Warnf(cleanupCtx, "Deferred previous file cleanup: %v", err)
 		}
+		s.retryRetiredFiles(cleanupCtx, existing.ID)
 	}
 	recordKBActivity(ctx, s.audit, existing.KnowledgeBaseID, types.AuditActionKnowledgeUpdated,
 		"knowledge", existing.ID, types.AuditOutcomeAccepted, map[string]any{

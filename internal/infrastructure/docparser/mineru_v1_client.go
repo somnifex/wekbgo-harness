@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -52,9 +53,25 @@ const (
 	minerUProtocolTasks                        // MinerU 4.1+: Tasks API
 )
 
+// MinerUJobStore is scoped to one authorized file, endpoint and model.
+// Only identifiers are persisted, never signed URLs or credentials.
+type MinerUJobStore interface {
+	LoadJob() (MinerUJobReceipt, error)
+	SaveJob(context.Context, MinerUJobReceipt) error
+	ClearJob() error
+}
+
+type MinerUJobReceipt struct {
+	UploadID string
+	FileID   string
+	JobID    string
+}
+
 // minerUV1Client talks to any MinerU V1 deployment (self-hosted api-server or
 // the official mineru.net/api).
 type minerUV1Client struct {
+	beforeSubmit func() error
+	jobs         MinerUJobStore
 	baseURL      string // without the /v1 suffix
 	apiKey       string
 	apiClient    *http.Client // small JSON calls
@@ -76,18 +93,18 @@ func newMinerUV1Client(baseURL, apiKey string, jobTimeout time.Duration) *minerU
 	return &minerUV1Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		apiKey:  strings.TrimSpace(apiKey),
-		apiClient: utils.NewSSRFSafeHTTPClient(utils.SSRFSafeHTTPClientConfig{
+		apiClient: minerUHTTPClient(utils.SSRFSafeHTTPClientConfig{
 			Timeout:      mineruV1APITimeout,
 			MaxRedirects: 5,
 		}),
-		bulkClient: utils.NewSSRFSafeHTTPClient(utils.SSRFSafeHTTPClientConfig{
+		bulkClient: minerUHTTPClient(utils.SSRFSafeHTTPClientConfig{
 			Timeout:      jobTimeout,
 			MaxRedirects: 5,
 		}),
 		pollInitial:  mineruV1PollInitial,
 		pollMax:      mineruV1PollMax,
 		jobTimeout:   jobTimeout,
-		maxZipBytes:  mineruV1MaxZipBytes,
+		maxZipBytes:  minerUMaxZipBytes(),
 		logLabel:     "MinerU",
 		cancelBudget: mineruV1CancelBudget,
 	}
@@ -153,6 +170,19 @@ func minerUV1JobTerminal(status string) bool {
 
 // --- protocol detection ---
 
+// A worker usually talks to one deployment. Keep only the latest validated
+// protocol, and always revalidate its representation before submitting files.
+type minerUHealthEntry struct {
+	key      [32]byte
+	etag     string
+	protocol minerUProtocol
+}
+
+var minerUHealth struct {
+	sync.Mutex
+	last minerUHealthEntry
+}
+
 // detectMinerUProtocol probes GET /v1/health. MinerU 4.0 answers 200 (or 503
 // while models are still preloading); older servers have no such route and
 // answer 404/405. When the service sits behind an authenticating API gateway
@@ -168,14 +198,42 @@ func detectMinerUProtocol(
 	if apiKey = strings.TrimSpace(apiKey); apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
+	key := sha256.Sum256([]byte(endpoint + "\x00" + apiKey))
+	minerUHealth.Lock()
+	cached := minerUHealth.last
+	minerUHealth.Unlock()
+	if cached.key == key && cached.etag != "" {
+		req.Header.Set("If-None-Match", cached.etag)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return minerUProtocolLegacy, fmt.Errorf("MinerU service unreachable: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	etag := resp.Header.Get("ETag")
+	if resp.StatusCode == http.StatusNotModified {
+		if cached.key == key && cached.etag != "" && (etag == "" || cached.etag == etag) {
+			return cached.protocol, nil
+		}
+		return minerUProtocolLegacy, errors.New("unexpected MinerU health validator")
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
+	if err != nil || len(body) > 64<<10 {
+		return minerUProtocolLegacy, errors.New("invalid MinerU health response")
+	}
+	protocol, err := minerUHealthProtocol(resp.StatusCode, body, apiKey != "")
+	minerUHealth.Lock()
+	defer minerUHealth.Unlock()
+	if resp.StatusCode == http.StatusOK && err == nil && len(etag) >= 2 && len(etag) <= 512 && etag[0] == '"' && etag[len(etag)-1] == '"' && !strings.Contains(strings.ToLower(resp.Header.Get("Cache-Control")), "no-store") {
+		minerUHealth.last = minerUHealthEntry{key, etag, protocol}
+	} else if minerUHealth.last.key == key {
+		minerUHealth.last = minerUHealthEntry{}
+	}
+	return protocol, err
+}
 
-	switch resp.StatusCode {
+func minerUHealthProtocol(status int, body []byte, authenticated bool) (minerUProtocol, error) {
+	switch status {
 	case http.StatusOK:
 		var health struct {
 			Status   string `json:"status"`
@@ -212,7 +270,7 @@ func detectMinerUProtocol(
 		// release version or use an unrelated API version.
 		return minerUProtocolV1, nil
 	case http.StatusUnauthorized:
-		if apiKey == "" {
+		if !authenticated {
 			return minerUProtocolV1, fmt.Errorf("MinerU service requires authentication, please configure API key")
 		}
 		if msg := minerUV1ErrorMessage(body); msg != "" {
@@ -224,10 +282,10 @@ func detectMinerUProtocol(
 		return minerUProtocolLegacy, nil
 	default:
 		if msg := minerUV1ErrorMessage(body); msg != "" {
-			return minerUProtocolV1, fmt.Errorf("MinerU service not ready (status %d): %s", resp.StatusCode, msg)
+			return minerUProtocolV1, fmt.Errorf("MinerU service not ready (status %d): %s", status, msg)
 		}
 		return minerUProtocolLegacy, fmt.Errorf("MinerU /v1/health status %d: %s",
-			resp.StatusCode, truncateForLog(string(body), 300))
+			status, truncateForLog(string(body), 300))
 	}
 }
 
@@ -290,24 +348,51 @@ func (c *minerUV1Client) ParseWithLayout(
 	ctx, cancel := context.WithTimeout(ctx, c.jobTimeout)
 	defer cancel()
 
-	fileID, err := c.upload(ctx, content, fileName)
-	if err != nil {
-		return "", nil, nil, fmt.Errorf("upload: %w", err)
+	var receipt MinerUJobReceipt
+	if c.jobs != nil {
+		previous, err := c.jobs.LoadJob()
+		if err != nil {
+			return "", nil, nil, err
+		}
+		receipt = previous
 	}
-
-	jobID, err := c.createJob(ctx, fileID, opts)
-	if err != nil {
-		return "", nil, nil, fmt.Errorf("create parse job: %w", err)
+	if receipt.JobID == "" {
+		if c.beforeSubmit != nil {
+			if err := c.beforeSubmit(); err != nil {
+				return "", nil, nil, err
+			}
+		}
+		fileID, err := c.upload(ctx, content, fileName, &receipt)
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("upload: %w", err)
+		}
+		receipt.FileID = fileID
+		receipt.JobID, err = c.createJob(ctx, fileID, opts)
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("create parse job: %w", err)
+		}
+		if c.jobs != nil {
+			if err = c.jobs.SaveJob(ctx, receipt); err != nil {
+				c.cancelJob(receipt.JobID)
+				return "", nil, nil, err
+			}
+		}
 	}
-	logger.Infof(ctx, "[%s] parse job created: job_id=%s file_id=%s tier=%q ocr_mode=%s",
-		c.logLabel, jobID, fileID, opts.Tier, opts.OCRMode)
-
+	jobID := receipt.JobID
 	job, err := c.waitJob(ctx, jobID)
 	if err != nil {
 		c.cancelJob(jobID)
+		if c.jobs != nil {
+			_ = c.jobs.ClearJob()
+		}
 		return "", nil, nil, err
 	}
 
+	if c.jobs != nil {
+		if err = c.jobs.ClearJob(); err != nil {
+			return "", nil, nil, err
+		}
+	}
 	zipRef, err := minerUV1ZipOutput(job)
 	if err != nil {
 		return "", nil, nil, err
@@ -325,7 +410,7 @@ func (c *minerUV1Client) ParseWithLayout(
 	return md, imageRefs, minerUContentListFromZip(zipData), nil
 }
 
-func (c *minerUV1Client) upload(ctx context.Context, content []byte, fileName string) (string, error) {
+func (c *minerUV1Client) upload(ctx context.Context, content []byte, fileName string, receipt *MinerUJobReceipt) (string, error) {
 	sum := sha256.Sum256(content)
 	sha := hex.EncodeToString(sum[:])
 
@@ -341,6 +426,7 @@ func (c *minerUV1Client) upload(ctx context.Context, content []byte, fileName st
 		return "", err
 	}
 
+	receipt.UploadID = created.ID
 	switch created.Status {
 	case "completed":
 		// Same bytes already stored on the server: no transfer needed.
@@ -446,6 +532,9 @@ func (c *minerUV1Client) waitJob(ctx context.Context, jobID string) (*minerUV1Jo
 			}
 			logger.Warnf(ctx, "[%s] poll #%d for job %s failed: %v", c.logLabel, poll, jobID, err)
 		} else {
+			if job.JobID != jobID {
+				return nil, fmt.Errorf("MinerU returned a different job")
+			}
 			if poll == 1 || poll%10 == 0 || minerUV1JobTerminal(job.Status) {
 				logger.Infof(ctx, "[%s] poll #%d: job=%s status=%s", c.logLabel, poll, jobID, job.Status)
 			}
@@ -479,11 +568,11 @@ func (c *minerUV1Client) cancelJob(jobID string) {
 // minerUV1ZipOutput returns the zip artifact of the single submitted file, or
 // the per-file error when parsing did not succeed.
 func minerUV1ZipOutput(job *minerUV1Job) (minerUV1FileRef, error) {
-	if len(job.Files) == 0 {
+	if len(job.Files) != 1 {
 		return minerUV1FileRef{}, fmt.Errorf("parse job %s ended %s without file results", job.JobID, job.Status)
 	}
 	f := job.Files[0]
-	if f.Status != "completed" {
+	if job.Status != "completed" || f.Status != "completed" {
 		reason := job.Status
 		if f.Error != nil {
 			reason = firstNonEmpty(strings.TrimSpace(f.Error.Code+": "+f.Error.Message), job.Status)
@@ -525,12 +614,12 @@ func (c *minerUV1Client) downloadURL(ctx context.Context, rawURL string) ([]byte
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 		return nil, newMinerUV1APIError(resp.StatusCode, body)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, c.maxZipBytes+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, readProbeLimit(c.maxZipBytes)))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > c.maxZipBytes {
-		return nil, fmt.Errorf("artifact exceeds %d bytes", c.maxZipBytes)
+		return nil, fmt.Errorf("artifact exceeds %d bytes (%s): %w", c.maxZipBytes, mineruMaxZipBytesEnv, errResultPackageTooLarge)
 	}
 	return data, nil
 }

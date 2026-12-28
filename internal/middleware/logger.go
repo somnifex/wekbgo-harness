@@ -10,12 +10,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/somnifex/wekbgo/internal/common"
 	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/types"
 	secutils "github.com/somnifex/wekbgo/internal/utils"
-	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 )
 
 const (
@@ -194,6 +194,11 @@ func RequestID() gin.HandlerFunc {
 // bodies are never read or buffered. sanitizeBody is no substitute: it only
 // knows fixed key names, and a value containing \" ends its match early.
 func skipsBodyLogging(path string) bool {
+	for _, root := range []string{"/api/v1/datasource", "/api/v1/storage-backends"} {
+		if path == root || strings.HasPrefix(path, root+"/") {
+			return true
+		}
+	}
 	return path == "/api/v1/model-channels" || strings.HasPrefix(path, "/api/v1/model-channels/") ||
 		strings.HasPrefix(path, "/api/v1/local-browser/") ||
 		path == "/api/v1/me/browser" || strings.HasSuffix(path, "/local-browser") ||

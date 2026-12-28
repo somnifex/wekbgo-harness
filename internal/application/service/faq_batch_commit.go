@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/somnifex/wekbgo/internal/application/access"
@@ -15,6 +16,8 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+var errFAQSnapshotChanged = errors.New("FAQ changed during import")
 
 // Stage vectors under fresh chunk IDs. Existing entries remain readable until
 // their replacements and the list of retired IDs commit in one transaction.
@@ -79,8 +82,49 @@ func (s *knowledgeService) commitFAQBatch(ctx context.Context, kb *types.Knowled
 			delta += size
 		}
 	}
-	if err := s.swapFAQChunks(ctx, doc, added, removed, replacementID, delta, recheck); err != nil {
-		return err
+	for attempt := 1; ; attempt++ {
+		err = s.swapFAQChunks(ctx, doc, added, removed, replacementID, delta, recheck)
+		if err == nil {
+			break
+		}
+		if replacementID != "" || attempt >= 3 || !errors.Is(err, errFAQSnapshotChanged) {
+			return err
+		}
+		if err = recheck(s.db); err != nil {
+			return err
+		}
+		current, loadErr := s.repo.GetKnowledgeByID(ctx, doc.ID)
+		if loadErr != nil {
+			return loadErr
+		}
+		if current == nil || current.ID != doc.ID || current.KnowledgeBaseID != kb.ID || current.Type != types.KnowledgeTypeFAQ || current.ParseStatus == types.ParseStatusDeleting {
+			return access.ErrForbidden
+		}
+		fresh, _, loadErr := s.writableFAQKnowledgeBase(ctx, kb.ID)
+		if loadErr != nil {
+			return loadErr
+		}
+		fresh.EnsureDefaults()
+		if fresh.EmbeddingModelID != kb.EmbeddingModelID || !sameBinding(kb.VectorStoreID, fresh.VectorStoreID) || !reflect.DeepEqual(fresh.FAQConfig, kb.FAQConfig) {
+			return errFAQSnapshotChanged
+		}
+		var questions []string
+		for _, row := range added {
+			meta, e := row.FAQMetadata()
+			if e != nil || meta == nil {
+				return errFAQSnapshotChanged
+			}
+			questions = append(questions, meta.StandardQuestion)
+			questions = append(questions, meta.SimilarQuestions...)
+		}
+		duplicate, e := s.chunkRepo.FindFAQChunkWithDuplicateQuestion(ctx, kb.ID, "", questions)
+		if e != nil {
+			return e
+		}
+		if duplicate != nil {
+			return errFAQSnapshotChanged
+		}
+		doc.StorageSize, doc.UpdatedAt = current.StorageSize, current.UpdatedAt
 	}
 	committed = true
 	doc.StorageSize = max(int64(0), doc.StorageSize+delta)
@@ -93,13 +137,16 @@ func (s *knowledgeService) commitFAQBatch(ctx context.Context, kb *types.Knowled
 func (s *knowledgeService) swapFAQChunks(ctx context.Context, doc *types.Knowledge, added, removed []*types.Chunk, taskID string, delta int64, recheck func(*gorm.DB) error) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var current types.Knowledge
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,storage_size,updated_at").Where("id=? AND knowledge_base_id=? AND type=?", doc.ID, doc.KnowledgeBaseID, types.KnowledgeTypeFAQ).Take(&current).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,storage_size,updated_at").Where("id=? AND knowledge_base_id=? AND type=? AND parse_status<>?", doc.ID, doc.KnowledgeBaseID, types.KnowledgeTypeFAQ, types.ParseStatusDeleting).Take(&current).Error; err != nil {
 			return err
 		}
 		if !current.UpdatedAt.Equal(doc.UpdatedAt) {
-			return errors.New("FAQ changed during import")
+			return errFAQSnapshotChanged
 		}
 		if err := recheck(tx); err != nil {
+			return err
+		}
+		if err := repository.CheckStorageCapacity(ctx, tx, delta); err != nil {
 			return err
 		}
 		obsolete := make([]string, 0, len(removed))
@@ -169,5 +216,10 @@ func (s *knowledgeService) finishFAQReplacement(ctx context.Context, kb *types.K
 	if err := engine.DeleteByChunkIDList(ctx, ids, model.GetDimensions(), types.KnowledgeTypeFAQ); err != nil {
 		return true, err
 	}
-	return true, s.db.WithContext(ctx).Table("task_scopes").Where("id=? AND source_id=?", taskID, doc.KnowledgeBaseID).Update("faq_cleanup", "[]").Error
+	return true, s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := recheck(tx); err != nil {
+			return err
+		}
+		return requireChanged(tx.Table("task_scopes").Where("id=? AND source_id=? AND kind=?", taskID, doc.KnowledgeBaseID, types.TypeFAQImport).Update("faq_cleanup", "[]"))
+	})
 }

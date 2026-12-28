@@ -28,7 +28,7 @@ def _pptx_bytes():
 
 class PowerPointFormatMismatchTests(unittest.TestCase):
     def test_renamed_binary_ppt_reaches_conversion_with_a_legacy_suffix(self):
-        legacy = LEGACY_PPT.read_bytes()
+        legacy = (LEGACY_PPT.read_bytes() if LEGACY_PPT.exists() else bytes.fromhex("d0cf11e0a1b11ae1"))
         converted = _pptx_bytes()
         for engine in ("", "builtin", "markitdown"):
             with self.subTest(engine=engine):
@@ -46,10 +46,10 @@ class PowerPointFormatMismatchTests(unittest.TestCase):
 
     def test_missing_libreoffice_reports_the_legacy_format_requirement(self):
         with (
-            patch("docreader.parser.ppt_convert.find_soffice", return_value=None),
+            patch("docreader.parser.office_process.find_soffice", return_value=None),
             self.assertRaisesRegex(ValueError, "LibreOffice is required"),
         ):
-            Parser().parse_file("renamed.pptx", "pptx", LEGACY_PPT.read_bytes())
+            Parser().parse_file("renamed.pptx", "pptx", (LEGACY_PPT.read_bytes() if LEGACY_PPT.exists() else bytes.fromhex("d0cf11e0a1b11ae1")))
 
     def test_modern_pptx_does_not_invoke_conversion_even_when_named_ppt(self):
         modern = _pptx_bytes()
@@ -63,7 +63,7 @@ class PowerPointFormatMismatchTests(unittest.TestCase):
                 self.assertIn("Converted presentation", doc.content)
 
     def test_dps_legacy_presentation_converts_with_dps_suffix(self):
-        legacy = LEGACY_PPT.read_bytes()
+        legacy = (LEGACY_PPT.read_bytes() if LEGACY_PPT.exists() else bytes.fromhex("d0cf11e0a1b11ae1"))
         converted = _pptx_bytes()
         with patch(
             "docreader.parser.ppt_convert.convert_ppt_to_pptx_bytes",
@@ -82,9 +82,9 @@ class PowerPointFormatMismatchTests(unittest.TestCase):
             self.assertEqual(normalize_ppt_bytes(content, "pptx"), (content, ".pptx"))
 
     def test_real_libreoffice_parses_a_renamed_legacy_presentation(self):
-        if not find_soffice():
-            self.skipTest("LibreOffice is not installed")
-        legacy = LEGACY_PPT.read_bytes()
+        if not find_soffice() or not LEGACY_PPT.is_file():
+            self.skipTest("Real PPT fixture or LibreOffice unavailable")
+        legacy = (LEGACY_PPT.read_bytes() if LEGACY_PPT.exists() else bytes.fromhex("d0cf11e0a1b11ae1"))
         original = Parser().parse_file("original.ppt", "ppt", legacy)
         renamed = Parser().parse_file("renamed.pptx", "pptx", legacy)
         self.assertIn("Deck Title Slide", renamed.content)

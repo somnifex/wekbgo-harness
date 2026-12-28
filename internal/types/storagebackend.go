@@ -87,32 +87,42 @@ func isSupportedStorageBackendProvider(provider string) bool {
 // settings. AccessKeyID/SecretAccessKey map to COS SecretID/SecretKey and to
 // the access/secret key pair used by S3-compatible providers.
 type StorageBackendConfig struct {
-	Endpoint        string `json:"endpoint,omitempty"`
-	Region          string `json:"region,omitempty"`
-	AccessKeyID     string `json:"access_key_id,omitempty"`
-	SecretAccessKey string `json:"secret_access_key,omitempty"`
-	BucketName      string `json:"bucket_name,omitempty"`
-	PathPrefix      string `json:"path_prefix,omitempty"`
-	AppID           string `json:"app_id,omitempty"`
-	UseSSL          bool   `json:"use_ssl,omitempty"`
-	ForcePathStyle  bool   `json:"force_path_style,omitempty"`
-	UseTempBucket   bool   `json:"use_temp_bucket,omitempty"`
-	TempBucketName  string `json:"temp_bucket_name,omitempty"`
-	TempRegion      string `json:"temp_region,omitempty"`
+	// Set only on explicit API writes or values read through Scan.
+	plainAccess, plainSecret bool
+	Endpoint                 string `json:"endpoint,omitempty"`
+	Region                   string `json:"region,omitempty"`
+	AccessKeyID              string `json:"access_key_id,omitempty"`
+	SecretAccessKey          string `json:"secret_access_key,omitempty"`
+	BucketName               string `json:"bucket_name,omitempty"`
+	PathPrefix               string `json:"path_prefix,omitempty"`
+	AppID                    string `json:"app_id,omitempty"`
+	UseSSL                   bool   `json:"use_ssl,omitempty"`
+	ForcePathStyle           bool   `json:"force_path_style,omitempty"`
+	UseTempBucket            bool   `json:"use_temp_bucket,omitempty"`
+	TempBucketName           string `json:"temp_bucket_name,omitempty"`
+	TempRegion               string `json:"temp_region,omitempty"`
+}
+
+func (c StorageBackendConfig) NewSecrets() StorageBackendConfig {
+	c.plainAccess = !IsRedactedOrEmpty(c.AccessKeyID)
+	c.plainSecret = !IsRedactedOrEmpty(c.SecretAccessKey)
+	return c
 }
 
 func (c StorageBackendConfig) Value() (driver.Value, error) {
-	if key := utils.GetAESKey(); key != nil {
-		if c.AccessKeyID != "" {
-			if encrypted, err := utils.EncryptAESGCM(c.AccessKeyID, key); err == nil {
-				c.AccessKeyID = encrypted
-			}
+	key := utils.GetAESKey()
+	encode := func(value string, plain bool) (string, error) {
+		if plain {
+			return utils.EncryptNewSecret(value, key)
 		}
-		if c.SecretAccessKey != "" {
-			if encrypted, err := utils.EncryptAESGCM(c.SecretAccessKey, key); err == nil {
-				c.SecretAccessKey = encrypted
-			}
-		}
+		return utils.EncryptAESGCM(value, key)
+	}
+	var err error
+	if c.AccessKeyID, err = encode(c.AccessKeyID, c.plainAccess); err != nil {
+		return nil, err
+	}
+	if c.SecretAccessKey, err = encode(c.SecretAccessKey, c.plainSecret); err != nil {
+		return nil, err
 	}
 	return json.Marshal(c)
 }
@@ -121,9 +131,14 @@ func (c *StorageBackendConfig) Scan(value interface{}) error {
 	if value == nil {
 		return nil
 	}
-	b, ok := value.([]byte)
-	if !ok {
-		return nil
+	var b []byte
+	switch v := value.(type) {
+	case string:
+		b = []byte(v)
+	case []byte:
+		b = v
+	default:
+		return fmt.Errorf("unsupported storage config type %T", value)
 	}
 	if err := json.Unmarshal(b, c); err != nil {
 		return err
@@ -136,6 +151,8 @@ func (c *StorageBackendConfig) Scan(value interface{}) error {
 	if err != nil {
 		return fmt.Errorf("decrypt storage backend secret key: %w", err)
 	}
+	c.plainAccess = strings.HasPrefix(accessKey, utils.EncPrefix)
+	c.plainSecret = strings.HasPrefix(secretKey, utils.EncPrefix)
 	c.AccessKeyID = accessKey
 	c.SecretAccessKey = secretKey
 	return nil
@@ -153,6 +170,12 @@ func (c StorageBackendConfig) MaskSensitiveFields() StorageBackendConfig {
 }
 
 func (c StorageBackendConfig) MergeSecrets(existing StorageBackendConfig) StorageBackendConfig {
+	if IsRedactedOrEmpty(c.AccessKeyID) {
+		c.plainAccess = existing.plainAccess
+	}
+	if IsRedactedOrEmpty(c.SecretAccessKey) {
+		c.plainSecret = existing.plainSecret
+	}
 	c.AccessKeyID = PreserveIfRedacted(c.AccessKeyID, existing.AccessKeyID)
 	c.SecretAccessKey = PreserveIfRedacted(c.SecretAccessKey, existing.SecretAccessKey)
 	return c

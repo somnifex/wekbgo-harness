@@ -76,6 +76,13 @@ func TestParseMinioFilePathAcceptsCanonicalBackendPath(t *testing.T) {
 	if _, err := svc.parseMinioFilePath("minio://weknora/data/a.jpg"); err != nil {
 		t.Fatalf("bare path rejected: %v", err)
 	}
+	for _, key := range []string{"", "a//b", "a/./b", "a/../b", "a?b", "a#b", "a\\b", "a\nb"} {
+		for _, prefix := range []string{"minio://weknora/", "storage://be-1/minio://weknora/"} {
+			if _, err := svc.parseMinioFilePath(prefix + key); err == nil {
+				t.Errorf("noncanonical key %q accepted", key)
+			}
+		}
+	}
 }
 
 func TestParseOssFilePathAcceptsCanonicalBackendPath(t *testing.T) {

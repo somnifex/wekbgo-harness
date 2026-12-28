@@ -135,6 +135,9 @@ func (s *localFileService) GetFile(ctx context.Context, filePath string) (io.Rea
 // Returns an error if deletion fails
 // 路径必须在 baseDir 下，防止路径遍历（如 ../../）
 func (s *localFileService) DeleteFile(ctx context.Context, filePath string) error {
+	if strings.Contains(filePath, "://") && !strings.HasPrefix(filePath, localScheme) {
+		return fmt.Errorf("expected a local storage path")
+	}
 	logger.Infof(ctx, "Deleting file: %s", filePath)
 
 	candidate := s.normalizePathForBase(filePath)
@@ -157,10 +160,7 @@ func (s *localFileService) DeleteFile(ctx context.Context, filePath string) erro
 	return nil
 }
 
-// CopyFile copies an existing local object to a new knowledge-owned object.
-
-// and the copy is a real byte-for-byte copy (no hardlink) so deleting the source
-// never affects it. Returns ErrCrossBackendCopy when srcPath is not a local path.
+// CopyFile creates an independent local copy and rejects cross-backend copies.
 func (s *localFileService) CopyFile(ctx context.Context,
 	srcPath string, knowledgeID string,
 ) (string, error) {
@@ -314,8 +314,7 @@ func trimStorageScope(path string) string {
 	return ""
 }
 
-// normalizePathForBase keeps backward compatibility for legacy file paths:
-
+// normalizePathForBase resolves current and legacy paths under the storage root.
 func (s *localFileService) normalizePathForBase(filePath string) string {
 	// Strip a storage-backend scope wrapper first: some chains (KB deletion
 	// uses the process-wide default file service) hand scoped paths straight

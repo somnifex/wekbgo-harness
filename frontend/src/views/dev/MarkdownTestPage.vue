@@ -131,7 +131,7 @@ import {
 } from '@/utils/chatMarkdownRenderer';
 import {
   appendMermaidSvgCache,
-  ensureMermaidInitialized,
+
   enhanceMarkdownContainer,
   createMermaidCodeRenderer,
 } from '@/utils/mermaidShared';
@@ -142,7 +142,6 @@ import {
   injectCachedMermaidSvg,
 } from '@/utils/chatMessageShared';
 
-ensureMermaidInitialized();
 
 const mermaidRenderer = createChatMarkdownRenderer({
   codeRenderer: createMermaidCodeRenderer('mermaid-test'),

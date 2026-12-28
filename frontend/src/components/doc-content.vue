@@ -5,7 +5,7 @@ import { marked } from "marked";
 import markedKatex from 'marked-katex-extension';
 import 'katex/dist/katex.min.css';
 
-import hljs from "highlight.js";
+import { highlightCode, fenceLanguage } from '@/utils/codeHighlight';
 import "highlight.js/styles/github.css";
 import { effectiveTheme } from '@/composables/useTheme';
 import { onMounted, ref, nextTick, onUnmounted, watch, computed } from "vue";
@@ -648,25 +648,12 @@ renderer.code = function ({ text, lang }) {
   }
 
   // Mermaid 图表处理
-  if (lang === 'mermaid') {
+  if (fenceLanguage(lang) === 'mermaid') {
     const code = text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
     return '<div class="mermaid" data-mermaid="false"><code>' + code + '</code></div>';
   }
 
-  let detectedLang = lang;
-  let highlighted = '';
-  if (lang && hljs.getLanguage(lang)) {
-    try {
-      highlighted = hljs.highlight(text, { language: lang }).value;
-    } catch (e) {
-      highlighted = hljs.highlightAuto(text).value;
-      detectedLang = hljs.highlightAuto(text).language || lang;
-    }
-  } else {
-    const auto = hljs.highlightAuto(text);
-    highlighted = auto.value;
-    detectedLang = auto.language || lang;
-  }
+  const { language: detectedLang, html: highlighted } = highlightCode(text, lang);
   const displayLang = detectedLang || 'Code';
   return `
     <div class="code-block-wrapper">
@@ -835,7 +822,7 @@ const bindMermaidClickEvents = () => {
 const processMarkdown = (markdownText: unknown) => {
   if (!markdownText || typeof markdownText !== 'string') return '';
 
-  // 去除 Markdown 头部的 YAML Frontmatter（例如 --- title: xxx ---）
+  // 渲染前移除文首成对分隔符包围的 YAML 元数据。
   let processedText = markdownText.replace(/^\s*---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
 
   // 先还原原始文本中的 HTML 实体，让它们作为普通字符参与渲染
@@ -912,6 +899,7 @@ const channelLabelMap: Record<string, string> = {
   // Drive (云盘) connectors get their own channel so Drive docs show
   // "飞书云盘" / "Lark 云盘", distinct from the wiki connector's "飞书".
   feishu_drive: 'knowledgeBase.channelFeishuDrive',
+  wecom_drive: 'datasource.connector.wecom_drive',
   lark_drive: 'knowledgeBase.channelLarkDrive',
   dingtalk: 'knowledgeBase.channelDingtalk',
   slack: 'knowledgeBase.channelSlack',

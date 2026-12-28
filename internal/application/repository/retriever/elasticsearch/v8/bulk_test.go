@@ -37,7 +37,7 @@ func (f *fakeBulkServer) handler() http.HandlerFunc {
 			_, _ = io.WriteString(w, f.body)
 		case strings.HasSuffix(r.URL.Path, "/_mapping"):
 			_, _ = io.WriteString(w,
-				`{"xwrag_default":{"mappings":{"properties":{"chunk_id":{"type":"keyword"}}}}}`)
+				`{"xwrag_default":{"mappings":{"properties":{"chunk_id":{"type":"keyword"},"knowledge_id":{"type":"keyword"},"knowledge_base_id":{"type":"keyword"},"source_id":{"type":"keyword"},"tag_id":{"type":"keyword"},"embedding":{"type":"dense_vector","dims":2,"index":true},"is_enabled":{"type":"boolean"},"content":{"type":"text"}}}}}`)
 		case r.Method == http.MethodHead:
 			w.WriteHeader(http.StatusNotFound)
 		default:
@@ -61,7 +61,9 @@ func newBulkTestRepository(t *testing.T, body string) (interfaces.RetrieveEngine
 	)
 	require.NoError(t, err)
 
-	return NewElasticsearchEngineRepository(client, nil, nil), fake
+	repo, err := NewElasticsearchEngineRepository(context.Background(), client, nil, nil)
+	require.NoError(t, err)
+	return repo, fake
 }
 
 func bulkTestIndexInfos() []*typesLocal.IndexInfo {

@@ -58,6 +58,9 @@ func (s *knowledgeService) ProcessKnowledgeListReembed(ctx context.Context, t *a
 func (s *knowledgeService) reembedKnowledge(ctx context.Context, knowledgeID string) error {
 
 	knowledge, err := s.repo.GetKnowledgeByID(ctx, knowledgeID)
+	if documentMissing(err) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -67,6 +70,9 @@ func (s *knowledgeService) reembedKnowledge(ctx context.Context, knowledgeID str
 		return nil
 	}
 	kb, err := s.kbService.GetKnowledgeBaseByID(ctx, knowledge.KnowledgeBaseID)
+	if documentMissing(err) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

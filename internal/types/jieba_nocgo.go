@@ -1,4 +1,4 @@
-//go:build !cgo
+//go:build !cgo || wekbgo_harness
 
 package types
 
@@ -14,6 +14,6 @@ func (*jiebaStub) CutForSearch(s string, _ bool) []string {
 	return strings.Fields(s)
 }
 
-// Jieba provides a pure-Go fallback tokenizer when built with CGO_ENABLED=0
-// (e.g. cross-platform compile checks). Production builds run with cgo enabled.
+// Jieba is a fallback for pure-Go builds and the standalone Harness worker,
+// which indexes text with its own tokenizer and ships no server dictionary.
 var Jieba = &jiebaStub{}

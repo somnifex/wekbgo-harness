@@ -1,5 +1,5 @@
 import i18n from '@/i18n';
-import hljs from 'highlight.js';
+import { highlightCode } from './codeHighlight.ts';
 import { openMermaidFullscreen } from '@/utils/mermaidViewer';
 import { copyToClipboard } from '@/utils/clipboard';
 
@@ -157,16 +157,8 @@ export function highlightCodeBlocksInContainer(root: HTMLElement | null | undefi
     const language = [...codeEl.classList]
       .find((cls) => cls.startsWith('language-'))
       ?.slice('language-'.length);
-    if (language && hljs.getLanguage(language)) {
-      try {
-        codeEl.innerHTML = hljs.highlight(codeEl.textContent || '', { language }).value;
-        codeEl.classList.add('hljs');
-        return;
-      } catch {
-        // fall through
-      }
-    }
-    hljs.highlightElement(codeEl);
+    codeEl.innerHTML = highlightCode(codeEl.textContent || '', language).html;
+    codeEl.classList.add('hljs');
   });
 }
 

@@ -73,6 +73,7 @@ func newASR(config *Config) (ASR, error) {
 	vendor := resolved.Vendor
 	endpoint, err := resolved.Endpoint(types.ModelTypeASR, modelruntime.Connection{
 		ModelID:     config.ModelID,
+		Billing:     config.Billing,
 		Credentials: api.Credentials{APIKey: config.APIKey},
 		Headers:     config.CustomHeaders,
 		Extra:       config.ExtraConfig,

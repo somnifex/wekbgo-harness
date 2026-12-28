@@ -1,7 +1,9 @@
 package handler
 
 import (
+	stderrors "errors"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/somnifex/wekbgo/internal/errors"
@@ -50,6 +52,12 @@ func (h *DataSourceCredentialsHandler) ownDataSource(c *gin.Context) (*types.Dat
 
 type dataSourceCredentialsPutRequest struct {
 	Credentials map[string]interface{} `json:"credentials" binding:"required"`
+	UpdatedAt   *time.Time             `json:"updated_at"`
+}
+
+type dataSourceCredentialsResponse struct {
+	dto.CredentialsResponse
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // Put godoc
@@ -60,9 +68,10 @@ type dataSourceCredentialsPutRequest struct {
 // @Produce      json
 // @Param        id       path      string                  true  "数据源 ID"
 // @Param        request  body      dataSourceCredentialsPutRequest  true  "{credentials: {字段: 值}}（必须非空）"
-// @Success      200      {object}  handler.DataResponse{data=dto.CredentialsResponse}  "写入后的凭据状态"
+// @Success      200      {object}  handler.DataResponse{data=dataSourceCredentialsResponse}  "写入后的凭据状态"
 // @Failure      400      {object}  handler.ErrorResponse         "请求参数错误"
 // @Failure      404      {object}  handler.ErrorResponse         "数据源不存在"
+// @Failure      409      {object}  map[string]string            "数据源已更新"
 // @Security Bearer
 // @Security ApiKeyAuth
 // @x-api-key {"scope":"application","anyOf":["manage_datasources"]}
@@ -82,7 +91,15 @@ func (h *DataSourceCredentialsHandler) Put(c *gin.Context) {
 			"credentials map must be non-empty; to remove credentials use DELETE /credentials/credentials"))
 		return
 	}
-	updated, err := h.service.UpdateDataSourceCredentials(c.Request.Context(), ds.ID, req.Credentials)
+	if req.UpdatedAt != nil && !req.UpdatedAt.Equal(ds.UpdatedAt) {
+		c.JSON(http.StatusConflict, gin.H{"error": types.ErrDataSourceSettingsConflict.Error()})
+		return
+	}
+	updated, err := h.service.UpdateDataSourceCredentials(c.Request.Context(), ds.ID, req.Credentials, ds.UpdatedAt)
+	if stderrors.Is(err, types.ErrDataSourceSettingsConflict) {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		logger.ErrorWithFields(c.Request.Context(), err, map[string]interface{}{
 			"data_source_id": secutils.SanitizeForLog(ds.ID),
@@ -99,7 +116,7 @@ func (h *DataSourceCredentialsHandler) Put(c *gin.Context) {
 			"credentials": {Configured: configured},
 		},
 	}
-	c.JSON(http.StatusOK, gin.H{"success": true, "data": resp})
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": dataSourceCredentialsResponse{resp, updated.UpdatedAt}})
 }
 
 // DeleteField godoc
@@ -108,10 +125,12 @@ func (h *DataSourceCredentialsHandler) Put(c *gin.Context) {
 // @Description  清除整个凭据映射；当前仅支持 field=credentials
 // @Produce      json
 // @Param        id     path      string  true  "数据源 ID"
+// @Param        updated_at query string false "编辑时的数据源更新时间"
 // @Param        field  path      string  true  "字段名（credentials）"
 // @Success      204
 // @Failure      400  {object}  handler.ErrorResponse  "字段名非法"
 // @Failure      404  {object}  handler.ErrorResponse  "数据源不存在"
+// @Failure      409  {object}  map[string]string     "数据源已更新"
 // @Security Bearer
 // @Security ApiKeyAuth
 // @x-api-key {"scope":"application","anyOf":["manage_datasources"]}
@@ -126,7 +145,22 @@ func (h *DataSourceCredentialsHandler) DeleteField(c *gin.Context) {
 		c.Error(errors.NewBadRequestError("unknown credential field: " + secutils.SanitizeForLog(field)))
 		return
 	}
-	if err := h.service.ClearDataSourceCredentials(c.Request.Context(), ds.ID); err != nil {
+	if raw, present := c.GetQuery("updated_at"); present {
+		revision, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			c.Error(errors.NewBadRequestError("invalid updated_at"))
+			return
+		}
+		if !revision.Equal(ds.UpdatedAt) {
+			c.JSON(http.StatusConflict, gin.H{"error": types.ErrDataSourceSettingsConflict.Error()})
+			return
+		}
+	}
+	if err := h.service.ClearDataSourceCredentials(c.Request.Context(), ds.ID, ds.UpdatedAt); err != nil {
+		if stderrors.Is(err, types.ErrDataSourceSettingsConflict) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
 		logger.ErrorWithFields(c.Request.Context(), err, map[string]interface{}{
 			"data_source_id": secutils.SanitizeForLog(ds.ID),
 		})

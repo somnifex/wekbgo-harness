@@ -16,34 +16,58 @@ import (
 // the new folder through the existing update=delete+recreate path.
 
 // filterShortcutSubtrees drops only shortcuts whose original subtree is also
-// in this complete listing. Never follow origins outside the selected scope:
-// the shortcut can be the only accessible copy of a document.
-func filterShortcutSubtrees(nodes []core.WikiNode) []core.WikiNode {
-	byToken := make(map[string]core.WikiNode, len(nodes))
+// completely listed. Never follow origins outside the selected scope: the
+// shortcut can be the only accessible copy of a document. The same applies to
+// an original with a listing failure at or below it, as its descendants may be
+// missing; failures elsewhere in the tree do not affect the dedup.
+func filterShortcutSubtrees(nodes []core.WikiNode, failures ...core.WikiNodeListFailure) []core.WikiNode {
+	bySpace := map[string]map[string]core.WikiNode{}
 	for _, n := range nodes {
-		byToken[n.NodeToken] = n
+		if bySpace[n.SpaceID] == nil {
+			bySpace[n.SpaceID] = map[string]core.WikiNode{}
+		}
+		bySpace[n.SpaceID][n.NodeToken] = n
 	}
-	redundant := make(map[string]bool)
+	type nodeKey struct{ space, token string }
+	incomplete := map[nodeKey]bool{}
+	for _, f := range failures {
+		space := f.Node.SpaceID
+		seen := map[string]bool{}
+		token := f.Node.NodeToken
+		if token == "" {
+			return nodes
+		}
+		for token != "" && !seen[token] {
+			seen[token] = true
+			key := nodeKey{space, token}
+			incomplete[key] = true
+			parent, ok := bySpace[space][token]
+			if !ok {
+				return nodes
+			}
+			token = parent.ParentNodeID
+		}
+	}
+	redundant := map[string]map[string]bool{}
 	for _, n := range nodes {
-		origin, ok := byToken[n.OriginNodeID]
-		if n.NodeType != "shortcut" || !ok || origin.NodeType == "shortcut" {
+		if n.NodeType != "shortcut" || n.OriginSpaceID != "" && n.OriginSpaceID != n.SpaceID {
 			continue
 		}
-		if n.OriginSpaceID != "" && origin.SpaceID != "" && n.OriginSpaceID != origin.SpaceID {
+		group := bySpace[n.SpaceID]
+		origin, ok := group[n.OriginNodeID]
+		if !ok || origin.NodeType == "shortcut" || incomplete[nodeKey{n.SpaceID, n.OriginNodeID}] || underShortcut(origin, group) {
 			continue
 		}
-		// An origin reached only through a shortcut is not an independently
-		// enumerated copy. In particular, do not discard mutually linked trees.
-		if !underShortcut(origin, byToken) {
-			redundant[n.NodeToken] = true
+		if redundant[n.SpaceID] == nil {
+			redundant[n.SpaceID] = map[string]bool{}
 		}
+		redundant[n.SpaceID][n.NodeToken] = true
 	}
 	kept := make([]core.WikiNode, 0, len(nodes))
 	for _, n := range nodes {
-		if underFilteredNode(n, byToken, redundant) {
-			continue
+		if !underFilteredNode(n, bySpace[n.SpaceID], redundant[n.SpaceID]) {
+			kept = append(kept, n)
 		}
-		kept = append(kept, n)
 	}
 	return kept
 }

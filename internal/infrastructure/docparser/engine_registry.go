@@ -26,7 +26,10 @@ type EngineRegistration interface {
 }
 
 type ReaderDeps struct {
-	Overrides map[string]string
+	// BeforeInference allows local clients to account for each layout, region and retry call.
+	BeforeInference     func(page int) error
+	MinerUCompatibleKey string
+	Overrides           map[string]string
 	// Remote is the docreader client. Nil when the service is not connected.
 	Remote interfaces.DocReader
 }
@@ -88,7 +91,16 @@ func NewReader(
 	ctx context.Context, engine, fileType string, isURL bool, deps ReaderDeps,
 ) (interfaces.DocReader, error) {
 	if registration, ok := lookupEngine(engine); ok {
-		return registration.NewReader(ctx, deps)
+		if engine == MinerUCompatibleEngineName {
+			if err := mcPreflight(fileType, isURL); err != nil {
+				return nil, err
+			}
+		}
+		reader, err := registration.NewReader(ctx, deps)
+		if err != nil {
+			return nil, err
+		}
+		return gateParseReader(engine, reader), nil
 	}
 	if engine == "" && !isURL && IsSimpleFormat(fileType) {
 		return &SimpleFormatReader{}, nil
@@ -133,7 +145,7 @@ func ListAllEngines(
 		fileTypes := e.FileTypes(docreaderConnected)
 		description := e.Description()
 
-		if re, ok := remoteMap[name]; ok {
+		if re, ok := remoteMap[name]; ok && name != MinerUCompatibleEngineName {
 			if len(re.FileTypes) > 0 {
 				fileTypes = re.FileTypes
 			}
@@ -160,8 +172,4 @@ func ListAllEngines(
 	}
 
 	return result
-}
-
-func errEngineUnavailable(engine, reason string) error {
-	return fmt.Errorf("parser engine %q is unavailable: %s", engine, reason)
 }

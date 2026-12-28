@@ -52,7 +52,7 @@ test('docks the open prompts of streaming and suspended runs, oldest first', () 
   assert.deepEqual(ids(prompts), ['a', 'b', 'c'])
 })
 
-test('leaves Lite host approvals to the composer card', () => {
+test('leaves Harness host approvals to the composer card', () => {
   const prompts = pendingPrompts([{
     role: 'assistant', is_completed: false, agentEventStream: [
       approval('host', { kind: 'host_command', host: { command: 'rm a' } }),

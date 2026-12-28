@@ -2,7 +2,9 @@ package retriever
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"slices"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/somnifex/wekbgo/internal/logger"
+	"github.com/somnifex/wekbgo/internal/models/api"
 	"github.com/somnifex/wekbgo/internal/models/embedding"
 	"github.com/somnifex/wekbgo/internal/models/utils"
 	"github.com/somnifex/wekbgo/internal/types"
@@ -81,7 +84,7 @@ func (v *KeywordsVectorHybridRetrieveEngineService) Index(ctx context.Context,
 		}
 		embedding, err := embedder.Embed(ctx, embeddingInput)
 		if err != nil {
-			return err
+			return embeddingError(err)
 		}
 		embeddingMap[indexInfo.SourceID] = embedding
 	}
@@ -188,6 +191,20 @@ func filterEmbeddable(ctx context.Context, indexInfoList []*types.IndexInfo) []*
 	return kept
 }
 
+var ErrPermanentEmbedding = errors.New("embedding request rejected")
+
+// Only classify responses from the embedder, never from index writes.
+func embeddingError(err error) error {
+	var response *api.HTTPError
+	if errors.As(err, &response) {
+		code := response.StatusCode
+		if code >= 400 && code < 500 && code != http.StatusRequestTimeout && code != http.StatusTooManyRequests {
+			return errors.Join(ErrPermanentEmbedding, err)
+		}
+	}
+	return err
+}
+
 // batchEmbedWithBackoff calls BatchEmbedWithPool with exponential backoff on
 // transient failures (200 / 400 / 800 / 1600 / 3200 ms). It returns the last
 // embedding result on success or the last error if every attempt failed.
@@ -201,6 +218,9 @@ func batchEmbedWithBackoff(ctx context.Context, embedder embedding.Embedder, con
 		embeddings, err = embedder.BatchEmbedWithPool(ctx, embedder, contentList)
 		if err == nil {
 			return embeddings, nil
+		}
+		if err = embeddingError(err); errors.Is(err, ErrPermanentEmbedding) {
+			return nil, err
 		}
 		logger.Errorf(ctx, "BatchEmbedWithPool attempt %d/%d failed: %v", attempt+1, embedRetryAttempts, err)
 		if attempt+1 < embedRetryAttempts {

@@ -7,8 +7,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 type seekFile struct {
@@ -74,4 +76,43 @@ func TestServeActiveContentAndStreamingRange(t *testing.T) {
 	require.Equal(t, "<svg/>", w.Body.String())
 	require.Equal(t, "none", w.Header().Get("Accept-Ranges"))
 	require.Equal(t, "attachment; filename=payload.svg", w.Header().Get("Content-Disposition"))
+}
+
+func TestTextPreviewEncodingAndReadFailure(t *testing.T) {
+	opts := Options{Filename: "readme.TXT", DecodeText: true}
+	req := httptest.NewRequest(http.MethodGet, "/preview", nil)
+	raw := []byte("\ufeff中文\r\n")
+	for _, src := range []io.ReadCloser{&seekFile{Reader: bytes.NewReader(raw)}, io.NopCloser(bytes.NewReader(raw))} {
+		w := httptest.NewRecorder()
+		require.NoError(t, Serve(w, req, src, opts))
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Equal(t, raw, w.Body.Bytes())
+	}
+	w := httptest.NewRecorder()
+	src := io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF))
+	require.ErrorIs(t, Serve(w, req, src, opts), io.ErrUnexpectedEOF)
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+}
+
+func TestTextPreviewRanges(t *testing.T) {
+	raw, err := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("CentOS常用命令\r\n"))
+	require.NoError(t, err)
+	for _, seek := range []bool{true, false} {
+		req := httptest.NewRequest("GET", "/preview", nil)
+		req.Header.Set("Range", "bytes=6-11")
+		var src io.ReadCloser = io.NopCloser(bytes.NewReader(raw))
+		if seek {
+			src = &seekFile{Reader: bytes.NewReader(raw)}
+		}
+		w := httptest.NewRecorder()
+		require.NoError(t, Serve(w, req, src, Options{Filename: "test.TXT", DecodeText: true, Size: int64(len(raw))}))
+		if seek {
+			require.Equal(t, 206, w.Code)
+			require.Equal(t, "bytes 6-11/20", w.Header().Get("Content-Range"))
+			require.Equal(t, "常用", w.Body.String())
+		} else {
+			require.Equal(t, "none", w.Header().Get("Accept-Ranges"))
+			require.Equal(t, "CentOS常用命令\r\n", w.Body.String())
+		}
+	}
 }

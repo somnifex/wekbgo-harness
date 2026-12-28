@@ -372,11 +372,11 @@ class MarkdownImageUtil:
     def __init__(self):
         # Pattern to match base64 embedded images
         # Captures alt text, image format, base64 data, and an optional title.
-        # Alt text uses .*? (non-greedy) to allow literal ] (e.g. Windows paths).
+        # Stop at another image target or reference, even before an inline code span.
         # MIME subtype uses [^;]+ to handle types with hyphens like x-emf.
         # Match the base64 run atomically to avoid backtracking on long images.
         self.b64_pattern = re.compile(
-            r"!\[(.*?)\]\(data:image/([^;]+);base64,"
+            r"!\[((?:\\[^\r\n]|[^\\\]\r\n]|\](?![\[(]))*)\]\(data:image/([^;]+);base64,"
             r"(?:(?=(?P<data>[A-Za-z0-9+/= \t\r\n]+))(?P=data)"
             r"(?:(?<=[ \t\r\n])(?P<title>"
             r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?"

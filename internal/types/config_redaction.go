@@ -33,6 +33,9 @@ func ParserEngineConfigForResponse(cfg *ParserEngineConfig, maskSecrets bool) *P
 	if out.MinerUAPIKey != "" {
 		out.MinerUAPIKey = RedactedSecretPlaceholder
 	}
+	if out.MinerUCompatibleAPIKey != "" {
+		out.MinerUCompatibleAPIKey = RedactedSecretPlaceholder
+	}
 	if out.MinerUServerAPIKey != "" {
 		out.MinerUServerAPIKey = RedactedSecretPlaceholder
 	}
@@ -63,6 +66,11 @@ func MergeParserEngineConfigForUpdate(incoming, existing *ParserEngineConfig) *P
 		prev = *existing
 	}
 	out.MinerUAPIKey = PreserveIfRedacted(out.MinerUAPIKey, prev.MinerUAPIKey)
+	if out.MinerUCompatibleBaseURL == prev.MinerUCompatibleBaseURL {
+		out.MinerUCompatibleAPIKey = PreserveIfRedacted(out.MinerUCompatibleAPIKey, prev.MinerUCompatibleAPIKey)
+	} else if out.MinerUCompatibleAPIKey == RedactedSecretPlaceholder {
+		out.MinerUCompatibleAPIKey = ""
+	}
 	out.MinerUServerAPIKey = PreserveIfRedacted(out.MinerUServerAPIKey, prev.MinerUServerAPIKey)
 	out.PaddleOCRVLCloudToken = PreserveIfRedacted(out.PaddleOCRVLCloudToken, prev.PaddleOCRVLCloudToken)
 	if incoming.ChatParserEngineRules == nil && existing != nil {

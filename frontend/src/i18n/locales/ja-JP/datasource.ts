@@ -437,6 +437,7 @@ export default {
     createAndSync: '作成して今すぐ同期',
     createAndSyncSuccess: 'データソースを作成し、同期タスクを送信しました',
     createButSyncFailed: 'データソースを作成しましたが、同期の開始に失敗しました',
+    settingsChanged: 'データソースが更新されました。再読み込みしてからお試しください。',
     updateSuccessSyncHint: 'データソースを更新しました。編集しただけでは同期は自動的に開始されません。変更を取り込むには「同期」をクリックしてください。',
     saveFailed: '保存に失敗しました',
     step: {
@@ -475,7 +476,15 @@ export default {
       failedItemsMore: '他{n}件の失敗したドキュメントは表示されていません',
       docsFailedSummary: '{n}件のドキュメントの同期に失敗しました'
     },
+    wecom: {
+      botId: 'ボット ID',
+      botSecret: 'ボットシークレット',
+      spaces: 'スペース',
+      selectionRequired: '同期対象を選択してください',
+      unavailable: '利用できないリソース',
+    },
     connector: {
+      wecom_drive: 'WeCom ドライブ',
       feishu: 'Feishu',
       lark: 'Lark',
       feishu_drive: 'Feishu Drive',
@@ -643,6 +652,7 @@ export default {
     hoursAgo: '{n}時間前',
     daysAgo: '{n}日前',
     syncError: {
+      wecom_drive_file_too_large: 'ファイルがアップロード上限を超えています',
       dingtalk_document_failed: 'DingTalkドキュメントを読み取れません。アクセス権限を確認して同期を再試行してください。',
       dingtalk_document_too_large: 'DingTalkファイルが64 MiBのダウンロード上限を超えたため、今回の同期ではスキップしました。圧縮または分割してください。',
       dingtalk_resource_failed: 'DingTalkリソースを利用できません。アクセス権限と選択したリソースを確認して再試行してください。',

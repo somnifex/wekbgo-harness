@@ -7,9 +7,9 @@ import (
 	"github.com/somnifex/wekbgo/internal/application/access/policy"
 	"strings"
 
+	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/somnifex/wekbgo/internal/kbtools"
 	"github.com/somnifex/wekbgo/internal/types"
-	"github.com/mark3labs/mcp-go/mcp"
 )
 
 const (
@@ -164,7 +164,7 @@ func (s *Server) handleWikiIndex(ctx context.Context, req mcp.CallToolRequest) (
 	if err != nil {
 		return mcp.NewToolResultError("unauthorized"), nil
 	}
-	selector, err := req.RequireString("knowledge_base_id")
+	selector, err := requiredKBSelector(req)
 	if err != nil {
 		return mcp.NewToolResultError("knowledge_base_id is required"), nil
 	}

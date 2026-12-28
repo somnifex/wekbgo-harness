@@ -323,3 +323,37 @@ test('an absent folder list renders no folder rows and does not crash', () => {
     cards.unmount()
   }
 })
+
+test('file_url uses the web channel unless a connector supplied the document', () => {
+  const f = mountList({ items: [
+    { ...documents[0], type: 'file_url' },
+    { ...documents[1], type: 'file_url', channel: 'feishu' },
+  ] })
+  try {
+    const channels = allElements(f.root).filter(row => classesOf(row).includes('row-source'))
+    assert.deepEqual(channels.map(textOf), ['Web', 'Feishu'])
+  } finally { f.unmount() }
+})
+
+test('a card popup survives a same-slot refresh and closes on reordering', async () => {
+  const items = vue.reactive(documents.map(doc => ({ ...doc })))
+  const events: any[] = []
+  const f = mountCards({ items, canEdit: true, onMenuVisibleChange: (v: boolean, item: any) => events.push([v, item.id]) })
+  try {
+    const triggers = () => allElements(f.root).filter(el => el.props.overlayClassName === 'card-more')
+    const closeA = triggers()[0].props['on-visible-change']
+    closeA(true)
+    await vue.nextTick()
+    items[0] = { ...items[0], file_name: 'Updated' }
+    await vue.nextTick()
+    assert.equal(triggers()[0].props.visible, true)
+    triggers()[1].props['on-visible-change'](true)
+    closeA(false)
+    await vue.nextTick()
+    assert.equal(triggers()[1].props.visible, true)
+    items.reverse()
+    await vue.nextTick()
+    assert.ok(triggers().every(node => !node.props.visible))
+    assert.deepEqual(events, [[true, 'doc-1'], [false, 'doc-1'], [true, 'doc-2'], [false, 'doc-2']])
+  } finally { f.unmount() }
+})

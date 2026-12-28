@@ -96,23 +96,43 @@ const cardSummaries = computed(() => new Map(props.items.map(item => [item.id, f
 // the "move to knowledge base" sub-menu next to it.
 const folderPickerItemId = ref<string | null>(null);
 
-// --- Menu index tracking ---
-const activeMenuIndex = ref(-1);
-const onMenuVisibleChange = (visible: boolean, item: KnowledgeCard, index: number) => {
-  // Let the popup own the trigger click. Opening it in the button's click
-  // handler makes the popup interpret that same click as a request to close.
-  if (visible) {
-    dismissCardPopover();
-    if (activeMenuIndex.value !== index) folderPickerItemId.value = null;
-    activeMenuIndex.value = index;
-  } else {
-    // Closing the previous card must not dismiss a newly opened card's menu.
-    if (activeMenuIndex.value !== index) return;
-    activeMenuIndex.value = -1;
-    folderPickerItemId.value = null;
+// A popup stays attached to its original slot. Refreshes can replace the
+// card object at that slot, so resolve actions from the current list.
+const menu = ref<{ id: string; index: number; item: KnowledgeCard } | null>(null);
+const canOpenMenu = (item: KnowledgeCard) => !props.batchMode && (
+  (props.permissions?.menu ?? props.canEdit) ||
+  (props.permissions?.view && item.type === 'file' && item.parse_status === 'completed' && !item.metadata?.datasource_id)
+);
+const activeCard = computed(() => {
+  const anchor = menu.value;
+  if (!anchor) return;
+  const item = props.items[anchor.index];
+  return item?.id === anchor.id && canOpenMenu(item) ? item : undefined;
+});
+function closeMenu() {
+  const previous = menu.value;
+  const item = activeCard.value ?? previous?.item;
+  menu.value = null;
+  folderPickerItemId.value = null;
+  if (item) emit('menu-visible-change', false, item);
+}
+function onMenuVisibleChange(visible: boolean, item: KnowledgeCard, index: number) {
+  if (!visible) {
+    if (menu.value?.id === item.id && menu.value.index === index) closeMenu();
+    return;
   }
-  emit('menu-visible-change', visible, item);
-};
+  const current = props.items[index];
+  if (current?.id !== item.id || !canOpenMenu(current) || activeCard.value === current) return;
+  closeMenu();
+  dismissCardPopover();
+  menu.value = { id: item.id, index, item: current };
+  emit('menu-visible-change', true, current);
+}
+watch(activeCard, item => { if (!item) closeMenu(); });
+watch(() => [props.kbId, props.canEdit, props.canDownload, props.canMutateKnowledge,
+  props.permissions?.move, props.permissions?.metadata, props.permissions?.task, props.permissions?.menu],
+  (next, prev) => { if (next.some((value, i) => value !== prev[i])) closeMenu(); });
+onBeforeUnmount(closeMenu);
 
 // --- Parse status helpers ---
 const CANCELABLE_PARSE_STATUSES = new Set(['pending', 'processing', 'finalizing']);
@@ -268,7 +288,7 @@ const calculatePopoverPositionFromCard = (cardElement: HTMLElement): { x: number
 };
 
 const onCardMouseEnter = (ev: MouseEvent, item: KnowledgeCard) => {
-  if (props.batchMode || activeMenuIndex.value !== -1) return;
+  if (props.batchMode || menu.value) return;
   if (cardHoverTimer) {
     clearTimeout(cardHoverTimer);
     cardHoverTimer = null;
@@ -312,33 +332,29 @@ const onOpenFolder = (path: string) => {
 };
 
 const onFolderPicked = (item: KnowledgeCard, path: string) => {
-  folderPickerItemId.value = null;
-  if (item.isMore !== undefined) item.isMore = false;
-  activeMenuIndex.value = -1;
-  emit('move-to-folder', item, path);
+  if (activeCard.value?.id !== item.id) return;
+  const target = activeCard.value;
+  closeMenu();
+  emit('move-to-folder', target, path);
 };
 
 const editTags = (item: KnowledgeCard) => {
+  if (activeCard.value?.id !== item.id) return;
   dismissCardPopover();
-  activeMenuIndex.value = -1;
-  item.isMore = false;
-  emit('menu-visible-change', false, item);
+  closeMenu();
   tagEditorId.value = item.id;
 };
 
 // --- Action handlers ---
 const handleAction = (action: 'versions' | 'uploadVersion' | 'detect' | 'merge' | 'download' | 'edit' | 'view-trace' | 'reparse' | 'cancel-parse' | 'move' | 'move-folder' | 'batch-manage' | 'delete', item: KnowledgeCard) => {
-  // The folder picker opens inside this same popup, so keep the menu open.
+  const target = activeCard.value;
+  if (!target || target.id !== item.id) return;
   if (action === 'move-folder') {
-    folderPickerItemId.value = item.id;
+    folderPickerItemId.value = target.id;
     return;
   }
-  // Don't close menu for move — it triggers the sub-flow
-  if (action !== 'move') {
-    if (item.isMore !== undefined) item.isMore = false;
-    activeMenuIndex.value = -1;
-  }
-  emit('action', action, item);
+  if (action !== 'move') closeMenu();
+  emit('action', action, target);
 };
 </script>
 
@@ -401,9 +417,11 @@ const handleAction = (action: 'versions' | 'uploadVersion' | 'detect' | 'merge' 
               @change="(checked: boolean, ctx?: { e?: Event }) => emit('toggle-checkbox', item.id, checked, ctx)"
             />
           </div>
+          <!-- TDesign captures the initial callback, including the card position. -->
           <t-popup
-            v-else-if="(permissions?.menu ?? canEdit) || (permissions?.view && item.type === 'file' && item.parse_status === 'completed' && !item.metadata?.datasource_id)"
-            :visible="activeMenuIndex === index"
+            v-else-if="canOpenMenu(item)"
+            :key="index"
+            :visible="activeCard?.id === item.id"
             overlayClassName="card-more"
             :on-visible-change="(v: boolean) => onMenuVisibleChange(v, item, index)"
             trigger="click"
@@ -413,10 +431,10 @@ const handleAction = (action: 'versions' | 'uploadVersion' | 'detect' | 'merge' 
             <button
               type="button"
               :aria-label="`${item.file_name} · ${t('knowledgeBase.columnActions')}`"
-              :aria-expanded="activeMenuIndex === index"
+              :aria-expanded="activeCard?.id === item.id"
               class="more-wrap"
               @click.stop
-              :class="[activeMenuIndex === index ? 'active-more' : '']"
+              :class="[activeCard?.id === item.id ? 'active-more' : '']"
             >
               <AppIcon name="more" size="16px" />
             </button>

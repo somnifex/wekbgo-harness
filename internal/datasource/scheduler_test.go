@@ -476,3 +476,42 @@ func TestScheduler_TriggerSync_NotFound(t *testing.T) {
 func (*fakeDataSourceRepo) PatchSyncSettings(context.Context, *types.DataSource, types.JSON, []string) error {
 	panic("unexpected PatchSyncSettings call")
 }
+
+func (r *fakeDataSourceRepo) ReplaceConfig(ctx context.Context, before, after *types.DataSource, reset bool) error {
+	return r.Update(ctx, after)
+}
+func (r *fakeSyncLogRepo) TouchRunningSync(context.Context, *types.SyncLog) (bool, error) {
+	return true, nil
+}
+func (r *fakeSyncLogRepo) SaveDriveProgress(ctx context.Context, _ *types.DataSource, log *types.SyncLog, _ string, _ bool) error {
+	return r.Update(ctx, log)
+}
+func (r *fakeSyncLogRepo) FinishUnqueuedSync(ctx context.Context, log *types.SyncLog, _ *types.DataSource) (bool, error) {
+	return true, r.Update(ctx, log)
+}
+
+func TestSchedulerRefreshReadsAuthoritativeSchedule(t *testing.T) {
+	ctx := context.Background()
+	repo := newFakeDataSourceRepo()
+	queue := &fakeTaskEnqueuer{}
+	s := NewScheduler(repo, newFakeSyncLogRepo(), queue)
+	ds := &types.DataSource{ID: "ds", Status: types.DataSourceStatusActive, SyncSchedule: "0 0 * * * *"}
+	_ = repo.Create(ctx, ds)
+	s.reconcile(ctx)
+	if s.EntryCount() != 1 {
+		t.Fatal("active source not loaded")
+	}
+	ds.SyncSchedule = ""
+	s.triggerSync(ds.ID)
+	if queue.count.Load() != 0 {
+		t.Fatal("stale cron triggered manual source")
+	}
+	s.refresh(ctx, ds.ID)
+	if s.EntryCount() != 0 {
+		t.Fatal("manual schedule survived refresh")
+	}
+	t.Setenv("WEKBGO_REDIS_NAMESPACE", " isolated ")
+	if scheduleChannel() != "wekbgo:datasource:changed:isolated" {
+		t.Fatal("namespace missing")
+	}
+}

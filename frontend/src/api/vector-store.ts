@@ -10,6 +10,8 @@ export interface VectorStoreEntity {
   index_config: Record<string, any>
   source: 'env' | 'user'
   readonly: boolean
+  available?: boolean
+  capabilities?: { vector: boolean, keyword: boolean }
 
   created_at?: string
   updated_at?: string

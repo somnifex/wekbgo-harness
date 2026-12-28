@@ -189,6 +189,8 @@ func IsValidWikiPageStatus(status string) bool {
 // Wiki pages are LLM-generated, interlinked markdown documents that form
 // a persistent, compounding knowledge artifact.
 type WikiPage struct {
+	ContributionVersion int64                  `json:"contribution_version" gorm:"not null;default:0"`
+	Contributions       []WikiPageContribution `json:"contributions,omitempty" gorm:"-"`
 	// Unique identifier (UUID)
 	ID string `json:"id" gorm:"type:varchar(36);primaryKey"`
 
@@ -657,6 +659,7 @@ func (c *WikiConfig) Scan(value interface{}) error {
 
 // WikiPageListRequest represents a request to list wiki pages with filtering
 type WikiPageListRequest struct {
+	SourceRef       string      `form:"source_ref" json:"source_ref,omitempty"`
 	KnowledgeBaseID string      `json:"knowledge_base_id"`
 	PageType        string      `json:"page_type,omitempty"`      // filter by type
 	Status          string      `json:"status,omitempty"`         // filter by status

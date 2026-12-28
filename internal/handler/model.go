@@ -449,7 +449,7 @@ func modelDebugChatAcceptsImages(model *types.Model) bool {
 // @x-api-key {"scope":"platform","anyOf":["manage_models"]}
 // @Router /models/{id}/debug [post]
 func (h *ModelHandler) DebugModel(c *gin.Context) {
-	ctx := c.Request.Context()
+	ctx := api.WithScope(c.Request.Context(), api.ModelScope{Source: "debug"})
 	started := time.Now()
 	id := secutils.SanitizeForLog(c.Param("id"))
 	if id == "" {
@@ -573,6 +573,7 @@ func (h *ModelHandler) DebugModel(c *gin.Context) {
 		chatOpts := &chat.ChatOptions{}
 		if opts.Temperature != nil {
 			chatOpts.Temperature = *opts.Temperature
+			chatOpts.TemperatureSet = true
 		}
 		if opts.TopP != nil {
 			chatOpts.TopP = *opts.TopP

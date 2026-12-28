@@ -4,6 +4,7 @@
 # knowledge-base descriptions are aggregated from.
 templates:
   - id: "default_summary"
+    output_format: json
     name: "Document Profile"
     description: "Generate a short summary plus a structured profile for a document"
     default: true

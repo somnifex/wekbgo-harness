@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/go-sql-driver/mysql"
 	"github.com/somnifex/wekbgo/internal/types"
 	secutils "github.com/somnifex/wekbgo/internal/utils"
 	"github.com/stretchr/testify/assert"
@@ -63,12 +65,6 @@ func newTestRepo(t *testing.T) (*dorisRepository, sqlmock.Sqlmock, *httptest.Ser
 		srv.Close()
 	}
 	return repo, mock, srv, cleanup
-}
-
-func primeCompatMode(repo *dorisRepository, mode dorisCompatMode, err error) {
-	repo.compatModeResolved = mode
-	repo.compatResolveErr = err
-	repo.compatResolveOnce.Do(func() {})
 }
 
 // ---------------------------------------------------------------------------
@@ -403,7 +399,7 @@ func TestVectorRetrieve_SQLShape(t *testing.T) {
 func TestVectorRetrieve_SQLShape_LegacyMode(t *testing.T) {
 	repo, mock, _, cleanup := newTestRepo(t)
 	defer cleanup()
-	primeCompatMode(repo, dorisCompatModeLegacy, nil)
+	repo.compatModeResolved = dorisCompatModeLegacy
 
 	mock.ExpectQuery(`SELECT COUNT\(1\) FROM information_schema.tables`).
 		WithArgs("wekbgo", "wekbgo_embeddings_3").
@@ -491,7 +487,7 @@ func TestBatchUpdateChunkEnabledStatus_RewritesRows(t *testing.T) {
 		database:      "wekbgo",
 		tableBaseName: "wekbgo_embeddings",
 	}
-	primeCompatMode(repo, dorisCompatModeInnerProductDuplicate, nil)
+	repo.compatModeResolved = dorisCompatModeInnerProductDuplicate
 
 	mock.ExpectQuery(`SELECT TABLE_NAME FROM information_schema.tables`).
 		WithArgs("wekbgo", "wekbgo_embeddings\\_%").
@@ -518,7 +514,7 @@ func TestBatchUpdateChunkEnabledStatus_RewritesRows(t *testing.T) {
 func TestBatchUpdateChunkEnabledStatus_LegacyModeUsesPartialUpdate(t *testing.T) {
 	repo, mock, _, cleanup := newTestRepo(t)
 	defer cleanup()
-	primeCompatMode(repo, dorisCompatModeLegacy, nil)
+	repo.compatModeResolved = dorisCompatModeLegacy
 
 	mock.ExpectQuery(`SELECT TABLE_NAME FROM information_schema.tables`).
 		WithArgs("wekbgo", "wekbgo_embeddings\\_%").
@@ -544,7 +540,7 @@ func TestEnsureTable_DDLShape(t *testing.T) {
 		bucketsNum:     5,
 		replicationNum: 2,
 	}
-	primeCompatMode(repo, dorisCompatModeInnerProductDuplicate, nil)
+	repo.compatModeResolved = dorisCompatModeInnerProductDuplicate
 
 	// 表不存在
 	mock.ExpectQuery(`SELECT COUNT\(1\) FROM information_schema.tables`).
@@ -579,7 +575,7 @@ func TestEnsureTable_DDLShape_LegacyMode(t *testing.T) {
 		bucketsNum:     5,
 		replicationNum: 2,
 	}
-	primeCompatMode(repo, dorisCompatModeLegacy, nil)
+	repo.compatModeResolved = dorisCompatModeLegacy
 
 	mock.ExpectQuery(`SELECT COUNT\(1\) FROM information_schema.tables`).
 		WithArgs("wekbgo", "wekbgo_embeddings_768").
@@ -608,7 +604,7 @@ func TestBatchSave_SQLShape(t *testing.T) {
 		database:      "wekbgo",
 		tableBaseName: "wekbgo_embeddings",
 	}
-	primeCompatMode(repo, dorisCompatModeInnerProductDuplicate, nil)
+	repo.compatModeResolved = dorisCompatModeInnerProductDuplicate
 	repo.initializedTables.Store(3, true) // 跳过 ensureTable
 
 	mock.ExpectExec(`DELETE FROM .*wekbgo_embeddings_3.* WHERE id IN \(\?\)`).
@@ -651,7 +647,7 @@ func TestBatchSave_SQLShape_LegacyMode(t *testing.T) {
 		database:      "wekbgo",
 		tableBaseName: "wekbgo_embeddings",
 	}
-	primeCompatMode(repo, dorisCompatModeLegacy, nil)
+	repo.compatModeResolved = dorisCompatModeLegacy
 	repo.initializedTables.Store(3, true)
 
 	mock.ExpectExec(`INSERT INTO .*wekbgo_embeddings_3.*VALUES \(\?, \?, \?, \?, \?, \?, \?, \?, \?, \[`).
@@ -712,8 +708,6 @@ func TestResolveCompatMode_AutoPrefersInnerProductDuplicate(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"TABLE_NAME"}))
 	mock.ExpectQuery(`SELECT inner_product_approximate\(\[1.0\],\[1.0\]\)`).
 		WillReturnRows(sqlmock.NewRows([]string{"v"}).AddRow(1.0))
-	mock.ExpectQuery(`SELECT cosine_distance_approximate\(\[1.0\],\[1.0\]\)`).
-		WillReturnError(errors.New("unsupported"))
 
 	mode, err := repo.resolveCompatMode(context.Background())
 	require.NoError(t, err)
@@ -805,3 +799,78 @@ func TestScanRetrieveRows_Error(t *testing.T) {
 
 // silence unused import warning when sql isn't directly used
 var _ = sql.ErrNoRows
+
+func TestEmbeddingTablesMatchOnlyCurrentPrefixAndDimension(t *testing.T) {
+	repo, mock, _, cleanup := newTestRepo(t)
+	defer cleanup()
+	rows := sqlmock.NewRows([]string{"TABLE_NAME"})
+	for _, name := range []string{
+		"wekbgo_embeddings_768", "wekbgo_embeddings_9_768", "wekbgoXembeddings_768",
+		"wekbgo_embeddings_backup", "wekbgo_embeddings_0", "wekbgo_embeddings_002",
+		"wekbgo_embeddings_+42", "wekbgo_embeddings_3", "wekbgo_embeddings_768_old",
+	} {
+		rows.AddRow(name)
+	}
+	mock.ExpectQuery("SELECT TABLE_NAME FROM information_schema.tables").WillReturnRows(rows)
+	tables, err := repo.listEmbeddingTables(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []string{"wekbgo_embeddings_768", "wekbgo_embeddings_3"}, tables)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestDorisBatchValidationBeforeReplacement(t *testing.T) {
+	repo, mock, _, cleanup := newTestRepo(t)
+	defer cleanup()
+	repo.initializedTables.Store(2, true)
+	info := []*types.IndexInfo{{ChunkID: "one", SourceID: "a"}, {ChunkID: "two", SourceID: "b"}}
+	params := map[string]any{fieldEmbedding: map[string][]float32{"a": {1, 2}}}
+	require.ErrorContains(t, repo.BatchSave(t.Context(), info, params), "invalid embedding for chunk two: empty embedding")
+	require.ErrorContains(t, repo.Save(t.Context(), info[0], nil), "empty embedding")
+	require.ErrorContains(t, repo.Save(t.Context(), nil, nil), "missing index info")
+	_, err := repo.VectorRetrieve(t.Context(), types.RetrieveParams{})
+	require.ErrorContains(t, err, "empty embedding")
+	params[fieldEmbedding] = map[string][]float32{"a": {1, 2}, "b": {3, 4}}
+	mock.ExpectExec("DELETE FROM .*wekbgo_embeddings_2").WithArgs("a", "b").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("INSERT INTO .*wekbgo_embeddings_2").WillReturnResult(sqlmock.NewResult(0, 1))
+	require.ErrorContains(t, repo.BatchSave(t.Context(), info, params), "inserted 1 of 2 rows")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestDorisCompatRetriesTransientFailures(t *testing.T) {
+	repo, mock, _, cleanup := newTestRepo(t)
+	defer cleanup()
+	repo.compatModeRequested = dorisCompatModeAuto
+	const list = "SELECT TABLE_NAME FROM information_schema.tables"
+	mock.ExpectQuery(list).WillReturnError(context.DeadlineExceeded)
+	_, err := repo.resolveCompatMode(t.Context())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	mock.ExpectQuery(list).WillReturnRows(sqlmock.NewRows([]string{"TABLE_NAME"}))
+	mock.ExpectQuery("SELECT inner_product_approximate").WillReturnError(io.ErrUnexpectedEOF)
+	_, err = repo.resolveCompatMode(t.Context())
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	mock.ExpectQuery(list).WillReturnRows(sqlmock.NewRows([]string{"TABLE_NAME"}))
+	mock.ExpectQuery("SELECT inner_product_approximate").WillReturnError(&mysql.MySQLError{Number: 1105, Message: "Can not found function 'inner_product_approximate'"})
+	mock.ExpectQuery("SELECT cosine_distance_approximate").WillReturnRows(sqlmock.NewRows([]string{"v"}).AddRow(0.0))
+	for range 2 {
+		mode, err := repo.resolveCompatMode(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, dorisCompatModeLegacy, mode)
+	}
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestDorisKeywordQueryReportsBackendFailure(t *testing.T) {
+	repo, mock, _, cleanup := newTestRepo(t)
+	defer cleanup()
+	mock.ExpectQuery("SELECT TABLE_NAME FROM information_schema.tables").WillReturnRows(sqlmock.NewRows([]string{"TABLE_NAME"}).AddRow("wekbgo_embeddings_2"))
+	mock.ExpectQuery("MATCH_ANY").WillReturnError(io.ErrUnexpectedEOF)
+	_, err := repo.KeywordsRetrieve(t.Context(), types.RetrieveParams{Query: "潮汐", TopK: 3})
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestNormalizeLargeFiniteValues(t *testing.T) {
+	v := normalizeEmbedding([]float32{math.MaxFloat32, math.MaxFloat32})
+	require.InDelta(t, math.Sqrt(0.5), v[0], 1e-6)
+	require.Equal(t, v[0], v[1])
+}

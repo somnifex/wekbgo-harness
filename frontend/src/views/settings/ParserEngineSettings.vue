@@ -196,6 +196,18 @@
           </div>
         </section>
 
+        <section v-if="currentEngine.Name === 'mineru_compatible'" class="setting-drawer__section">
+          <p class="form-tip">{{ $t('kbSettings.parser.compatibleProbe') }}</p>
+          <div class="form-item"><label class="form-label">API Base URL</label>
+            <t-input v-model="config.mineru_compatible_base_url" placeholder="https://gateway.example.com/v1" clearable />
+          </div>
+          <div class="form-item"><label class="form-label">Model</label>
+            <t-input v-model="config.mineru_compatible_model" placeholder="MinerU-4.0" clearable />
+          </div>
+          <div class="form-item"><label class="form-label">API Key</label>
+            <t-input v-model="config.mineru_compatible_api_key" type="password" clearable />
+          </div>
+        </section>
         <!-- Section 3 — mineru 自建配置 -->
         <section v-if="currentEngine.Name === 'mineru'" class="setting-drawer__section">
           <h4 class="setting-drawer__section-title">{{ $t('settings.parser.configSection', '配置') }}</h4>
@@ -406,7 +418,7 @@ import {
 const { t } = useI18n()
 const authStore = useAuthStore()
 
-const CONFIGURABLE_ENGINES = new Set(['mineru', 'mineru_cloud', 'paddleocr_vl', 'paddleocr_vl_cloud'])
+const CONFIGURABLE_ENGINES = new Set(['mineru', 'mineru_cloud', 'mineru_compatible', 'paddleocr_vl', 'paddleocr_vl_cloud'])
 
 /** 各解析引擎的项目/官方文档地址 */
 const ENGINE_DOC_LINKS: Record<string, string> = {
@@ -421,6 +433,9 @@ const ENGINE_DOC_LINKS: Record<string, string> = {
 const DEFAULT_PARSER_CONFIG: ParserEngineConfig = {
   docreader_addr: '',
   docreader_transport: 'grpc',
+  mineru_compatible_base_url: '',
+  mineru_compatible_model: 'MinerU-4.0',
+  mineru_compatible_api_key: '',
   mineru_endpoint: '',
   mineru_api_key: '',
   mineru_server_api_key: '',
@@ -477,6 +492,7 @@ const drawerTitle = computed(() => {
 // status is the whole point of the drawer) skip the test affordance — for
 // e.g. simple/markitdown there's nothing to validate beyond presence.
 const needsTestButton = computed(() => {
+  if (currentEngine.value?.Name === 'mineru_compatible') return authStore.isSystemAdmin
   if (!currentEngine.value) return false
   return hasConfigFields(currentEngine.value.Name) || currentEngine.value.Name === 'builtin'
 })
@@ -489,6 +505,7 @@ const ENGINE_ORDER: Record<string, number> = {
   markitdown: 4,
   mineru: 5,
   mineru_cloud: 6,
+  mineru_compatible: 6.5,
   paddleocr_vl: 7,
   paddleocr_vl_cloud: 8,
 }
@@ -562,6 +579,9 @@ async function loadConfig() {
     config.value = {
       docreader_addr: data?.docreader_addr ?? DEFAULT_PARSER_CONFIG.docreader_addr ?? '',
       docreader_transport: data?.docreader_transport ?? DEFAULT_PARSER_CONFIG.docreader_transport ?? 'grpc',
+      mineru_compatible_base_url: data?.mineru_compatible_base_url ?? '',
+      mineru_compatible_model: data?.mineru_compatible_model ?? 'MinerU-4.0',
+      mineru_compatible_api_key: data?.mineru_compatible_api_key ?? '',
       mineru_endpoint: data?.mineru_endpoint ?? DEFAULT_PARSER_CONFIG.mineru_endpoint ?? '',
       mineru_api_key: data?.mineru_api_key ?? DEFAULT_PARSER_CONFIG.mineru_api_key ?? '',
       mineru_server_api_key: data?.mineru_server_api_key ?? DEFAULT_PARSER_CONFIG.mineru_server_api_key ?? '',
@@ -603,6 +623,9 @@ function buildConfigPayload(): ParserEngineConfig {
   return {
     docreader_addr: config.value.docreader_addr?.trim() ?? '',
     docreader_transport: (config.value.docreader_transport ?? 'grpc').trim() || 'grpc',
+    mineru_compatible_base_url: config.value.mineru_compatible_base_url?.trim() ?? '',
+    mineru_compatible_model: config.value.mineru_compatible_model?.trim() ?? '',
+    mineru_compatible_api_key: config.value.mineru_compatible_api_key?.trim() ?? '',
     mineru_endpoint: config.value.mineru_endpoint?.trim() ?? '',
     mineru_api_key: config.value.mineru_api_key?.trim() ?? '',
     mineru_server_api_key: config.value.mineru_server_api_key?.trim() ?? '',
@@ -632,15 +655,11 @@ function buildConfigPayload(): ParserEngineConfig {
 }
 
 async function onCheck() {
-  if (!connected) {
-    checkMessage.value = t('settings.parser.ensureDocreaderConnected')
-    return
-  }
   checking.value = true
   checkMessage.value = ''
   saveMessage.value = ''
   try {
-    const res = await checkParserEngines(buildConfigPayload())
+    const res = await checkParserEngines(buildConfigPayload(), currentEngine.value?.Name === 'mineru_compatible')
     engines.value = res?.data ?? []
     if (res?.connected !== undefined) {
       connected.value = res.connected

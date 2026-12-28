@@ -2,6 +2,7 @@ package container
 
 import (
 	"context"
+	"github.com/somnifex/wekbgo/internal/router"
 	"log"
 	"sync"
 	"time"
@@ -15,6 +16,16 @@ import (
 // processes are reaped; an unbounded wait used to hold SIGTERM until the
 // supervisor killed the process and skipped the rest.
 const cleanupStepTimeout = 5 * time.Second
+
+func rollbackStartup(workers *router.WorkerLifecycle, cleaner interfaces.ResourceCleaner) {
+	if recovered := recover(); recovered != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), cleanupStepTimeout)
+		defer cancel()
+		_ = workers.WaitWithin(ctx)
+		cleaner.Cleanup(ctx)
+		panic(recovered)
+	}
+}
 
 type cleanupEntry struct {
 	name string
@@ -101,14 +112,16 @@ func (c *ResourceCleaner) Promote(name string) {
 // reported as hook failures when the hooks themselves still ran.
 func (c *ResourceCleaner) Cleanup(ctx context.Context) (errs []error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	cleanups := c.cleanups
+	c.cleanups = nil
+	c.mu.Unlock()
 
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	for i := len(c.cleanups) - 1; i >= 0; i-- {
-		if err := c.cleanups[i].fn(); err != nil {
+	for i := len(cleanups) - 1; i >= 0; i-- {
+		if err := cleanups[i].fn(); err != nil {
 			errs = append(errs, err)
 		}
 	}

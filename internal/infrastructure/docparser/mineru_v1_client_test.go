@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -323,6 +325,38 @@ func TestMinerUV1ClientAPIErrorMessage(t *testing.T) {
 	assert.Contains(t, err.Error(), "invalid_api_key: bad key")
 }
 
+func TestHealthRevalidation(t *testing.T) {
+	var step int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/health", r.URL.Path)
+		assert.Equal(t, http.MethodGet, r.Method)
+		step++
+		assert.Equal(t, []string{"", `"jobs"`, `"jobs"`, "", `"tasks"`, ""}[step-1], r.Header.Get("If-None-Match"))
+		switch step {
+		case 1:
+			w.Header().Set("ETag", `"jobs"`)
+			io.WriteString(w, `{"status":"ok","version":"4.0"}`)
+		case 2:
+			w.WriteHeader(http.StatusNotModified)
+		case 5:
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.Header().Set("ETag", `"tasks"`)
+			io.WriteString(w, `{"status":"ok","version":"4.1"}`)
+		}
+	}))
+	defer server.Close()
+	for i, key := range []string{"a", "a", "a", "b", "b", "b"} {
+		got, err := detectMinerUProtocol(t.Context(), server.Client(), server.URL, key)
+		if i == 4 {
+			require.Error(t, err)
+			continue
+		}
+		require.NoError(t, err)
+		assert.Equal(t, i >= 2, got == minerUProtocolTasks)
+	}
+}
+
 func TestDetectMinerUProtocol(t *testing.T) {
 	allowLoopbackSSRF(t)
 	tests := []struct {
@@ -512,4 +546,34 @@ func TestMinerUV1MimeTypeXlsx(t *testing.T) {
 			t.Errorf("minerUV1MimeType(%q) = %q, want %q", name, got, want)
 		}
 	}
+}
+
+func TestMinerUConnectionReuse(t *testing.T) {
+	utils.SetSSRFWhitelistFromRaw("127.0.0.1")
+	t.Cleanup(func() { utils.SetSSRFWhitelistFromRaw("") })
+	var opened, closed atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			opened.Add(1)
+		case http.StateClosed:
+			closed.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+	defer minerUTransport.CloseIdleConnections()
+	for range 40 {
+		c := newMinerUV1Client(server.URL, "", time.Second)
+		for _, client := range []*http.Client{c.apiClient, c.bulkClient} {
+			resp, err := client.Get(server.URL)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+		}
+	}
+	require.Equal(t, int32(1), opened.Load())
+	require.Positive(t, minerUTransport.IdleConnTimeout)
+	minerUTransport.CloseIdleConnections()
+	require.Eventually(t, func() bool { return closed.Load() == opened.Load() }, time.Second, 10*time.Millisecond)
 }

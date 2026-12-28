@@ -2,13 +2,15 @@
 
 [文档中心](README.md) · [子路径部署](#子路径部署) · [故障排查](#故障排查)
 
-本文适用于仓库的 [Docker Compose](../docker-compose.yml) 部署。请先[获取源码](../README.md#快速开始)。以下命令从项目根目录执行。使用 Linux 或 WSL 时，可将源码放在 Linux 文件系统中以缩短构建时间。首次构建需要访问镜像仓库、Go 模块、npm 和 Python 依赖源。
+本文适用于仓库的 [Docker Compose](../docker-compose.yml) 部署。请先[获取源码](../SERVER.md#快速开始)。以下命令从项目根目录执行。使用 Linux 或 WSL 时，可将源码放在 Linux 文件系统中以缩短构建时间。首次构建需要访问镜像仓库、Go 模块、npm 和 Python 依赖源。
 
 ## 初次配置
 
-首次部署时，每套实例使用独立的空 PostgreSQL 数据库、队列、文件存储、索引和密钥。已有实例请先查阅[更新与回退](#更新与回退)。
+首次部署为每套实例准备独立的主库、队列、文件存储、索引和密钥。已有实例请先查阅[更新与回退](#更新与回退)。
 
-默认 `AUTO_INIT_DB=true`。空库先执行 [schema.sql](../internal/database/schema.sql)，再安装[文档更新表](../internal/database/document_updates.sql)和[文档索引](../internal/database/document_update_indexes.sql)。现有兼容的 `standalone-v2` 库会补齐文档更新模块和模型目录格式标记。应用在同一事务内串行安装和校验，无法识别的结构会阻止启动。运维预建空库时按上述顺序执行三份 SQL，再设置 `AUTO_INIT_DB=false`，应用只校验结构。
+默认 `AUTO_INIT_DB=true`，应用安装与主库匹配的结构，并在兼容的存量库中补齐文档版本、模型目录、用量、Wiki 和异步任务所需的表、字段与索引。无法识别的结构会阻止启动。预建库时先用同版本应用在维护窗口完成初始化，备份后可改用 `AUTO_INIT_DB=false` 仅校验。仅执行初始 SQL 文件无法覆盖后续升级。
+
+PostgreSQL 的 Wiki 来源查询使用 `pg_trgm`。升级会为带标题的来源引用建立 `idx_wiki_pages_source_refs_trgm` 索引。大库请在维护窗口预留建索引时间及磁盘空间。只检查模式发现索引缺失会停止启动。
 
 > PostgreSQL 容器只在首次初始化数据目录时按 `DB_NAME` 创建数据库。使用已有 PostgreSQL 集群时，请先创建独立的空数据库，再配置连接。仅修改 `DB_NAME` 不会在现有数据卷中创建新库。
 
@@ -19,12 +21,29 @@
 | 变量 | 配置要点 |
 | --- | --- |
 | `JWT_SECRET` | 使用独立随机值。轮换会影响已有登录会话 |
-| `SYSTEM_AES_KEY` | 使用 32 字节的随机字符串。随数据备份安全保管，直接替换会影响已加密凭据的读取 |
+| `SYSTEM_AES_KEY` | 支持 32 字节原文、64 位十六进制、标准或 URL 安全 Base64，可省略填充。非空且无法解析时启动失败。请随数据安全备份，保留原始配置以兼容使用它签名的链接 |
+| `MAX_FILE_URL_SIZE_MB` | URL 导入大小上限。未设、非正数或无效时取 10 MB，再与 `MAX_FILE_SIZE_MB` 取较小值。Compose 通过 app 的 `env_file` 传入 |
 | `DB_PASSWORD`、`REDIS_PASSWORD`、`NEO4J_PASSWORD` | 分别设置，已有数据卷需在对应服务中完成密码轮换 |
-| `MINIO_ACCESS_KEY_ID`、`MINIO_SECRET_ACCESS_KEY` | 默认 Compose 同时用于 MinIO 和应用。外接存储建议分配专用凭据并限定桶权限 |
+| `MINIO_ACCESS_KEY_ID`、`MINIO_SECRET_ACCESS_KEY` | 启用内置 MinIO 时供 MinIO 和应用共用。外接存储建议分配专用凭据并限定桶权限 |
 | `WEKBGO_BOOTSTRAP_SYSTEM_ADMIN_EMAIL` | 新部署填写首位系统管理员的已核实邮箱，大小写须与注册账号完全一致。系统已有管理员时不再授予权限 |
 | `DISABLE_REGISTRATION` | 默认允许注册。若指定邮箱尚未注册，请保留受控注册通道。数据库中的注册设置可覆盖环境配置 |
 | `FRONTEND_BASE_URL` | 通过域名或网关访问时设置完整外部前端地址，含部署前缀 |
+
+## 主库与部署组合
+
+| 组合 | 配置 | Compose 调整 |
+| --- | --- | --- |
+| 默认 | `DB_DRIVER=postgres`，`RETRIEVE_DRIVER=`，`STORAGE_TYPE=local` | 保留 PostgreSQL 17、Redis、DocReader、应用与前端。另有令牌初始化容器，正常执行后退出 |
+| 单机 SQLite | `DB_DRIVER=sqlite`，`DB_PATH=/data/db/wekbgo.db`，`RETRIEVE_DRIVER=` | 启用 `app.volumes` 中的 `sqlite-data:/data/db`，移除 `postgres` 服务和 `app.depends_on.postgres`。挂载整个可写目录以保存主文件、WAL 和 SHM |
+| 单进程任务 | 显式设置 `REDIS_ADDR=`、`STREAM_MANAGER_TYPE=memory` | 移除 `redis` 服务和 `app.depends_on.redis`。仅运行一个应用实例，重启前等待内存任务结束 |
+| 外接 PostgreSQL | 配置 `DB_HOST`、`DB_PORT`、`DB_USER`、`DB_PASSWORD`、`DB_NAME` | 移除 `postgres` 服务和应用对它的依赖。使用 `PGSSLROOTCERT=/run/pg/ca.pem` 时启用 `./certs/root.crt` 只读挂载 |
+| 外置检索 | `RETRIEVE_DRIVER` 填写一种或多种驱动，逗号分隔 | 仅选外部引擎时无需安装内置向量和全文检索扩展。切换主库不会迁移数据，切换检索配置也不会搬迁原索引 |
+
+PostgreSQL 支持 `DB_SSLMODE=disable`、`require`、`verify-ca` 和 `verify-full`。远程服务建议校验证书和主机名。业务表依赖 `uuid-ossp`、`pg_trgm`，内置检索另需 `vector`、`pg_search`。SQLite 内置检索需要 CGO、FTS5 和 sqlite-vec，仓库应用镜像已指定 `sqlite_fts5` 构建标签。内置检索驱动必须与主库一致。外置驱动和连接参数见[集成说明](integrations.md)。
+
+表格取样默认使用本地读取器。启用 DuckDB 需要在支持该驱动的环境中用 `CGO_ENABLED=1 go build -tags 'sqlite_fts5 duckdb' ./cmd/server` 构建应用，再设置 `WEKBGO_DUCKDB_ENABLED=true`。它只负责取样，不承担业务主库存储。`DUCKDB_SKIP_EXTENSION_LOAD=true` 跳过在线安装，仍尝试从本地加载 excel 和 spatial，可用 `DUCKDB_EXTENSION_DIRECTORY` 指定应用内可访问的扩展目录。未设置离线开关时会尝试安装扩展。启动最多等待 30 秒，之后在后台继续加载。excel 不可用时 XLSX 仍由本地读取器取样。
+
+内置 DocReader 使用独立网络，初始化容器只在私有卷缺少令牌时创建。应用和解析服务只读挂载该卷。外接解析服务时同步设置 `GRPC_AUTH_TOKEN`，确认服务地址与传输协议。不要将令牌写进命令行、日志或测试报告。升级时同步更新应用、解析服务与初始化镜像。
 
 ## 启动与检查
 
@@ -55,14 +74,15 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://localhost:18080/
 
 ## 更新与回退
 
-**从 v0.10.5 更新到 v0.10.6** 时，请在维护窗口停止写入和旧应用实例，备份数据库、文件存储、向量索引及配置。升级涉及[文档更新模块](#首次启用文档更新)和[模型目录](#从旧目录升级)。关闭 `AUTO_INIT_DB` 时，请先按这两节完成数据库升级。
+**从 v0.10.5 更新到 v0.10.6** 时，请在维护窗口停止写入和旧应用实例，备份数据库、文件存储、向量索引及配置。升级涉及[文档更新模块](#首次启用文档更新)和[模型目录](#从旧目录升级)。关闭 `AUTO_INIT_DB` 时，请先在维护窗口使用相同版本应用完成初始化与校验。
 
 1. 按[备份与恢复](#备份与恢复)保留数据、配置和当前镜像，记录镜像 ID。切换到目标版本源码，沿用当前 Compose 项目和环境配置。
-2. 执行以下命令重建并替换应用与前端，应用就绪后重启前端代理以刷新上游容器地址。
+2. 原部署若连接 `minio:9000` 或 `neo4j:7687`，先启用对应服务块，沿用原项目名、卷、桶和凭据。核对旧库绑定的实例，包括当前已不作为默认存储的实例。保留原索引名和 `RETRIEVE_DRIVER`。运行 `bash scripts/check-env.sh` 检查开发环境，核对 `docker compose config --services`。再同步更新镜像和服务。
 
 ```bash
 docker compose config --quiet
-docker compose up -d --no-deps --build app frontend
+docker compose build docreader app frontend
+docker compose up -d --no-build
 docker compose restart frontend
 ```
 
@@ -117,27 +137,46 @@ curl -fsS --retry 12 --retry-all-errors --retry-delay 2 http://localhost:18081/h
 | postgres | 无 | `postgres:5432` | 元数据、权限、默认检索后端 |
 | redis | 无 | `redis:6379` | 队列、流与运行时协调 |
 | docreader | 无 | `docreader:50051` | gRPC 文档解析 |
-| minio | 19000 / 19001 | `minio:9000` / `minio:9001` | 对象 API / 控制台 |
-| neo4j | 17474 / 17687 | `neo4j:7474` / `neo4j:7687` | 图谱 HTTP / Bolt |
+| minio（可选） | 19000 / 19001 | `minio:9000` / `minio:9001` | 对象 API / 控制台 |
+| neo4j（可选） | 17474 / 17687 | `neo4j:7474` / `neo4j:7687` | 图谱 HTTP / Bolt |
 | qdrant | 16333 / 16334 | `qdrant:6333` / `qdrant:6334` | 可选向量库 REST / gRPC |
 
 Compose 端口映射未限定为回环地址。请按环境限制入站访问，尤其是后台服务和管理控制台。对外使用 HTTPS，通常只需经网关开放前端站点。调整宿主机 `APP_PORT` 时，前端仍默认连接容器的 8080 端口。
 
 ## 服务选择与隔离
 
-- **检索**。默认 `RETRIEVE_DRIVER=postgres`。用 `docker compose --profile qdrant up -d qdrant` 启动可选实例后，还需在应用内配置向量后端，并在新建知识库时选择。启动容器不会迁移已有索引。
-- **模型**。在模型渠道中配置外部服务，并从后端测试连接。应用不负责安装或下载模型。图谱使用 Neo4j 和可用的抽取模型。关闭应用的图谱功能不会从 Compose 移除 Neo4j 服务。
+- **检索**。`RETRIEVE_DRIVER` 留空跟随主库。用 `docker compose --profile qdrant up -d qdrant` 启动可选实例后，还需在应用内配置向量后端，并在新建知识库时选择。启动容器不会迁移已有索引。
+- **模型**。在模型渠道中配置外部服务，并从后端测试连接。应用不负责安装或下载模型。图谱使用 Neo4j 和可用的抽取模型。使用内置图谱时启用 neo4j 服务块，设置 `NEO4J_ENABLE=true`，确认 APOC 就绪后按库启用。
 - **存储**。新库使用系统默认实例或指定实例，原件和衍生资源按实例定位。修改全局默认桶不会搬迁旧文件。凭据轮换时应先确认原实例物理位置，分别抽查旧文件下载和新文件上传，再停用旧凭据。
 - **同机部署**。Compose 项目名和多个容器名固定。并行运行另一套实例时，要分别配置项目名、容器名、端口、网络、卷、数据库、桶、向量集合和密钥。只改变 `-p` 不能消除固定容器名冲突。
 - **Redis**。Asynq 需要独立实例或 DB。默认 `REDIS_DB=1`，`REDIS_PREFIX=wekbgo:stream:` 只区分流。Pub/Sub 跨 DB，多个部署共用 Redis 时为每个部署设置独立的 `WEKBGO_REDIS_NAMESPACE`。当前 Compose 没有为 Redis 显式配置命名数据卷，重建前核对队列持久化安排。
 
+- **Qdrant** 的容器 gRPC 端口为 6334。宿主发布端口优先读取 `QDRANT_PUBLISH_PORT`，未设置时兼容旧 `QDRANT_PORT`。应用使用 `QDRANT_HOST` 和 `QDRANT_CLIENT_PORT`，同一网络内使用服务名与容器端口。
+- **Milvus** 单机模板使用内嵌 etcd 和本地卷，保留大写的 `DEPLOY_MODE=STANDALONE`。启用后检查 9091 健康状态，核对库名、集合、度量与 `MILVUS_ANALYZER_MODE`。**Weaviate** 同时配置 HTTP 和 gRPC 地址，启用 `ENABLE_TOKENIZER_GSE=true` 后再创建集合，保留数据卷。启用各块后先校验配置，再对新建测试库执行写入、检索、重启后回读。
+
 完整变量见[配置模板](../.env.example)。解析并发、PDF 渲染和预处理见 [DocReader](../docreader/README.md)。
+
+### Doris 单机示例
+
+Doris 用于检索。模板采用 [Doris 4.1.0 官方入口](https://github.com/apache/doris/tree/4.1.0/docker/runtime) 的单节点初始化方式，使用隔离网络和镜像自带的空密码 root 账户，仅供本机试用。生产环境应接入已配置认证的集群，使用专用账户，保留原有库名、表前缀和兼容模式。
+
+1. 使用 Compose 2.23.1 或更新版本。在 `docker-compose.yml` 中同时取消 `doris-fe` 和 `doris-be` 服务块、`app.depends_on` 下的 `doris-be`、`app.networks` 下的 `doris-network`、底部的 `doris-network` 和 `configs` 块的注释。保留 FE 元数据卷和 BE 数据卷。
+2. 在 `.env` 中启用示例的 `DORIS_*` 配置，将 `doris` 加入 `RETRIEVE_DRIVER`。选择一个未使用的私有 /24 网段，例如 `DORIS_SUBNET_PREFIX=172.29.86`。FE 使用尾号 10，BE 使用尾号 11。首次部署后保持地址稳定。应用通过 `doris-fe:9030` 查询，通过 8030 导入。Compose 会将 BE 地址加入应用的额外白名单，以便导入请求转到 8040。若自定义白名单，须保留 `doris-fe`。
+3. 运行 `docker compose config --quiet` 和 `docker compose up -d --wait doris-be`。BE 注册后执行建库脚本，默认创建 `wekbgo`。修改 `DORIS_DATABASE` 时同步修改 `configs.doris-init.content` 中的库名。健康检查会核对目标库及指定 BE 的在线状态。随后按正常流程启动应用，上传测试文档，执行关键词与向量检索，重启后再次检索。
+
+FE 使用 `SHOW FRONTENDS` 检查就绪状态。Doris 4.1.0 在 BE 注册前执行 `SELECT 1` 会失败，导致 BE 无法按依赖顺序启动。
+
+官方 FE 镜像的初始堆和最大堆均为 8 GiB。小内存环境需预先评估资源。本次 WSL 测试限制 FE 为 1,800 MiB，在 `fe.conf` 中保留其余 JVM 参数，将堆改为 `-Xms256m -Xmx1024m`。镜像内 JDK 读取 cgroup v2 报错时，测试额外使用 `-XX:-UseContainerSupport -XX:ActiveProcessorCount=2`。BE 限制为 2,400 MiB，默认批量下构建 768 维 ANN 索引曾申请 4 GiB 内存。将 `ann_index_build_chunk_size` 调至 2048 后写入成功。通过 BE 接口临时调整的参数重启后需重新设置，长期使用请写入 `be.conf` 并按实际负载验证。
+
+外接 Doris 时保持内置模板和 `DORIS_SUBNET_PREFIX` 关闭，按集群实际配置填写地址和端口。只将受信任的 FE 与可能接收导入重定向的 BE 地址加入白名单。
 
 ## 备份与恢复
 
-1. 记录当前源码版本、镜像和配置。暂停新的写入与同步，确认队列中的任务可恢复。备份 PostgreSQL、对象桶或本地文件、外部向量索引、图谱、队列及密钥，确认可以在独立环境恢复。
+1. 记录当前源码版本、镜像和配置。暂停新的写入与同步，确认队列中的任务可恢复。备份 PostgreSQL 或停写后通过 SQLite 在线备份接口生成一致副本，另存对象桶或本地文件、外部向量索引、图谱、队列及密钥，确认可以在独立环境恢复。
 2. 恢复时使用与备份匹配的程序版本，完整还原数据库、文件、索引和密钥。不要混用不同版本的数据库和应用。
 3. 更新后执行启动检查，抽查登录、读写、原件下载、撤权和任务恢复。若初始化失败，先核实目标库、版本及日志，再决定修复或从同一时间点的备份恢复。仅回退应用镜像不能逆转数据库变更。
+
+ParadeDB 的默认建库模板可能已经包含 `paradedb` 架构。恢复 `pg_dump -Fc` 备份时，在具备相同扩展的实例上用 `createdb -T template0 restored` 创建独立空库，再执行 `pg_restore --exit-on-error -d restored backup.dump`。请按实际连接参数、目标库名和备份路径调整。验证新库的读者授权、当前及历史原件下载、撤权和版本回退后再切换业务。
 
 临时停机用 `docker compose stop`，恢复用 `docker compose start`。保留数据时不要删除卷。
 
@@ -219,6 +258,7 @@ curl -fsS http://localhost:18081/health
 | 容器名或端口冲突 | 同机其他实例和固定容器名，核对 `FRONTEND_PORT`、`APP_PORT`、MinIO、Neo4j 和可选 Qdrant 端口 |
 | DocReader 构建时下载失败 | 核对构建环境能否访问 Python 依赖源、GitHub Releases 和 Playwright 下载源。可为 [protoc 准备离线包](../packages/README.md)，`grpc_health_probe` 仍需单独下载 |
 | 启动时缺表或连接失败 | 目标主机、数据库名、卷、数据库就绪状态和应用初始化日志。先备份，避免直接删除卷 |
+| URL 导入提示文件过大 | 核对 `MAX_FILE_URL_SIZE_MB` 和 `MAX_FILE_SIZE_MB`。远端声明的响应长度和实际读取量都受限，分块响应也会按读取量检查 |
 | 上传被拒绝或中途断开 | 外层网关请求体大小、`MAX_FILE_SIZE_MB`、DocReader 解析上限及超时，核对库内「上传文档」权限和密钥的「写入知识库内容」能力 |
 | 添加模型报 `FOR UPDATE is not allowed with aggregate functions` | v0.10.2 及更早的渠道加锁查询在 PostgreSQL 上触发聚合行锁限制。升级应用服务至 v0.10.3 或更新版本即可修复，无需更换模型凭据或重置数据卷 |
 | 模型测试连接失败 | 从应用容器视角核对模型渠道地址、协议、模型名与凭据。容器中的 `localhost` 指向容器自身 |

@@ -2,6 +2,7 @@ package interfaces
 
 import (
 	"context"
+	"time"
 
 	"github.com/hibiken/asynq"
 	"github.com/somnifex/wekbgo/internal/types"
@@ -38,12 +39,12 @@ type DataSourceService interface {
 	// individual-field PUT, the whole map gets replaced. Returns the updated
 	// data source so the caller can re-fetch the redacted shape.
 	UpdateDataSourceCredentials(
-		ctx context.Context, id string, credentials map[string]interface{},
+		ctx context.Context, id string, credentials map[string]interface{}, expected time.Time,
 	) (*types.DataSource, error)
 
 	// ClearDataSourceCredentials wipes the connector credential map.
 	// Idempotent on already-empty credentials.
-	ClearDataSourceCredentials(ctx context.Context, id string) error
+	ClearDataSourceCredentials(ctx context.Context, id string, expected time.Time) error
 
 	// ValidateConnection tests the connection to an external data source
 	ValidateConnection(ctx context.Context, dsID string) error
@@ -55,6 +56,7 @@ type DataSourceService interface {
 	// ListAvailableResources lists resources available for sync in the external system.
 	// parentID enables lazy loading: "" lists the top level, a resource ExternalID lists its children.
 	ListAvailableResources(ctx context.Context, dsID string, parentID string) ([]types.Resource, error)
+	ListResourcePage(ctx context.Context, dsID, parentID, cursor, query string, size int) (*types.ResourcePage, error)
 
 	// ResolveResourceAncestors returns the deduplicated ExternalIDs of every
 	// ancestor that must be expanded to reveal the given (possibly deeply nested)
@@ -101,6 +103,8 @@ type DataSourceRepository interface {
 
 	// PatchSyncSettings updates named settings, checking the original config when replacing resource selection.
 	PatchSyncSettings(ctx context.Context, ds *types.DataSource, expectedConfig types.JSON, fields []string) error
+	// ReplaceConfig atomically changes a dedicated credential or identity binding.
+	ReplaceConfig(ctx context.Context, before, after *types.DataSource, reset bool) error
 
 	// UpdateSyncState updates only fields produced by a sync run.
 	UpdateSyncState(ctx context.Context, ds *types.DataSource) error
@@ -114,6 +118,9 @@ type DataSourceRepository interface {
 
 // SyncLogRepository defines database access patterns for sync logs
 type SyncLogRepository interface {
+	SaveDriveProgress(ctx context.Context, ds *types.DataSource, log *types.SyncLog, expectedStatus string, finish bool) error
+	TouchRunningSync(ctx context.Context, log *types.SyncLog) (bool, error)
+	FinishUnqueuedSync(ctx context.Context, log *types.SyncLog, ds *types.DataSource) (bool, error)
 	// Create inserts a new sync log entry
 	Create(ctx context.Context, log *types.SyncLog) error
 

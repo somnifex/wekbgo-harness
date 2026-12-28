@@ -399,11 +399,17 @@ class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
 def main():
     config.print_config()
 
-    interceptors = [AuthInterceptor()]
+    try:
+        tls_credentials = load_tls_credentials()
+        interceptors = [AuthInterceptor()]
+    except TLSConfigError as e:
+        logger.error("Refusing to start: %s", e)
+        sys.exit(1)
 
     server = grpc.server(
         RequestThreadPoolExecutor(max_workers=CONFIG.grpc_max_workers),
         options=[
+            ("grpc.experimental.tcp_max_read_buffer_size", 4 << 20),
             ("grpc.max_send_message_length", CONFIG.grpc_max_message_size_bytes),
             ("grpc.max_receive_message_length", CONFIG.grpc_max_message_size_bytes),
         ],
@@ -415,12 +421,6 @@ def main():
 
     health_servicer = HealthServicer()
     health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)
-
-    try:
-        tls_credentials = load_tls_credentials()
-    except TLSConfigError as e:
-        logger.error("Refusing to start: %s", e)
-        sys.exit(1)
 
     if tls_credentials:
         server.add_secure_port(f"[::]:{CONFIG.grpc_port}", tls_credentials)

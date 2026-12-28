@@ -2,12 +2,13 @@ package doris
 
 import (
 	"context"
-	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
 	"strings"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/somnifex/wekbgo/internal/logger"
 )
 
@@ -20,11 +21,6 @@ const (
 	dorisCompatModeLegacy                dorisCompatMode = "legacy"
 	dorisCompatModeInnerProductDuplicate dorisCompatMode = "inner_product_duplicate"
 )
-
-type dorisCompatProbe struct {
-	innerProductApproximate   bool
-	cosineDistanceApproximate bool
-}
 
 func resolveConfiguredDorisCompatMode() (mode dorisCompatMode, invalid string) {
 	raw := strings.TrimSpace(os.Getenv(envDorisCompatMode))
@@ -45,99 +41,48 @@ func resolveConfiguredDorisCompatMode() (mode dorisCompatMode, invalid string) {
 }
 
 func (r *dorisRepository) resolveCompatMode(ctx context.Context) (dorisCompatMode, error) {
-	r.compatResolveOnce.Do(func() {
-		log := logger.GetLogger(ctx)
-		requested := r.compatModeRequested
-		if requested == "" {
-			r.compatModeResolved = dorisCompatModeInnerProductDuplicate
-			return
+	r.compatMu.Lock()
+	defer r.compatMu.Unlock()
+	if r.compatModeResolved != "" {
+		return r.compatModeResolved, nil
+	}
+	// Only cache a successful probe. Startup and network failures are retryable.
+	mode, err := r.detectCompatMode(ctx)
+	if err != nil {
+		return "", err
+	}
+	r.compatModeResolved = mode
+	logger.Infof(ctx, "[Doris] Using compat mode %s for %s", mode, r.tableBaseName)
+	return mode, nil
+}
+
+func (r *dorisRepository) detectCompatMode(ctx context.Context) (dorisCompatMode, error) {
+	requested := r.compatModeRequested
+	if requested == "" {
+		return dorisCompatModeInnerProductDuplicate, nil
+	}
+	existing, table, found, err := r.detectExistingCompatMode(ctx)
+	if err != nil {
+		return "", err
+	}
+	if found {
+		if requested != dorisCompatModeAuto && requested != existing {
+			return "", fmt.Errorf("Doris compat mode %q does not match existing embedding tables (detected %q from %s). %s is not interchangeable after %s_* tables are created. Set %s=%s or recreate the tables before switching modes", requested, existing, table, envDorisCompatMode, r.tableBaseName, envDorisCompatMode, existing)
 		}
-
-		existingMode, exampleTable, foundExisting, err := r.detectExistingCompatMode(ctx)
-		if err != nil {
-			r.compatResolveErr = err
-			return
-		}
-
-		if foundExisting {
-			if requested != dorisCompatModeAuto && requested != existingMode {
-				r.compatResolveErr = fmt.Errorf(
-					"Doris compat mode %q does not match existing embedding tables (detected %q from %s). %s is not interchangeable after %s_* tables are created. Recreate the existing %s_* tables before switching modes, or set %s=%s",
-					requested,
-					existingMode,
-					exampleTable,
-					envDorisCompatMode,
-					r.tableBaseName,
-					r.tableBaseName,
-					envDorisCompatMode,
-					existingMode,
-				)
-				log.Errorf("[Doris] %v", r.compatResolveErr)
-				return
-			}
-
-			r.compatModeResolved = existingMode
-			log.Warnf(
-				"[Doris] Using compat mode %s from existing embedding tables (%s). %s is not interchangeable after %s_* tables are created; recreate those tables before switching modes.",
-				existingMode,
-				exampleTable,
-				envDorisCompatMode,
-				r.tableBaseName,
-			)
-			return
-		}
-
-		if requested == dorisCompatModeAuto {
-			probe, probeErr := r.probeCompatMode(ctx)
-			if probeErr != nil {
-				r.compatResolveErr = probeErr
-				log.Errorf("[Doris] %v", probeErr)
-				return
-			}
-			log.Infof(
-				"[Doris] Compat probe result: inner_product_approximate=%t, cosine_distance_approximate=%t",
-				probe.innerProductApproximate,
-				probe.cosineDistanceApproximate,
-			)
-
-			switch {
-			case probe.innerProductApproximate:
-				r.compatModeResolved = dorisCompatModeInnerProductDuplicate
-			case probe.cosineDistanceApproximate:
-				r.compatModeResolved = dorisCompatModeLegacy
-			default:
-				r.compatResolveErr = fmt.Errorf(
-					"Doris compatibility auto-detection could not find a supported vector function. Set %s=%s or %s=%s explicitly after verifying your Doris build. %s is not interchangeable after %s_* tables are created",
-					envDorisCompatMode,
-					dorisCompatModeInnerProductDuplicate,
-					envDorisCompatMode,
-					dorisCompatModeLegacy,
-					envDorisCompatMode,
-					r.tableBaseName,
-				)
-				log.Errorf("[Doris] %v", r.compatResolveErr)
-				return
-			}
-
-			log.Warnf(
-				"[Doris] Auto-selected compat mode %s for new embedding tables. %s is not interchangeable after %s_* tables are created; recreate those tables before switching modes.",
-				r.compatModeResolved,
-				envDorisCompatMode,
-				r.tableBaseName,
-			)
-			return
-		}
-
-		r.compatModeResolved = requested
-		log.Warnf(
-			"[Doris] Using configured compat mode %s for new embedding tables. %s is not interchangeable after %s_* tables are created; recreate those tables before switching modes.",
-			r.compatModeResolved,
-			envDorisCompatMode,
-			r.tableBaseName,
-		)
-	})
-
-	return r.compatModeResolved, r.compatResolveErr
+		return existing, nil
+	}
+	if requested != dorisCompatModeAuto {
+		return requested, nil
+	}
+	if err := r.probeVectorFunction(ctx, "inner_product_approximate"); err == nil {
+		return dorisCompatModeInnerProductDuplicate, nil
+	} else if !missingVectorFunction(err) {
+		return "", fmt.Errorf("probe Doris inner product: %w", err)
+	}
+	if err := r.probeVectorFunction(ctx, "cosine_distance_approximate"); err != nil {
+		return "", fmt.Errorf("probe Doris cosine distance: %w", err)
+	}
+	return dorisCompatModeLegacy, nil
 }
 
 func (r *dorisRepository) detectExistingCompatMode(ctx context.Context) (dorisCompatMode, string, bool, error) {
@@ -200,19 +145,21 @@ func compatModeFromDDL(ddl string) (dorisCompatMode, error) {
 	}
 }
 
-func (r *dorisRepository) probeCompatMode(ctx context.Context) (dorisCompatProbe, error) {
-	probe := dorisCompatProbe{}
-	probe.innerProductApproximate = r.vectorFunctionSupported(ctx, "inner_product_approximate([1.0],[1.0])")
-	probe.cosineDistanceApproximate = r.vectorFunctionSupported(ctx, "cosine_distance_approximate([1.0],[1.0])")
-	return probe, nil
+func (r *dorisRepository) probeVectorFunction(ctx context.Context, name string) error {
+	var value float64
+	return r.db.QueryRowContext(ctx, "SELECT "+name+"([1.0],[1.0])").Scan(&value)
 }
 
-func (r *dorisRepository) vectorFunctionSupported(ctx context.Context, expr string) bool {
-	var value sql.NullFloat64
-	if err := r.db.QueryRowContext(ctx, "SELECT "+expr).Scan(&value); err != nil {
+func missingVectorFunction(err error) bool {
+	var serverErr *mysql.MySQLError
+	if !errors.As(err, &serverErr) {
 		return false
 	}
-	return true
+	// Doris may report an unknown function as a generic analysis error.
+	msg := strings.ToLower(serverErr.Message)
+	return serverErr.Number == 1305 || strings.Contains(msg, "unknown function") ||
+		strings.Contains(msg, "no matching function") || strings.Contains(msg, "can not found function") ||
+		(strings.Contains(msg, "function") && strings.Contains(msg, "does not exist"))
 }
 
 func (m dorisCompatMode) normalizeEmbeddings() bool {

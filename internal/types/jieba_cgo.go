@@ -1,4 +1,4 @@
-//go:build cgo
+//go:build cgo && !wekbgo_harness
 
 package types
 

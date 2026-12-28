@@ -46,6 +46,13 @@ func isValidFileType(filename string) bool {
 	return isSupportedImportExtension(getFileType(filename))
 }
 
+func tableFileType(doc *types.Knowledge) string {
+	if ext := normalizeFileExtension(doc.FileType); ext != "" {
+		return ext
+	}
+	return getFileType(doc.FileName)
+}
+
 // isDataTableFileType reports whether an extension is a spreadsheet format.
 func isDataTableFileType(ext string) bool {
 	_, ok := dataTableFileExtensions[normalizeFileExtension(ext)]
@@ -150,33 +157,6 @@ func calculateStr(strList ...string) string {
 	input := strings.Join(strList, "")
 	h.Write([]byte(input))
 	return hex.EncodeToString(h.Sum(nil))
-}
-
-func (s *knowledgeService) getVLMConfig(ctx context.Context, kb *types.KnowledgeBase) (*types.DocParserVLMConfig, error) {
-	if kb == nil {
-		return nil, nil
-	}
-	// 只通过已配置的模型读取视觉服务。
-	if !kb.VLMConfig.Enabled || kb.VLMConfig.ModelID == "" {
-		return nil, nil
-	}
-
-	model, err := s.modelService.GetModelByID(ctx, kb.VLMConfig.ModelID)
-	if err != nil {
-		return nil, err
-	}
-
-	interfaceType := model.Parameters.InterfaceType
-	if interfaceType == "" {
-		interfaceType = "openai"
-	}
-
-	return &types.DocParserVLMConfig{
-		ModelName:     model.Name,
-		BaseURL:       model.Parameters.BaseURL,
-		APIKey:        model.Parameters.APIKey,
-		InterfaceType: interfaceType,
-	}, nil
 }
 
 func IsImageType(fileType string) bool {

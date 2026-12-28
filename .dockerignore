@@ -38,7 +38,12 @@ temp/
 /wekbgo
 /wekbgo.exe
 /bin/
-wekbgo-lite
+/wekbgo-harness
+/wekbgo-harness.exe
+/plugins/wekbgo-harness/
+/.resource-check/
+**/.wekbgo/
+/Knowledge/
 /server
 /dist/
 /build/
@@ -55,7 +60,11 @@ test/data/mswag.txt
 
 # 敏感文件
 .env
-.env.lite
+.env.*
+!.env.example
+!.env.*.example
+.npmrc
+.netrc
 *.pem
 *.key
 *.crt

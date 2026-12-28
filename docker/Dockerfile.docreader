@@ -111,33 +111,15 @@ RUN apt-get update && apt-get install -y \
     libcups2 \
     libglu1-mesa \
     libsm6 \
+    libseccomp2 librsvg2-bin imagemagick fonts-dejavu-core \
     libreoffice \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# 安装 grpc_health_probe
-ARG TARGETARCH
-# 兼容 BuildKit 和传统构建：如果 TARGETARCH 为空，使用 uname 检测
-RUN if [ -z "$TARGETARCH" ]; then \
-        case $(uname -m) in \
-            "x86_64") TARGETARCH="amd64" ;; \
-            "aarch64") TARGETARCH="arm64" ;; \
-            "armv7l") TARGETARCH="arm" ;; \
-            *) echo "Unsupported architecture: $(uname -m)" && exit 1 ;; \
-        esac; \
-        echo "[自动检测] 架构: $TARGETARCH"; \
-    else \
-        echo "[BuildKit] 架构: $TARGETARCH"; \
-    fi && \
-    GRPC_HEALTH_PROBE_VERSION=v0.4.24 && \
-    case $TARGETARCH in \
-        "amd64") ARCH="amd64" ;; \
-        "arm64") ARCH="arm64" ;; \
-        "arm") ARCH="arm" ;; \
-        *) echo "Unsupported architecture: $TARGETARCH" && exit 1 ;; \
-    esac && \
-    wget -qO/bin/grpc_health_probe https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-${ARCH} && \
-    chmod +x /bin/grpc_health_probe
+# ImageMagick 的 WMF 解码器按 fixed 名称查找缺省字体，否则含文字的图形会转换失败。
+RUN sed -i '/<typemap>/a\  <type name="fixed" family="DejaVu Sans" glyphs="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"/>' /etc/ImageMagick-6/type.xml \
+    && grep -q 'name="fixed"' /etc/ImageMagick-6/type.xml
+COPY docker/imagemagick-policy.xml /etc/ImageMagick-6/policy.xml
 
 # 从构建阶段复制已安装的依赖和生成的代码
 ENV VIRTUAL_ENV=/app/.venv
@@ -147,6 +129,7 @@ ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
 COPY --from=builder /usr/local/bin /usr/local/bin
 
 # 安装 Playwright 浏览器（网页解析）。可在构建时切换为内部制品库或镜像源。
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 ARG PLAYWRIGHT_DOWNLOAD_HOST=""
 ARG PLAYWRIGHT_WEBKIT_DOWNLOAD_HOST=""
 RUN if [ -n "$PLAYWRIGHT_WEBKIT_DOWNLOAD_HOST" ]; then \
@@ -162,8 +145,10 @@ COPY docreader/pyproject.toml docreader/uv.lock ./
 COPY --from=builder /app/docreader docreader
 COPY VERSION ./VERSION
 
-# 创建共享临时图片目录
-RUN mkdir -p /tmp/docreader
+RUN useradd -u 10001 -M -d /tmp -s /usr/sbin/nologin docreader && \
+    chmod -R a+rX /opt/ms-playwright
+ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1
+USER 10001:10001
 
 # 暴露 gRPC 端口
 EXPOSE 50051

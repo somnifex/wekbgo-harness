@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/somnifex/wekbgo/internal/datasource"
@@ -15,6 +16,7 @@ import (
 
 // PatchDataSourceSyncRequest updates only the named synchronization settings.
 type PatchDataSourceSyncRequest struct {
+	UpdatedAt *time.Time `json:"updated_at"`
 	// Six-field cron including seconds, optionally prefixed with CRON_TZ=Area/City. Empty disables scheduled sync.
 	SyncSchedule *string `json:"sync_schedule"`
 	// Incremental sync or a full scan.
@@ -88,6 +90,7 @@ func (p PatchDataSourceSyncRequest) apply(existing *types.DataSource) (*types.Da
 // @Param id path string true "数据源 ID"
 // @Param request body PatchDataSourceSyncRequest true "需要修改的同步配置"
 // @Success 200 {object} dto.DataSourceResponse
+// @Failure 409 {object} map[string]string "数据源已更新"
 // @Security Bearer
 // @Security ApiKeyAuth
 // @x-api-key {"scope":"application","anyOf":["manage_datasources"]}
@@ -101,6 +104,10 @@ func (h *DataSourceHandler) PatchSyncSettings(c *gin.Context) {
 	existing, status, msg := h.getOwnedDataSource(c.Request.Context(), c.Param("id"))
 	if status != http.StatusOK {
 		c.JSON(status, gin.H{"error": msg})
+		return
+	}
+	if patch.UpdatedAt != nil && !patch.UpdatedAt.Equal(existing.UpdatedAt) {
+		c.JSON(http.StatusConflict, gin.H{"error": types.ErrDataSourceSettingsConflict.Error()})
 		return
 	}
 	updated, err := patch.apply(existing)

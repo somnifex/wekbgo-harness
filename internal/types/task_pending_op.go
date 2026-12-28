@@ -35,7 +35,7 @@ type TaskPendingOp struct {
 	// responsible for collapsing equivalent ops within a peeked batch
 	// (the queue itself does NOT enforce uniqueness — multiple rows with
 	// the same DedupKey can coexist; the consumer chooses which wins).
-	DedupKey string `json:"dedup_key" gorm:"type:varchar(128);default:''"`
+	DedupKey string `json:"dedup_key" gorm:"type:text;not null;default:''"`
 	// JSON-serialized op payload. Schema is consumer-defined; the queue
 	// stores it verbatim. Use json.RawMessage to avoid double-decode.
 	Payload json.RawMessage `json:"payload" gorm:"type:jsonb;default:'{}'"`
@@ -45,12 +45,9 @@ type TaskPendingOp struct {
 	// but useful for ops queries like "rows older than 1h that never
 	// drained".
 	EnqueuedAt time.Time `json:"enqueued_at"`
-	// Optional claim timestamp for future locking workflows. Not used
-	// in the current revision: consumers rely on external mutual
-	// exclusion (e.g. wiki:active:<kbID> Redis SetNX). Reserved column
-	// so future no-lock parallel workers can flip it inside a row-level
-	// lock without another migration.
-	ClaimedAt *time.Time `json:"claimed_at,omitempty"`
+	// ClaimEpoch distinguishes a lease from all earlier deliveries of the same row.
+	ClaimEpoch int64      `json:"claim_epoch" gorm:"not null;default:0"`
+	ClaimedAt  *time.Time `json:"claimed_at,omitempty"`
 }
 
 // TableName binds TaskPendingOp to the `task_pending_ops` table.

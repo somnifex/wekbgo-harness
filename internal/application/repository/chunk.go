@@ -74,9 +74,10 @@ func (r *chunkRepository) CreateChunks(ctx context.Context, chunks []*types.Chun
 		*types.Chunk
 		IsEnabled *bool
 	}
-	rows := make([]chunkInsert, len(chunks))
-	for i, chunk := range chunks {
-		rows[i] = chunkInsert{Chunk: chunk, IsEnabled: &chunk.IsEnabled}
+	type faqInsert struct {
+		*types.Chunk
+		IsEnabled *bool
+		Flags     *types.ChunkFlags
 	}
 
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -90,8 +91,33 @@ func (r *chunkRepository) CreateChunks(ctx context.Context, chunks []*types.Chun
 			}
 		}
 
-		// SeqID=0 is skipped by GORM automatically (autoIncrement tag).
-		return tx.Table("chunks").Select("*").CreateInBatches(rows, createChunksBatchSize).Error
+		// Keep input order and the default flags on non-FAQ chunks.
+		for start := 0; start < len(chunks); {
+			faq := chunks[start].ChunkType == types.ChunkTypeFAQ
+			end := start + 1
+			for end < len(chunks) && end-start < createChunksBatchSize && (chunks[end].ChunkType == types.ChunkTypeFAQ) == faq {
+				end++
+			}
+			var rows any
+			if faq {
+				batch := make([]faqInsert, 0, end-start)
+				for _, c := range chunks[start:end] {
+					batch = append(batch, faqInsert{c, &c.IsEnabled, &c.Flags})
+				}
+				rows = batch
+			} else {
+				batch := make([]chunkInsert, 0, end-start)
+				for _, c := range chunks[start:end] {
+					batch = append(batch, chunkInsert{c, &c.IsEnabled})
+				}
+				rows = batch
+			}
+			if err := tx.Table("chunks").Select("*").CreateInBatches(rows, createChunksBatchSize).Error; err != nil {
+				return err
+			}
+			start = end
+		}
+		return nil
 	})
 }
 

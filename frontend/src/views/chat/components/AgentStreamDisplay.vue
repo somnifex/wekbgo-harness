@@ -889,7 +889,7 @@ import { KB_ENTITY_LINK_CLASS, type KBEntityKind } from '@/utils/knowledgeEntity
 import {
   appendMermaidSvgCache,
   createMermaidCodeRenderer,
-  ensureMermaidInitialized,
+
   enhanceMarkdownContainer,
 } from '@/utils/mermaidShared';
 import { attachMarkdownEnhancementListeners, refreshMarkdownEnhancements } from '@/utils/markdownEnhancements';
@@ -908,7 +908,6 @@ const settingsStore = useSettingsStore();
 const authStore = useAuthStore();
 const { t } = useI18n();
 
-ensureMermaidInitialized();
 
 const TOOL_NAME_KEYS: Record<string, string> = {
   discover_mcp_tools: 'agentStream.mcp.discoverTools',

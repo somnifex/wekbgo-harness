@@ -12,6 +12,7 @@ import (
 	"github.com/somnifex/wekbgo/internal/application/service"
 	"github.com/somnifex/wekbgo/internal/config"
 	"github.com/somnifex/wekbgo/internal/errors"
+	"github.com/somnifex/wekbgo/internal/infrastructure/docparser"
 	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/types"
 	secutils "github.com/somnifex/wekbgo/internal/utils"
@@ -128,6 +129,17 @@ func (h *SystemHandler) UpdateRetrievalConfig(c *gin.Context) {
 func validateParserEngineOutboundURLs(cfg *types.ParserEngineConfig) error {
 	if cfg == nil {
 		return nil
+	}
+	if endpoint := strings.TrimSpace(cfg.MinerUCompatibleBaseURL); endpoint != "" {
+		if _, err := docparser.MinerUCompatibleEndpoint(endpoint); err != nil {
+			return err
+		}
+		if strings.TrimSpace(cfg.MinerUCompatibleAPIKey) == "" || strings.TrimSpace(cfg.MinerUCompatibleModel) == "" {
+			return fmt.Errorf("MinerU Compatible 需要模型名及密钥，变更地址后须重新填写密钥")
+		}
+		if err := secutils.ValidateURLForSSRF(endpoint); err != nil {
+			return fmt.Errorf("MinerU Compatible 地址无效")
+		}
 	}
 	if endpoint := strings.TrimSpace(cfg.MinerUEndpoint); endpoint != "" {
 		if err := secutils.ValidateURLForSSRF(endpoint); err != nil {

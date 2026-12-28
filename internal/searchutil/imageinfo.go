@@ -202,8 +202,13 @@ func collectChildEvidence(
 			continue
 		}
 		merged := make([]types.ImageInfo, 0, len(agg.byURL))
-		for _, info := range agg.byURL {
-			merged = append(merged, info)
+		keys := make([]string, 0, len(agg.byURL))
+		for k := range agg.byURL {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			merged = append(merged, agg.byURL[k])
 		}
 		data, err := json.Marshal(merged)
 		if err != nil {
@@ -329,23 +334,44 @@ func MergeImageInfoJSON(perChunk map[string]string) string {
 	if len(perChunk) == 0 {
 		return ""
 	}
-	seen := make(map[string]bool)
-	var all []types.ImageInfo
-	for _, raw := range perChunk {
-		var infos []types.ImageInfo
-		if err := json.Unmarshal([]byte(raw), &infos); err != nil {
+	ids := make([]string, 0, len(perChunk))
+	for id := range perChunk {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	byKey := make(map[string]types.ImageInfo)
+	keys := []string{}
+	for _, id := range ids {
+		var arr []types.ImageInfo
+		if json.Unmarshal([]byte(perChunk[id]), &arr) != nil {
 			continue
 		}
-		for _, info := range infos {
-			key := info.URL
-			if key == "" {
-				key = info.OriginalURL
+		for _, im := range arr {
+			k := im.URL
+			if k == "" {
+				k = im.OriginalURL
 			}
-			if key != "" && !seen[key] {
-				seen[key] = true
-				all = append(all, info)
+			if k == "" {
+				continue
 			}
+			v, found := byKey[k]
+			if !found {
+				keys = append(keys, k)
+				v = im
+			}
+			if v.Caption == "" {
+				v.Caption = im.Caption
+			}
+			if v.OCRText == "" {
+				v.OCRText = im.OCRText
+			}
+			byKey[k] = v
 		}
+	}
+	sort.Strings(keys)
+	all := make([]types.ImageInfo, 0, len(keys))
+	for _, k := range keys {
+		all = append(all, byKey[k])
 	}
 	if len(all) == 0 {
 		return ""
@@ -619,57 +645,12 @@ func BuildImageInfoXMLWithURL(url string, img *types.ImageInfo) string {
 // image links) is preserved. Useful for summary generation where OCR would
 // add too much noise.
 func EnrichContentCaptionOnly(content string, imageInfoJSON string) string {
-	var imageInfos []types.ImageInfo
-	if err := json.Unmarshal([]byte(imageInfoJSON), &imageInfos); err != nil {
-		return content
-	}
-	if len(imageInfos) == 0 {
-		return content
-	}
-
-	imageInfoMap := make(map[string]*types.ImageInfo)
-	for i := range imageInfos {
-		if imageInfos[i].URL != "" {
-			imageInfoMap[imageInfos[i].URL] = &imageInfos[i]
+	return appendCaptions(content, imageInfoJSON, func(img *types.ImageInfo) string {
+		if img.Caption == "" {
+			return ""
 		}
-		if imageInfos[i].OriginalURL != "" {
-			imageInfoMap[imageInfos[i].OriginalURL] = &imageInfos[i]
-		}
-	}
-
-	matches := MarkdownImageRegex.FindAllStringSubmatch(content, -1)
-	processedURLs := make(map[string]bool)
-
-	for _, match := range matches {
-		if len(match) < 3 {
-			continue
-		}
-		imgURL := match[2]
-		processedURLs[imgURL] = true
-
-		imgInfo, found := imageInfoMap[imgURL]
-		if found && imgInfo != nil && imgInfo.Caption != "" {
-			replacement := match[0] + "\n" + fmt.Sprintf("<image_caption>%s</image_caption>", imgInfo.Caption)
-			content = strings.Replace(content, match[0], replacement, 1)
-		}
-	}
-
-	var extras []string
-	for _, imgInfo := range imageInfos {
-		if processedURLs[imgInfo.URL] || processedURLs[imgInfo.OriginalURL] {
-			continue
-		}
-		if imgInfo.Caption != "" {
-			extras = append(extras, fmt.Sprintf("<image_caption>%s</image_caption>", imgInfo.Caption))
-		}
-	}
-	if len(extras) > 0 {
-		if content != "" {
-			content += "\n"
-		}
-		content += strings.Join(extras, "\n")
-	}
-	return content
+		return fmt.Sprintf("<image_caption>%s</image_caption>", img.Caption)
+	})
 }
 
 // EnrichContentCaptionAndOCR is like EnrichContentCaptionOnly but ALSO
@@ -679,6 +660,10 @@ func EnrichContentCaptionOnly(content string, imageInfoJSON string) string {
 // hashes. Used as a fallback for image-dominated documents where caption
 // alone carries too little signal.
 func EnrichContentCaptionAndOCR(content string, imageInfoJSON string) string {
+	return appendCaptions(content, imageInfoJSON, buildCaptionOCRBlock)
+}
+
+func appendCaptions(content, imageInfoJSON string, render func(*types.ImageInfo) string) string {
 	var imageInfos []types.ImageInfo
 	if err := json.Unmarshal([]byte(imageInfoJSON), &imageInfos); err != nil {
 		return content
@@ -697,25 +682,20 @@ func EnrichContentCaptionAndOCR(content string, imageInfoJSON string) string {
 		}
 	}
 
-	matches := MarkdownImageRegex.FindAllStringSubmatch(content, -1)
-	processedURLs := make(map[string]bool)
-
-	for _, match := range matches {
-		if len(match) < 3 {
+	matches := MarkdownImageRegex.FindAllStringSubmatchIndex(content, -1)
+	processedURLs := map[string]bool{}
+	for i := len(matches) - 1; i >= 0; i-- {
+		m := matches[i]
+		if len(m) < 6 || m[4] < 0 {
 			continue
 		}
-		imgURL := match[2]
-		processedURLs[imgURL] = true
-
-		imgInfo, found := imageInfoMap[imgURL]
-		if !found || imgInfo == nil {
-			continue
+		url := content[m[4]:m[5]]
+		processedURLs[url] = true
+		if info := imageInfoMap[url]; info != nil {
+			if block := render(info); block != "" {
+				content = content[:m[1]] + "\n" + block + content[m[1]:]
+			}
 		}
-		appended := buildCaptionOCRBlock(imgInfo)
-		if appended == "" {
-			continue
-		}
-		content = strings.Replace(content, match[0], match[0]+"\n"+appended, 1)
 	}
 
 	var extras []string
@@ -723,7 +703,7 @@ func EnrichContentCaptionAndOCR(content string, imageInfoJSON string) string {
 		if processedURLs[imgInfo.URL] || processedURLs[imgInfo.OriginalURL] {
 			continue
 		}
-		if block := buildCaptionOCRBlock(&imgInfo); block != "" {
+		if block := render(&imgInfo); block != "" {
 			extras = append(extras, block)
 		}
 	}

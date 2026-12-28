@@ -11,7 +11,7 @@ import (
 func TestMoveIndicesRejectsNonAtomicANNReplacement(t *testing.T) {
 	repo, mock, _, cleanup := newTestRepo(t)
 	defer cleanup()
-	primeCompatMode(repo, dorisCompatModeInnerProductDuplicate, nil)
+	repo.compatModeResolved = dorisCompatModeInnerProductDuplicate
 	require.ErrorContains(
 		t,
 		repo.MoveKnowledgeIndices(context.Background(), "source", "target", "doc", []string{"chunk"}, 2, "document"),
@@ -23,7 +23,7 @@ func TestMoveIndicesRejectsNonAtomicANNReplacement(t *testing.T) {
 func TestMoveIndicesLegacyUpdatesOnlyExactSourceDocument(t *testing.T) {
 	repo, mock, _, cleanup := newTestRepo(t)
 	defer cleanup()
-	primeCompatMode(repo, dorisCompatModeLegacy, nil)
+	repo.compatModeResolved = dorisCompatModeLegacy
 	mock.ExpectExec("UPDATE `wekbgo_embeddings_2` SET knowledge_base_id = \\?, tag_id = '' WHERE "+
 		"knowledge_base_id = \\? AND knowledge_id = \\?").
 		WithArgs("target", "source", "doc").

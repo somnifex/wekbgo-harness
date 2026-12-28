@@ -181,6 +181,17 @@ func (s *WikiLintService) RunLint(ctx context.Context, kbID string) (*WikiLintRe
 
 			// Check 3: Empty content.
 			content := strings.TrimSpace(page.Content)
+			if len(content) < 50 && page.ContributionVersion > 0 {
+				loaded, err := s.wikiService.GetPageBySlug(ctx, kbID, page.Slug)
+				if err != nil {
+					return nil, err
+				}
+				if loaded != nil {
+					for _, c := range loaded.Contributions {
+						content += strings.TrimSpace(c.Content)
+					}
+				}
+			}
 			if len(content) < 50 {
 				issues = append(issues, WikiLintIssue{
 					Type:        LintIssueEmptyContent,

@@ -14,9 +14,7 @@ import (
 	"github.com/go-sql-driver/mysql" // 通过 database/sql 注册 mysql 驱动给 Doris 使用
 	"github.com/milvus-io/milvus/client/v2/milvusclient"
 	"github.com/qdrant/go-client/qdrant"
-	"github.com/weaviate/weaviate-go-client/v5/weaviate"
-	"github.com/weaviate/weaviate-go-client/v5/weaviate/auth"
-	wgrpc "github.com/weaviate/weaviate-go-client/v5/weaviate/grpc"
+	"github.com/somnifex/wekbgo/internal/application/service"
 	"google.golang.org/grpc"
 	"gorm.io/gorm"
 
@@ -60,6 +58,9 @@ func createEngineServiceFromStore(
 	cfg *config.Config,
 	auditSink openSearchRepo.AuditSink,
 ) (interfaces.RetrieveEngineService, error) {
+	if err := prepareStore(&store); err != nil {
+		return nil, err
+	}
 	if err := validateRuntimeVectorStoreAddresses(store); err != nil {
 		return nil, err
 	}
@@ -67,19 +68,19 @@ func createEngineServiceFromStore(
 	case types.PostgresRetrieverEngineType:
 		return createPostgresEngine(store, db)
 	case types.ElasticsearchRetrieverEngineType:
-		return createElasticsearchEngine(store, cfg)
+		return createElasticsearchEngine(ctx, store, cfg)
 	case types.QdrantRetrieverEngineType:
-		return createQdrantEngine(store)
+		return createQdrantEngine(ctx, store)
 	case types.MilvusRetrieverEngineType:
 		return createMilvusEngine(ctx, store)
 	case types.WeaviateRetrieverEngineType:
-		return createWeaviateEngine(store)
+		return createWeaviateEngine(ctx, store)
 	case types.DorisRetrieverEngineType:
-		return createDorisEngine(store)
+		return createDorisEngine(ctx, store)
 	case types.SQLiteRetrieverEngineType:
 		return createSQLiteEngine(store, db)
 	case types.TencentVectorDBRetrieverEngineType:
-		return createTencentVectorDBEngine(store)
+		return createTencentVectorDBEngine(ctx, store)
 	case types.OpenSearchRetrieverEngineType:
 		return createOpenSearchEngine(ctx, store, auditSink)
 	default:
@@ -87,10 +88,85 @@ func createEngineServiceFromStore(
 	}
 }
 
-// validateRuntimeVectorStoreAddresses is the final guard for persisted or
-// imported vector-store rows. Create/test handlers validate the same fields at
-// the input boundary, but runtime construction must not assume every stored row
-// was written through those handlers.
+// managedEngine owns only connections created for this instance.
+type managedEngine struct {
+	interfaces.RetrieveEngineService
+	close func() error
+}
+
+func (e *managedEngine) Close() error { return e.close() }
+
+// Explicitly fill in defaults before handing the store to a repository. A
+// persisted instance must never inherit an environment instance's target.
+func prepareStore(store *types.VectorStore) error {
+	cc, ic := &store.ConnectionConfig, &store.IndexConfig
+	if err := types.ValidateIndexConfig(*ic); err != nil {
+		return err
+	}
+	name := ic.GetIndexNameOrDefault(store.EngineType)
+	switch store.EngineType {
+	case types.ElasticsearchRetrieverEngineType:
+		ic.IndexName = name
+	case types.OpenSearchRetrieverEngineType:
+		if ic.IndexName == "" {
+			ic.IndexName = "wekbgo"
+		}
+	case types.QdrantRetrieverEngineType:
+		ic.CollectionPrefix = name
+		if cc.Port < 0 || cc.Port > 65535 {
+			return fmt.Errorf("invalid Qdrant gRPC port")
+		}
+		if err := utils.CheckSSRFWhitelistOnly(cc.Host); err != nil {
+			return err
+		}
+	case types.WeaviateRetrieverEngineType:
+		ic.CollectionPrefix = name
+		if cc.Host == "" {
+			cc.Host = "weaviate:8080"
+		}
+	case types.DorisRetrieverEngineType:
+		ic.CollectionPrefix = name
+		if types.IsEnvStoreID(store.ID) {
+			if cc.Database == "" {
+				cc.Database = "wekbgo"
+			}
+			if cc.Username == "" {
+				cc.Username = "root"
+			}
+			if cc.Addr == "" {
+				cc.Addr = "doris-fe:9030"
+			}
+		}
+	case types.MilvusRetrieverEngineType:
+		ic.CollectionName = name
+		if cc.Addr == "" {
+			cc.Addr = "localhost:19530"
+		}
+		host, _, err := net.SplitHostPort(cc.Addr)
+		if err != nil {
+			host = cc.Addr
+		}
+		if err := utils.CheckSSRFWhitelistOnly(host); err != nil {
+			return err
+		}
+	case types.TencentVectorDBRetrieverEngineType:
+		if cc.Database == "" {
+			cc.Database = "wekbgo"
+		}
+		if cc.Addr == "" || cc.Username == "" || cc.APIKey == "" {
+			return fmt.Errorf("incomplete Tencent VectorDB connection configuration")
+		}
+		// The environment collection is a base name. Explicitly named managed
+		// collections keep their original unsuffixed name.
+		ic.CollectionPrefix = name
+		if types.IsEnvStoreID(store.ID) {
+			ic.CollectionName = ""
+		}
+	}
+	return nil
+}
+
+// Validate imported and stored rows even if they predate the management API.
 func validateRuntimeVectorStoreAddresses(store types.VectorStore) error {
 	cc := store.ConnectionConfig
 	check := func(label, endpoint string) error {
@@ -167,19 +243,31 @@ func createPostgresEngine(store types.VectorStore, db *gorm.DB) (interfaces.Retr
 }
 
 func createSQLiteEngine(_ types.VectorStore, db *gorm.DB) (interfaces.RetrieveEngineService, error) {
-	repo := sqliteRetrieverRepo.NewSQLiteRetrieveEngineRepository(db)
+	repo, err := sqliteRetrieverRepo.NewSQLiteRetrieveEngineRepository(db, autoInitDatabase())
+	if err != nil {
+		return nil, err
+	}
 	return retriever.NewKVHybridRetrieveEngine(repo, types.SQLiteRetrieverEngineType), nil
 }
 
-func createElasticsearchEngine(store types.VectorStore, cfg *config.Config) (interfaces.RetrieveEngineService, error) {
-	cc := store.ConnectionConfig
-	// Version-based v7/v8 SDK selection.
-	// Version is auto-detected by PR2's TestConnection and saved to connection_config.
-	// Empty version defaults to v8 (latest SDK).
-	if isESv7(cc.Version) {
-		return createElasticsearchV7Engine(store, cfg)
+func createElasticsearchEngine(ctx context.Context, store types.VectorStore, cfg *config.Config) (interfaces.RetrieveEngineService, error) {
+	version, err := service.DetectElasticsearchVersion(ctx, store.ConnectionConfig)
+	if err != nil {
+		return nil, err
 	}
-	return createElasticsearchV8Engine(store, cfg)
+	expected := store.ConnectionConfig.Version
+	if store.ID == "__env_elasticsearch_v7__" {
+		expected = "7."
+	} else if store.ID == "__env_elasticsearch_v8__" {
+		expected = "8."
+	}
+	if expected != "" && isESv7(expected) != isESv7(version) {
+		return nil, fmt.Errorf("Elasticsearch version mismatch: detected %s", version)
+	}
+	if isESv7(version) {
+		return createElasticsearchV7Engine(ctx, store, cfg)
+	}
+	return createElasticsearchV8Engine(ctx, store, cfg)
 }
 
 // isESv7 checks if the detected ES version is 7.x.
@@ -187,7 +275,7 @@ func isESv7(version string) bool {
 	return strings.HasPrefix(version, "7.")
 }
 
-func createElasticsearchV8Engine(store types.VectorStore, cfg *config.Config) (interfaces.RetrieveEngineService, error) {
+func createElasticsearchV8Engine(ctx context.Context, store types.VectorStore, cfg *config.Config) (interfaces.RetrieveEngineService, error) {
 	cc := store.ConnectionConfig
 	if err := utils.ValidateURLForSSRF(cc.Addr); err != nil {
 		return nil, fmt.Errorf("elasticsearch address failed SSRF validation: %w", err)
@@ -203,11 +291,14 @@ func createElasticsearchV8Engine(store types.VectorStore, cfg *config.Config) (i
 	if err != nil {
 		return nil, fmt.Errorf("create elasticsearch v8 client: %w", err)
 	}
-	repo := elasticsearchRepoV8.NewElasticsearchEngineRepository(client, cfg, &store.IndexConfig)
+	repo, err := elasticsearchRepoV8.NewElasticsearchEngineRepository(ctx, client, cfg, &store.IndexConfig)
+	if err != nil {
+		return nil, err
+	}
 	return retriever.NewKVHybridRetrieveEngine(repo, types.ElasticsearchRetrieverEngineType), nil
 }
 
-func createElasticsearchV7Engine(store types.VectorStore, cfg *config.Config) (interfaces.RetrieveEngineService, error) {
+func createElasticsearchV7Engine(ctx context.Context, store types.VectorStore, cfg *config.Config) (interfaces.RetrieveEngineService, error) {
 	cc := store.ConnectionConfig
 	if err := utils.ValidateURLForSSRF(cc.Addr); err != nil {
 		return nil, fmt.Errorf("elasticsearch address failed SSRF validation: %w", err)
@@ -223,11 +314,14 @@ func createElasticsearchV7Engine(store types.VectorStore, cfg *config.Config) (i
 	if err != nil {
 		return nil, fmt.Errorf("create elasticsearch v7 client: %w", err)
 	}
-	repo := elasticsearchRepoV7.NewElasticsearchEngineRepository(client, cfg, &store.IndexConfig)
+	repo, err := elasticsearchRepoV7.NewElasticsearchEngineRepository(ctx, client, cfg, &store.IndexConfig)
+	if err != nil {
+		return nil, err
+	}
 	return retriever.NewKVHybridRetrieveEngine(repo, types.ElasticsearchRetrieverEngineType), nil
 }
 
-func createQdrantEngine(store types.VectorStore) (interfaces.RetrieveEngineService, error) {
+func createQdrantEngine(ctx context.Context, store types.VectorStore) (interfaces.RetrieveEngineService, error) {
 	cc := store.ConnectionConfig
 	port := cc.Port
 	if port == 0 {
@@ -244,8 +338,12 @@ func createQdrantEngine(store types.VectorStore) (interfaces.RetrieveEngineServi
 	if err != nil {
 		return nil, fmt.Errorf("create qdrant client: %w", err)
 	}
+	if _, err := client.HealthCheck(ctx); err != nil {
+		client.Close()
+		return nil, fmt.Errorf("Qdrant gRPC health: %w", err)
+	}
 	repo := qdrantRepo.NewQdrantRetrieveEngineRepository(client, &store.IndexConfig)
-	return retriever.NewKVHybridRetrieveEngine(repo, types.QdrantRetrieverEngineType), nil
+	return &managedEngine{retriever.NewKVHybridRetrieveEngine(repo, types.QdrantRetrieverEngineType), client.Close}, nil
 }
 
 func createMilvusEngine(ctx context.Context, store types.VectorStore) (interfaces.RetrieveEngineService, error) {
@@ -255,7 +353,7 @@ func createMilvusEngine(ctx context.Context, store types.VectorStore) (interface
 		return nil, fmt.Errorf("create milvus client: %w", err)
 	}
 	repo := milvusRepo.NewMilvusRetrieveEngineRepository(client, &store.IndexConfig)
-	return retriever.NewKVHybridRetrieveEngine(repo, types.MilvusRetrieverEngineType), nil
+	return &managedEngine{retriever.NewKVHybridRetrieveEngine(repo, types.MilvusRetrieverEngineType), func() error { return client.Close(context.Background()) }}, nil
 }
 
 func buildMilvusClientConfig(cc types.ConnectionConfig) milvusclient.ClientConfig {
@@ -283,38 +381,10 @@ func buildMilvusClientConfig(cc types.ConnectionConfig) milvusclient.ClientConfi
 	return milvusCfg
 }
 
-func createWeaviateEngine(store types.VectorStore) (interfaces.RetrieveEngineService, error) {
-	cc := store.ConnectionConfig
-	host := cc.Host
-	if host == "" {
-		host = "weaviate:8080"
-	}
-	grpcAddress := cc.GrpcAddress
-	if grpcAddress == "" {
-		grpcAddress = "weaviate:50051"
-	}
-	scheme := cc.Scheme
-	if scheme == "" {
-		scheme = "http"
-	}
-
-	weaviateCfg := weaviate.Config{
-		Host:             host,
-		ConnectionClient: utils.NewSSRFSafeHTTPClient(utils.DefaultSSRFSafeHTTPClientConfig()),
-		GrpcConfig: &wgrpc.Config{
-			Host: grpcAddress,
-		},
-		Scheme: scheme,
-	}
-	// Unlike the env path (which checks WEAVIATE_AUTH_ENABLED), the factory uses
-	// APIKey directly — if a user provides it, they intend to use it.
-	if cc.APIKey != "" {
-		weaviateCfg.AuthConfig = auth.ApiKey{Value: cc.APIKey}
-	}
-
-	client, err := weaviate.NewClient(weaviateCfg)
+func createWeaviateEngine(ctx context.Context, store types.VectorStore) (interfaces.RetrieveEngineService, error) {
+	client, _, err := service.OpenWeaviate(ctx, store.ConnectionConfig, true)
 	if err != nil {
-		return nil, fmt.Errorf("create weaviate client: %w", err)
+		return nil, err
 	}
 	repo := weaviateRepo.NewWeaviateRetrieveEngineRepository(client, &store.IndexConfig)
 	return retriever.NewKVHybridRetrieveEngine(repo, types.WeaviateRetrieverEngineType), nil
@@ -327,7 +397,7 @@ func createWeaviateEngine(store types.VectorStore) (interfaces.RetrieveEngineSer
 //   - HTTP（默认 FE 8030）走 Stream Load 做 partial update。
 //
 // Addr 字段承担 host:9030 的 MySQL 端点；HTTPPort + Addr 的 host 部分组成 HTTP base URL。
-func createDorisEngine(store types.VectorStore) (interfaces.RetrieveEngineService, error) {
+func createDorisEngine(ctx context.Context, store types.VectorStore) (interfaces.RetrieveEngineService, error) {
 	cc := store.ConnectionConfig
 	if cc.Addr == "" {
 		return nil, fmt.Errorf("doris connection requires addr (host:port)")
@@ -350,6 +420,14 @@ func createDorisEngine(store types.VectorStore) (interfaces.RetrieveEngineServic
 	if err != nil {
 		return nil, fmt.Errorf("create doris client: %w", err)
 	}
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := service.CheckDorisBackends(ctx, cc); err != nil {
+		db.Close()
+		return nil, err
+	}
 	db.SetMaxOpenConns(20)
 	db.SetMaxIdleConns(5)
 	db.SetConnMaxLifetime(time.Hour)
@@ -363,7 +441,7 @@ func createDorisEngine(store types.VectorStore) (interfaces.RetrieveEngineServic
 	repo := dorisRepo.NewDorisRetrieveEngineRepository(
 		db, httpBase, cc.Username, cc.Password, cc.Database, &store.IndexConfig,
 	)
-	return retriever.NewKVHybridRetrieveEngine(repo, types.DorisRetrieverEngineType), nil
+	return &managedEngine{retriever.NewKVHybridRetrieveEngine(repo, types.DorisRetrieverEngineType), db.Close}, nil
 }
 
 // hostFromAddr 从 "host:port" 中拆出 host 部分；Addr 没有冒号时整段当作 host。
@@ -374,7 +452,7 @@ func hostFromAddr(addr string) string {
 	return addr
 }
 
-func createTencentVectorDBEngine(store types.VectorStore) (interfaces.RetrieveEngineService, error) {
+func createTencentVectorDBEngine(ctx context.Context, store types.VectorStore) (interfaces.RetrieveEngineService, error) {
 	cc := store.ConnectionConfig
 	client, err := tcvectordb.NewRpcClient(cc.Addr, cc.Username, cc.APIKey, &tcvectordb.ClientOption{
 		ReadConsistency: tcvectordb.EventualConsistency,
@@ -386,6 +464,10 @@ func createTencentVectorDBEngine(store types.VectorStore) (interfaces.RetrieveEn
 	if err != nil {
 		return nil, fmt.Errorf("create tencent vectordb client: %w", err)
 	}
+	if _, err := client.ListDatabase(ctx); err != nil {
+		client.Close()
+		return nil, err
+	}
 	repo := tencentVectorDBRepo.NewTencentVectorDBRetrieveEngineRepository(client, cc.Database, &store.IndexConfig)
-	return retriever.NewKVHybridRetrieveEngine(repo, types.TencentVectorDBRetrieverEngineType), nil
+	return &managedEngine{retriever.NewKVHybridRetrieveEngine(repo, types.TencentVectorDBRetrieverEngineType), func() error { client.Close(); return nil }}, nil
 }

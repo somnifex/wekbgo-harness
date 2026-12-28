@@ -27,18 +27,19 @@ const (
 	ChannelWechat           = "wechat"            // WeChat
 	ChannelWecom            = "wecom"             // WeCom (企业微信)
 	ChannelFeishu           = "feishu"            // Feishu / Lark
-	ChannelFeishuDrive      = "feishu_drive"      // Feishu Drive (云盘)
-	ChannelLarkDrive        = "lark_drive"        // Lark Drive (international)
-	ChannelDingtalk         = "dingtalk"          // DingTalk
-	ChannelSlack            = "slack"             // Slack
-	ChannelIM               = "im"                // Generic IM channel
-	ChannelNotion           = "notion"            // Notion
-	ChannelConfluence       = "confluence"        // Atlassian Confluence
-	ChannelYuque            = "yuque"             // Yuque (语雀)
-	ChannelRSS              = "rss"               // RSS / Atom feed
-	ChannelIMA              = "ima"               // Tencent IMA (ima.qq.com)
-	ChannelSeafile          = "seafile"           // Seafile
-	ChannelNextcloud        = "nextcloud"         // Nextcloud
+	ChannelWeComDrive       = "wecom_drive"
+	ChannelFeishuDrive      = "feishu_drive" // Feishu Drive (云盘)
+	ChannelLarkDrive        = "lark_drive"   // Lark Drive (international)
+	ChannelDingtalk         = "dingtalk"     // DingTalk
+	ChannelSlack            = "slack"        // Slack
+	ChannelIM               = "im"           // Generic IM channel
+	ChannelNotion           = "notion"       // Notion
+	ChannelConfluence       = "confluence"   // Atlassian Confluence
+	ChannelYuque            = "yuque"        // Yuque (语雀)
+	ChannelRSS              = "rss"          // RSS / Atom feed
+	ChannelIMA              = "ima"          // Tencent IMA (ima.qq.com)
+	ChannelSeafile          = "seafile"      // Seafile
+	ChannelNextcloud        = "nextcloud"    // Nextcloud
 )
 
 // Knowledge parse status constants
@@ -105,8 +106,8 @@ type KnowledgeListFilter struct {
 	// ParseStatus filters by parse_status when non-empty (e.g. pending, processing, completed, failed).
 	ParseStatus string
 	// Source filters by ingestion channel when non-empty (web, api, feishu, notion, wechat, ...).
-	// The special values "manual" and "url" are routed to the `type` column to match
-	// FileType semantics, so callers can filter "manually created" / "URL imported" entries.
+	// "manual" selects manually created entries. "url" includes both web pages
+	// (type "url") and files imported by link (type "file_url"), regardless of file type.
 	Source string
 	// UpdatedFrom, when non-zero, keeps rows with updated_at >= UpdatedFrom.
 	UpdatedFrom time.Time
@@ -289,10 +290,10 @@ func (k *Knowledge) CustomMetadataText() string {
 // GetMetadata returns the metadata as a map[string]string.
 func (k *Knowledge) GetMetadata() map[string]string {
 	metadata := make(map[string]string)
-	if len(k.Metadata) == 0 {
+	if k == nil || len(k.Metadata) == 0 {
 		return metadata
 	}
-	metadataMap, err := k.Metadata.Map()
+	metadataMap, err := k.PublicMetadata().Map()
 	if err != nil {
 		return nil
 	}
@@ -491,58 +492,91 @@ func (p ManualKnowledgePayload) IsDraft() bool {
 
 const metadataKeyProcessOverrides = "process_overrides"
 
-// ProcessOverrides parses process config overrides from knowledge metadata.
+// ProcessOverrides reads the document's choices without rewriting old snapshots.
 func (k *Knowledge) ProcessOverrides() (*KnowledgeProcessOverrides, error) {
 	if k == nil || len(k.Metadata) == 0 {
 		return nil, nil
 	}
-	metadataMap, err := k.Metadata.Map()
-	if err != nil {
+	var meta map[string]json.RawMessage
+	if err := json.Unmarshal(k.Metadata, &meta); err != nil {
 		return nil, err
 	}
-	raw, ok := metadataMap[metadataKeyProcessOverrides]
-	if !ok || raw == nil {
+	raw := meta[metadataKeyProcessOverrides]
+	if len(raw) == 0 || string(raw) == "null" {
 		return nil, nil
 	}
-	bytes, err := json.Marshal(raw)
-	if err != nil {
+	var stored storedProcessOverrides
+	if err := json.Unmarshal(raw, &stored); err != nil {
 		return nil, err
 	}
-	var overrides KnowledgeProcessOverrides
-	if err := json.Unmarshal(bytes, &overrides); err != nil {
-		return nil, err
-	}
-	return &overrides, nil
+	return &stored.KnowledgeProcessOverrides, nil
 }
 
-// SetProcessOverrides merges process config overrides into knowledge metadata.
+// Only stored metadata carries the marker. Clients and queues use the sparse type.
+type storedProcessOverrides struct {
+	KnowledgeProcessOverrides
+	Explicit bool `json:"_explicit,omitempty"`
+}
+
 func (k *Knowledge) SetProcessOverrides(o *KnowledgeProcessOverrides) error {
 	if k == nil {
 		return nil
 	}
-	metadataMap, err := k.Metadata.Map()
-	if err != nil {
-		return err
+	meta := map[string]json.RawMessage{}
+	if len(k.Metadata) > 0 {
+		if err := json.Unmarshal(k.Metadata, &meta); err != nil {
+			return err
+		}
 	}
-	if o == nil {
-		delete(metadataMap, metadataKeyProcessOverrides)
-	} else {
-		bytes, err := json.Marshal(o)
+	if meta == nil {
+		meta = map[string]json.RawMessage{}
+	}
+	delete(meta, metadataKeyProcessOverrides)
+	if o != nil {
+		data, err := json.Marshal(o)
 		if err != nil {
 			return err
 		}
-		var value interface{}
-		if err := json.Unmarshal(bytes, &value); err != nil {
-			return err
+		if string(data) != "{}" {
+			meta[metadataKeyProcessOverrides], err = json.Marshal(storedProcessOverrides{*o, true})
+			if err != nil {
+				return err
+			}
 		}
-		metadataMap[metadataKeyProcessOverrides] = value
 	}
-	bytes, err := json.Marshal(metadataMap)
-	if err != nil {
-		return err
+	data, err := json.Marshal(meta)
+	if err == nil {
+		k.Metadata = JSON(data)
 	}
-	k.Metadata = JSON(bytes)
-	return nil
+	return err
+}
+
+// PublicMetadata filters parser credentials from old records without touching
+// version history, recovery payloads, source IDs or the persisted JSON.
+func (k *Knowledge) PublicMetadata() JSON {
+	if k == nil || len(k.Metadata) == 0 {
+		return nil
+	}
+	var meta map[string]json.RawMessage
+	if json.Unmarshal(k.Metadata, &meta) != nil {
+		return nil
+	}
+	if _, ok := meta[metadataKeyProcessOverrides]; !ok {
+		return k.Metadata
+	}
+	delete(meta, metadataKeyProcessOverrides)
+	if cfg, err := k.ProcessOverrides(); err == nil && cfg != nil {
+		for key := range cfg.ParserEngineOverrides {
+			if !IsDocumentParserOption(key) {
+				delete(cfg.ParserEngineOverrides, key)
+			}
+		}
+		if data, err := json.Marshal(cfg); err == nil {
+			meta[metadataKeyProcessOverrides] = data
+		}
+	}
+	data, _ := json.Marshal(meta)
+	return JSON(data)
 }
 
 // KnowledgeCheckParams defines parameters used to check if knowledge already exists.

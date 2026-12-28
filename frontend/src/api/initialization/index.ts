@@ -162,7 +162,7 @@ interface BaseModelTestPayload {
 
 export function checkRemoteModel(modelConfig: BaseModelTestPayload): Promise<{available: boolean; message?: string}> {
     return new Promise((resolve, reject) => {
-        post('/api/v1/initialization/remote/check', modelConfig)
+        post('/api/v1/initialization/remote/check', modelConfig, modelConfig.vision ? { timeout: 65000 } : undefined)
             .then((response: any) => {
                 resolve(response.data || {});
             })

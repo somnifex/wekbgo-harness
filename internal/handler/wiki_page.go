@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/somnifex/wekbgo/internal/application/repository"
 	"github.com/somnifex/wekbgo/internal/application/service"
+	"github.com/somnifex/wekbgo/internal/application/service/retriever"
 	"github.com/somnifex/wekbgo/internal/errors"
 	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/searchutil"
@@ -21,6 +22,9 @@ import (
 
 // WikiPageHandler handles HTTP requests for wiki page operations
 type WikiPageHandler struct {
+	progress     *service.DocumentProgressService
+	registry     interfaces.RetrieveEngineRegistry
+	stores       retriever.StoreAvailability
 	wikiService  interfaces.WikiPageService
 	kbService    interfaces.KnowledgeBaseService
 	lintService  *service.WikiLintService
@@ -29,12 +33,13 @@ type WikiPageHandler struct {
 
 // NewWikiPageHandler creates a new wiki page handler
 func NewWikiPageHandler(
+	progress *service.DocumentProgressService, registry interfaces.RetrieveEngineRegistry, stores retriever.StoreAvailability,
 	wikiService interfaces.WikiPageService,
 	kbService interfaces.KnowledgeBaseService,
 	lintService *service.WikiLintService,
 	auditService interfaces.AuditLogService,
 ) *WikiPageHandler {
-	return &WikiPageHandler{
+	return &WikiPageHandler{progress: progress, registry: registry, stores: stores,
 		wikiService:  wikiService,
 		kbService:    kbService,
 		lintService:  lintService,
@@ -130,6 +135,7 @@ func (h *WikiPageHandler) ListPages(c *gin.Context) {
 	}
 
 	req := &types.WikiPageListRequest{
+		SourceRef:       strings.TrimSpace(c.Query("source_ref")),
 		KnowledgeBaseID: kbID,
 		PageType:        c.Query("page_type"),
 		Status:          c.Query("status"),
@@ -1346,4 +1352,85 @@ func (h *WikiPageHandler) AutoFix(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"fixed": fixed, "message": fmt.Sprintf("Auto-fixed %d issues", fixed)})
+}
+
+// ListDocuments godoc
+// @Summary 查询 Wiki 文档处理进度
+// @Tags Wiki
+// @Produce json
+// @Param kb_id path string true "知识库 ID"
+// @Param status query string false "处理状态" Enums(failed,partial,completed,running,pending,skipped,not_started)
+// @Param page query int false "页码" minimum(1) maximum(10000)
+// @Param page_size query int false "每页条数" minimum(1) maximum(100)
+// @Success 200 {object} handler.SuccessResponse{data=types.WikiDocuments}
+// @Failure 400 {object} handler.ErrorResponse
+// @Security Bearer
+// @Security ApiKeyAuth
+// @x-api-key {"scope":"application","anyOf":["retrieve"]}
+// @Router /knowledgebase/{kb_id}/wiki/documents [get]
+func (h *WikiPageHandler) ListDocuments(c *gin.Context) {
+	kb, err := h.validateWikiKB(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	size, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
+	status := c.Query("status")
+	switch status {
+	case "", "failed", "partial", "completed", "running", "pending", "skipped", "not_started":
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid Wiki status"})
+		return
+	}
+	if page < 1 || page > 10000 || size < 1 || size > 100 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid pagination"})
+		return
+	}
+	data, err := h.progress.WikiDocuments(c.Request.Context(), kb, status, page, size)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to list Wiki documents"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": data})
+}
+
+type wikiRetryRequest struct {
+	IDs []string `json:"knowledge_ids" binding:"required,min=1,max=100"`
+}
+
+// RetryDocuments godoc
+// @Summary 重试指定 Wiki 文档
+// @Tags Wiki
+// @Accept json
+// @Produce json
+// @Param kb_id path string true "知识库 ID"
+// @Param request body wikiRetryRequest true "选择 1 至 100 份文档"
+// @Success 200 {object} handler.SuccessResponse{data=map[string]int}
+// @Failure 400 {object} handler.ErrorResponse
+// @Failure 409 {object} handler.ErrorResponse
+// @Security Bearer
+// @Security ApiKeyAuth
+// @x-api-key {"scope":"application","anyOf":["ingest"]}
+// @Router /knowledgebase/{kb_id}/wiki/documents/retry [post]
+func (h *WikiPageHandler) RetryDocuments(c *gin.Context) {
+	kb, err := h.validateWikiKB(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	var req wikiRetryRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid document selection"})
+		return
+	}
+	n, err := h.progress.RetryWikiDocuments(c.Request.Context(), kb, req.IDs, h.registry, h.stores)
+	if err != nil && n == 0 {
+		c.JSON(http.StatusConflict, gin.H{"error": "Wiki documents unavailable for retry"})
+		return
+	}
+	if err != nil {
+		logger.Warnf(c.Request.Context(), "Wiki retry stored, wake-up failed for KB %s", kb)
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"requeued": n}})
 }

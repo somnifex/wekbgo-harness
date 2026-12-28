@@ -120,6 +120,10 @@ func TestPostgresStorageAndApplicationScopes(t *testing.T) {
 	db, err := sql.Open("postgres", dsn)
 	require.NoError(t, err)
 	defer db.Close()
+	checkStorageAndScopes(t, db)
+}
+
+func checkStorageAndScopes(t *testing.T, db *sql.DB) {
 	tx, err := db.Begin()
 	require.NoError(t, err)
 	defer tx.Rollback()
@@ -127,7 +131,7 @@ func TestPostgresStorageAndApplicationScopes(t *testing.T) {
 	exec(`INSERT INTO knowledge_bases(id,name,embedding_model_id,summary_model_id) VALUES ('scope-check','scope-check','','');
  INSERT INTO api_keys(name,key_hash,knowledge_base_ids) VALUES ('single','scope-check-single','["scope-check"]'),('multiple','scope-check-multi','["scope-check","remaining"]');
  INSERT INTO mcp_endpoints(name,knowledge_base_ids) VALUES('scope-check','["scope-check"]');
- UPDATE knowledge_bases SET deleted_at=now() WHERE id='scope-check'`)
+ UPDATE knowledge_bases SET deleted_at=CURRENT_TIMESTAMP WHERE id='scope-check'`)
 	var valid bool
 	require.NoError(t, tx.QueryRow(`SELECT (SELECT revoked_at IS NOT NULL FROM api_keys WHERE key_hash='scope-check-single')
  AND (SELECT revoked_at IS NULL AND knowledge_base_ids='["remaining"]' FROM api_keys WHERE key_hash='scope-check-multi')
@@ -148,7 +152,7 @@ func TestPostgresStorageAndApplicationScopes(t *testing.T) {
 		require.Equal(t, index, usedIndex)
 	}
 	assertUsage(600000, 400000)
-	exec(`UPDATE resources SET deleted_at=now() WHERE id='scope-file'; DELETE FROM resources WHERE id='scope-file'`)
+	exec(`UPDATE resources SET deleted_at=CURRENT_TIMESTAMP WHERE id='scope-file'; DELETE FROM resources WHERE id='scope-file'`)
 	assertUsage(0, 400000)
 	exec(`DELETE FROM knowledges WHERE id='scope-doc'`)
 	assertUsage(0, 0)

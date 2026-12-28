@@ -1,0 +1,18 @@
+# npm pack 生成的程序、模型及根目录许可副本
+/bin/
+/model/
+/.model-*/
+/.include/
+/LICENSE
+/LICENSE-WeKnora
+
+# 仅作为发布附件分发
+/*.tgz
+/wekbgo-components-*.zip
+/SHA256SUMS
+/components/wheels/
+
+# 隔离的 DSH 测试配置与知识库
+/.test/
+/test/profile-*/
+/test/vault-*/

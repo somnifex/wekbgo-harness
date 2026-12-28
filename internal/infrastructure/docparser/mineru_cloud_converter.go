@@ -5,10 +5,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"mime"
 	"net/http"
 	"net/url"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -17,7 +20,6 @@ import (
 	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/types"
 	"github.com/somnifex/wekbgo/internal/utils"
-	"github.com/google/uuid"
 )
 
 const (
@@ -31,6 +33,7 @@ const (
 // MinerUCloudReader calls the MinerU Cloud API (mineru.net) to read/convert documents.
 // Flow: POST /file-urls/batch → PUT file → poll GET /extract-results/batch/{batch_id}.
 type MinerUCloudReader struct {
+	BeforeUpload  func(first, last int) error
 	apiKey        string
 	baseURL       string
 	timeout       time.Duration
@@ -86,6 +89,11 @@ func (c *MinerUCloudReader) Read(ctx context.Context, req *types.ReadRequest) (*
 	if strings.EqualFold(ext, ".pdf") {
 		return c.readSplitPDF(ctx, &copyReq)
 	}
+	if c.BeforeUpload != nil {
+		if err := c.BeforeUpload(1, 1); err != nil {
+			return nil, err
+		}
+	}
 	result, err := c.readCloudPart(ctx, &copyReq)
 	if err != nil {
 		return nil, err
@@ -105,14 +113,14 @@ type batchApplyResponse struct {
 	} `json:"data"`
 }
 
-func (c *MinerUCloudReader) applyUploadURLs(ctx context.Context, fileName, ext string) (string, string, error) {
+func (c *MinerUCloudReader) applyUploadURLs(ctx context.Context, fileName, ext, id string) (string, string, error) {
 	modelVersion := c.model
 	if strings.ToLower(ext) == ".html" {
 		modelVersion = "MinerU-HTML"
 	}
 
 	payload := map[string]interface{}{
-		"files":          []map[string]string{{"name": fileName, "data_id": uuid.New().String()}},
+		"files":          []map[string]string{{"name": fileName, "data_id": id}},
 		"model_version":  modelVersion,
 		"is_ocr":         c.ocrEnable,
 		"enable_formula": c.formulaEnable,
@@ -132,7 +140,7 @@ func (c *MinerUCloudReader) applyUploadURLs(ctx context.Context, fileName, ext s
 	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	client := utils.NewSSRFSafeHTTPClient(utils.SSRFSafeHTTPClientConfig{Timeout: 30 * time.Second, MaxRedirects: 5})
+	client := minerUHTTPClient(utils.SSRFSafeHTTPClientConfig{Timeout: 30 * time.Second, MaxRedirects: 5})
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return "", "", fmt.Errorf("HTTP request: %w", err)
@@ -140,8 +148,7 @@ func (c *MinerUCloudReader) applyUploadURLs(ctx context.Context, fileName, ext s
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		preview := readErrorPreview(resp.Body)
-		return "", "", fmt.Errorf("API status %d: %s", resp.StatusCode, preview)
+		return "", "", fmt.Errorf("API status %d", resp.StatusCode)
 	}
 
 	respBody, err := readCapped(resp.Body, maxJSONResponseBytes)
@@ -153,26 +160,30 @@ func (c *MinerUCloudReader) applyUploadURLs(ctx context.Context, fileName, ext s
 		return "", "", fmt.Errorf("decode response: %w", err)
 	}
 	if result.Code != 0 {
-		return "", "", fmt.Errorf("API error: %s", result.Msg)
+		return "", "", fmt.Errorf("API error code %d", result.Code)
 	}
-	if len(result.Data.FileURLs) == 0 {
-		return "", "", fmt.Errorf("API returned no file_urls")
+	batch := result.Data.BatchID
+	if len(result.Data.FileURLs) != 1 || batch == "" || batch == "." || batch == ".." || url.PathEscape(batch) != batch || strings.ContainsAny(batch, "/\\") {
+		return "", "", fmt.Errorf("invalid MinerU Cloud upload receipt")
 	}
-
-	logger.Infof(context.Background(), "[MinerUCloud] batch apply ok: batch_id=%s, urls=%d", result.Data.BatchID, len(result.Data.FileURLs))
 	return result.Data.BatchID, result.Data.FileURLs[0], nil
 }
 
 func (c *MinerUCloudReader) uploadFile(ctx context.Context, uploadURL string, content []byte) error {
+	u, err := url.Parse(uploadURL)
+	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "https" && !(u.Scheme == "http" && strings.HasPrefix(c.baseURL, "http://"))) {
+		return errors.New("invalid MinerU Cloud upload URL")
+	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, bytes.NewReader(content))
 	if err != nil {
-		return fmt.Errorf("create PUT request: %w", err)
+		return errors.New("invalid upload request")
 	}
 
-	client := utils.NewSSRFSafeHTTPClient(utils.SSRFSafeHTTPClientConfig{Timeout: 10 * time.Minute, MaxRedirects: 5})
+	client := minerUHTTPClient(utils.SSRFSafeHTTPClientConfig{Timeout: 10 * time.Minute, MaxRedirects: 5})
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return fmt.Errorf("PUT upload: %w", err)
+		return cloudTransferError(ctx, "upload")
 	}
 	resp.Body.Close()
 
@@ -185,15 +196,26 @@ func (c *MinerUCloudReader) uploadFile(ctx context.Context, uploadURL string, co
 
 // --- polling ---
 
+func cloudTransferError(ctx context.Context, op string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fmt.Errorf("MinerU Cloud %s failed", op)
+}
+
+var errCloudMismatch = errors.New("MinerU Cloud result identity mismatch")
+
 type batchPollResponse struct {
 	Code int    `json:"code"`
 	Msg  string `json:"msg"`
 	Data struct {
+		BatchID       string          `json:"batch_id"`
 		ExtractResult json.RawMessage `json:"extract_result"` // can be object or array
 	} `json:"data"`
 }
 
 type extractResultItem struct {
+	DataID   string `json:"data_id"`
 	State    string `json:"state"`
 	FileName string `json:"file_name"`
 	Markdown string `json:"markdown"`
@@ -208,7 +230,7 @@ type extractResultItem struct {
 }
 
 func (c *MinerUCloudReader) pollBatchResult(
-	ctx context.Context, batchID string,
+	ctx context.Context, batchID, id, fileName string,
 ) (string, []types.ImageRef, []byte, error) {
 	deadline := time.Now().Add(c.timeout)
 	pollCount := 0
@@ -228,7 +250,10 @@ func (c *MinerUCloudReader) pollBatchResult(
 
 		items, err := c.fetchBatchStatus(ctx, batchID, headers)
 		if err != nil {
-			logger.Errorf(context.Background(), "[MinerUCloud] poll #%d failed: %v", pollCount, err)
+			if errors.Is(err, errCloudMismatch) {
+				return "", nil, nil, err
+			}
+			logger.Errorf(ctx, "[MinerUCloud] poll #%d failed", pollCount)
 			sleepCtx(ctx, c.pollInterval)
 			continue
 		}
@@ -242,6 +267,9 @@ func (c *MinerUCloudReader) pollBatchResult(
 		}
 
 		item := items[0]
+		if len(items) != 1 || (item.DataID != "" && item.DataID != id) || (item.FileName != "" && item.FileName != fileName) {
+			return "", nil, nil, errCloudMismatch
+		}
 		state := strings.ToLower(item.State)
 
 		if pollCount == 1 || pollCount%10 == 0 || state == "done" || state == "failed" {
@@ -250,10 +278,13 @@ func (c *MinerUCloudReader) pollBatchResult(
 		}
 
 		if state == "failed" {
-			return "", nil, nil, fmt.Errorf("MinerU Cloud task failed: %s", item.ErrMsg)
+			return "", nil, nil, errors.New("MinerU Cloud task failed")
 		}
 
 		if state == "done" {
+			if item.DataID == "" && item.FileName == "" {
+				return "", nil, nil, errCloudMismatch
+			}
 			return c.extractDoneResult(ctx, &item)
 		}
 
@@ -273,13 +304,16 @@ func (c *MinerUCloudReader) fetchBatchStatus(ctx context.Context, batchID string
 		httpReq.Header.Set(k, v)
 	}
 
-	client := utils.NewSSRFSafeHTTPClient(utils.SSRFSafeHTTPClientConfig{Timeout: 30 * time.Second, MaxRedirects: 5})
+	client := minerUHTTPClient(utils.SSRFSafeHTTPClientConfig{Timeout: 30 * time.Second, MaxRedirects: 5})
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("poll status %d", resp.StatusCode)
+	}
 	respBody, err := readCapped(resp.Body, maxResultResponseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read poll response body: %w", err)
@@ -290,29 +324,14 @@ func (c *MinerUCloudReader) fetchBatchStatus(ctx context.Context, batchID string
 		return nil, fmt.Errorf("decode poll response: %w", err)
 	}
 	if pollResp.Code != 0 {
-		return nil, fmt.Errorf("poll error code=%d msg=%s", pollResp.Code, pollResp.Msg)
+		return nil, fmt.Errorf("poll error code=%d", pollResp.Code)
 	}
 
+	if got := pollResp.Data.BatchID; got != "" && got != batchID {
+		return nil, errCloudMismatch
+	}
 	if len(pollResp.Data.ExtractResult) == 0 {
 		return nil, nil
-	}
-
-	// Dump the raw extract_result JSON for debugging
-	rawExtract := string(pollResp.Data.ExtractResult)
-	if len(rawExtract) > rawResponseLogBytes {
-		logger.Infof(
-			context.Background(),
-			"[MinerUCloud] Raw extract_result (truncated to %d chars): %s",
-			rawResponseLogBytes, rawResponsePreview(rawExtract),
-		)
-	} else {
-		logger.Infof(context.Background(), "[MinerUCloud] Raw extract_result: %s", rawExtract)
-	}
-
-	// Pretty-print the structure to reveal all available fields
-	var rawObj interface{}
-	if err := json.Unmarshal(pollResp.Data.ExtractResult, &rawObj); err == nil {
-		logResponseStructure("MinerUCloud", rawObj, "extract_result")
 	}
 
 	// The extract_result can be either a single object or an array
@@ -361,23 +380,23 @@ func (c *MinerUCloudReader) extractDoneResult(
 // downloadAndExtractZip also returns the content_list of the package, if any.
 func downloadAndExtractZip(ctx context.Context, zipURL string) (string, []types.ImageRef, []byte, error) {
 	if err := utils.ValidateURLForSSRF(zipURL); err != nil {
-		return "", nil, nil, fmt.Errorf("zip URL blocked by SSRF check: %v", err)
+		return "", nil, nil, errors.New("untrusted MinerU Cloud result URL")
 	}
-	client := utils.NewSSRFSafeHTTPClient(utils.SSRFSafeHTTPClientConfig{Timeout: 10 * time.Minute, MaxRedirects: 5})
+	client := minerUHTTPClient(utils.SSRFSafeHTTPClientConfig{Timeout: 10 * time.Minute, MaxRedirects: 5})
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, zipURL, nil)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, errors.New("invalid result URL")
 	}
 	resp, err := client.Do(request)
 	if err != nil {
-		return "", nil, nil, fmt.Errorf("download zip: %w", err)
+		return "", nil, nil, cloudTransferError(ctx, "download")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return "", nil, nil, fmt.Errorf("download zip status %d", resp.StatusCode)
 	}
 
-	zipData, err := readResultPackage(resp.Body, maxResultPackageBytes)
+	zipData, err := readResultPackage(resp.Body, minerUMaxZipBytes())
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("read zip body: %w", err)
 	}
@@ -386,6 +405,17 @@ func downloadAndExtractZip(ctx context.Context, zipURL string) (string, []types.
 		return "", nil, nil, err
 	}
 	return md, imageRefs, minerUContentListFromZip(zipData), nil
+}
+
+// ReadMinerUArchive maps local CLI output through the same layout and image reader as Cloud.
+func ReadMinerUArchive(data []byte, format string) (*types.ReadResult, error) {
+	md, refs, err := extractMarkdownZip(data, "MinerULocal")
+	if err != nil {
+		return nil, err
+	}
+	layout := minerUContentListFromZip(data)
+	attachMinerUImageLocators(refs, layout, format)
+	return &types.ReadResult{MarkdownContent: md, ImageRefs: refs, SourceBlocks: minerUSourceBlocks(md, layout, format)}, nil
 }
 
 // extractMarkdownZip reads the shallowest .md file of a MinerU result package
@@ -407,6 +437,10 @@ func extractMarkdownZipBounded(zipData []byte, logLabel string, maxImages int64)
 	var mdFiles []string
 	entries := make(map[string]*zip.File)
 	for _, f := range zr.File {
+		name := strings.TrimSuffix(f.Name, "/")
+		if !fs.ValidPath(name) || strings.ContainsAny(name, ":\\") || entries[f.Name] != nil || (!f.Mode().IsRegular() && !f.FileInfo().IsDir()) {
+			return "", nil, errors.New("invalid or duplicate MinerU archive member")
+		}
 		entries[f.Name] = f
 		if strings.HasSuffix(f.Name, ".md") {
 			mdFiles = append(mdFiles, f.Name)
@@ -428,7 +462,7 @@ func extractMarkdownZipBounded(zipData []byte, logLabel string, maxImages int64)
 		return "", nil, fmt.Errorf("read md file: %w", err)
 	}
 
-	mdDir := filepath.Dir(mdFiles[0])
+	mdDir := path.Dir(mdFiles[0])
 
 	// Extract referenced images
 	var imageRefs []types.ImageRef
@@ -446,6 +480,10 @@ func extractMarkdownZipBounded(zipData []byte, logLabel string, maxImages int64)
 		}
 		seen[imgPath] = true
 
+		decoded, err := url.PathUnescape(strings.TrimPrefix(imgPath, "./"))
+		if err != nil || !fs.ValidPath(decoded) || strings.ContainsAny(decoded, ":\\") {
+			return "", nil, errors.New("invalid MinerU image reference")
+		}
 		resolved := resolveInZip(imgPath, mdDir, entries)
 		if resolved == nil {
 			logger.Errorf(context.Background(), "[%s] image not found in zip: %s", logLabel, imgPath)
@@ -463,13 +501,12 @@ func extractMarkdownZipBounded(zipData []byte, logLabel string, maxImages int64)
 		}
 		imageBytes += int64(len(imgData))
 
-		ext := strings.ToLower(filepath.Ext(resolved.Name))
-		if ext == "" {
-			ext = ".png"
+		mimeType := mime.TypeByExtension(strings.ToLower(path.Ext(resolved.Name)))
+		if !strings.HasPrefix(mimeType, "image/") {
+			return "", nil, errors.New("invalid MinerU image type")
 		}
-		mimeType := mime.TypeByExtension(ext)
-		if mimeType == "" {
-			mimeType = "image/png"
+		if actual := http.DetectContentType(imgData); strings.HasPrefix(actual, "image/") {
+			mimeType = actual
 		}
 
 		imageRefs = append(imageRefs, types.ImageRef{
@@ -490,13 +527,13 @@ func resolveInZip(imgPath, mdDir string, entries map[string]*zip.File) *zip.File
 	}
 	for _, c := range candidates {
 		c = strings.TrimPrefix(c, "./")
-		if f, ok := entries[c]; ok {
-			return f
-		}
 		if mdDir != "" && mdDir != "." {
 			if f, ok := entries[mdDir+"/"+c]; ok {
 				return f
 			}
+		}
+		if f, ok := entries[c]; ok {
+			return f
 		}
 	}
 	return nil
@@ -504,7 +541,7 @@ func resolveInZip(imgPath, mdDir string, entries map[string]*zip.File) *zip.File
 
 // readZipEntry reads a text entry (the package markdown) under the per-entry cap.
 func readZipEntry(f *zip.File) (string, error) {
-	data, err := readZipEntryCapped(f, maxZipEntryBytes)
+	data, err := readZipEntryCapped(f, minerUMaxZipEntryBytes())
 	if err != nil {
 		return "", err
 	}
@@ -514,7 +551,7 @@ func readZipEntry(f *zip.File) (string, error) {
 // readZipEntryBytes reads a binary entry (an extracted image) under the
 // per-entry cap.
 func readZipEntryBytes(f *zip.File) ([]byte, error) {
-	return readZipEntryCapped(f, maxZipEntryBytes)
+	return readZipEntryCapped(f, minerUMaxZipEntryBytes())
 }
 
 // PingMinerUCloud checks if the MinerU Cloud API is reachable with the given API key.
@@ -533,7 +570,7 @@ func PingMinerUCloud(apiKey string) (bool, string) {
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
 
-	client := utils.NewSSRFSafeHTTPClient(utils.SSRFSafeHTTPClientConfig{
+	client := minerUHTTPClient(utils.SSRFSafeHTTPClientConfig{
 		Timeout:      10 * time.Second,
 		MaxRedirects: 5,
 	})

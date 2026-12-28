@@ -13,6 +13,7 @@
  * config-shaped tool lists, never for tool-call events.
  */
 export const LEGACY_TOOL_NAME_MAP: Readonly<Record<string, string>> = Object.freeze({
+  database_query: '',
   knowledge_search: 'search_knowledge',
   grep_chunks: 'search_knowledge',
   list_knowledge_chunks: 'read_document',
@@ -53,5 +54,5 @@ export function allowedToolsInclude(
 ): boolean {
   if (!tools || tools.length === 0) return false
   const target = normalizeLegacyToolName(toolName)
-  return tools.some(t => normalizeLegacyToolName(t) === target)
+  return !!target && tools.some(t => normalizeLegacyToolName(t) === target)
 }

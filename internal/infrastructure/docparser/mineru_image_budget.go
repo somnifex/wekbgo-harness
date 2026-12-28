@@ -9,22 +9,31 @@ import (
 	"github.com/somnifex/wekbgo/internal/logger"
 )
 
-const mineruMaxImageBytesEnv = "WEKBGO_MINERU_MAX_IMAGE_BYTES"
+const (
+	mineruMaxImageBytesEnv    = "WEKBGO_MINERU_MAX_IMAGE_BYTES"
+	mineruMaxZipBytesEnv      = "WEKBGO_MINERU_MAX_ZIP_BYTES"
+	mineruMaxZipEntryBytesEnv = "WEKBGO_MINERU_MAX_ZIP_ENTRY_BYTES"
+)
 
-// minerUMaxImageBytes returns the per-result-package image budget. A deployment
-// can raise it for large scanned documents while the bounded default remains in
-// place for installations that do not set the environment variable.
 func minerUMaxImageBytes() int64 {
-	value := strings.TrimSpace(os.Getenv(mineruMaxImageBytesEnv))
+	return minerUByteLimit(mineruMaxImageBytesEnv, maxZipImagesTotalBytes)
+}
+func minerUMaxZipBytes() int64 { return minerUByteLimit(mineruMaxZipBytesEnv, maxResultPackageBytes) }
+func minerUMaxZipEntryBytes() int64 {
+	return minerUByteLimit(mineruMaxZipEntryBytesEnv, maxZipEntryBytes)
+}
+
+func minerUByteLimit(key string, fallback int64) int64 {
+	value := strings.TrimSpace(os.Getenv(key))
 	if value == "" {
-		return maxZipImagesTotalBytes
+		return fallback
 	}
 
 	limit, err := strconv.ParseInt(value, 10, 64)
 	if err != nil || limit <= 0 {
 		logger.Warnf(context.Background(), "Invalid %s %q; using %d bytes",
-			mineruMaxImageBytesEnv, value, maxZipImagesTotalBytes)
-		return maxZipImagesTotalBytes
+			key, value, fallback)
+		return fallback
 	}
 	return limit
 }

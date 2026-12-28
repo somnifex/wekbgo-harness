@@ -116,6 +116,7 @@ func (i *IndexWithScore) GetScore() float64 {
 
 // RetrieveResult represents the result of retrieval
 type RetrieveResult struct {
+	KnowledgeType       string              `json:"-"` // Request index, even when every hit was stale.
 	Results             []*IndexWithScore   // Retrieval results
 	RetrieverEngineType RetrieverEngineType // Retrieval source type
 	RetrieverType       RetrieverType       // Retrieval type

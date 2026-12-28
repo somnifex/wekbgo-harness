@@ -1,115 +1,81 @@
-<div align="center">
+# WeKBGo-Harness
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="frontend/public/brand/logo-dark.svg">
-  <img src="frontend/public/brand/logo.svg" width="160" alt="">
-</picture>
+[快速开始](#快速开始) · [使用指南](plugins/wekbgo-harness/README.md) · [文档](docs/README.md) · [更新日志](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md)
 
-# WeKBGo
+WeKBGo-Harness 是 DeepSeek Harness 的个人知识库插件。选择一个本地文件夹，就能在对话中检索资料、核对原文和整理 Markdown 笔记。每个知识库独立使用 SQLite 全文索引和向量索引，无需部署服务端。
 
-[![Go](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](go.mod)
-[![Vue](https://img.shields.io/badge/Vue-3%20%2B%20TypeScript-42b883.svg)](frontend/package.json)
-[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-7c3aed.svg)](docs/integrations.md)
-[![License](https://img.shields.io/badge/License-MITNC--1.0-f59e0b.svg)](LICENSE)
+## 功能
 
-[快速开始](#快速开始) · [文档中心](docs/README.md) · [API 手册](docs/api.md) · [接入示例](docs/integrations.md) · [更新日志](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md)
-
-</div>
-
-WeKBGo 是可独立部署的知识库。将文件、网页和协作平台的资料导入文档库，或在问答库维护标准答案。成员可跨库检索并核对原件，应用可通过 [REST API 或 MCP](docs/integrations.md) 访问获授权的内容。
-
-已有可用实例的用户可直接从[首次检索](docs/getting-started.md)开始，或查看[团队授权](docs/permissions.md)和[常见问题](docs/deployment.md#故障排查)。
-
-> [!IMPORTANT]
-> 首次安装请使用独立的空 PostgreSQL 数据库。从 v0.10.5 [更新到 v0.10.6](docs/deployment.md#更新与回退)前，请备份数据并核对文档版本与模型目录的升级步骤。v0.10.0 及更早版本请按[独立部署说明](CHANGELOG.md#部署与回退)操作，不支持原地升级。
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/knowledge-bases-dark.png">
-  <img src="docs/images/knowledge-bases.png" alt="WeKBGo 知识库列表，包含工程手册、产品资料库和客户支持 FAQ">
-</picture>
-
-## 核心特性
-
-| 功能 | 使用方式 |
-| --- | --- |
-| 知识库导航 | 在[侧栏](docs/getting-started.md#切换与置顶知识库)切换可见的知识库，置顶常用库，在「全部知识库」中搜索和排序 |
-| 资料导入 | 上传 PDF、Office、Markdown、图片和音频，或同步飞书、Notion、Confluence、GitLab 等[外部数据源](internal/datasource/README.md) |
-| 内容整理 | 配置分块、OCR 和图片描述，维护 FAQ，按需生成 Wiki 或提取知识图谱 |
-| 混合检索 | 结合关键词与向量检索，按库或文档限定范围，可选重排并核对来源 |
-| 模型渠道 | 同一渠道共用地址和凭据，批量添加问答、嵌入、重排、视觉和语音识别模型 |
-| 访问控制 | 按角色或用户授权，分别控制检索、引用、预览、下载和编辑，记录权限变更 |
-| 应用接入 | 为个人 API Key、服务账号和 MCP 端点选择角色，限制可用知识库与操作 |
+- **资料导入**　保留原件，支持 PDF、Office 文档和图片。扫描件可使用 OCR，复杂页面可交给视觉模型或 MinerU 解析。
+- **混合检索**　组合关键词与向量，按目录或标签筛选。可选本地 BGE、Ollama、OpenAI 兼容嵌入接口及重排服务。
+- **原文核对**　从检索结果打开对应章节或页面，查看表格、图片和待复核内容。
+- **笔记管理**　将对话保存到收件箱，预览整理建议，修复链接、归档重复笔记或恢复历史版本。
 
 ## 快速开始
 
-准备 Docker、Docker Compose v2 和可从应用容器访问的模型服务。以下命令在 Bash 中执行。首次构建需要联网下载镜像和依赖。
+当前候选版本 **0.1.0** 适用于 **Windows x64**，已在 **DeepSeek Harness 0.4.0-rc.1** 桌面版验证。使用已安装 DSH 的终端运行 `dsh` 命令。
 
-```bash
-git clone https://github.com/somnifex/wekbgo.git
-cd wekbgo
-cp -n .env.example .env
-```
+### 1. 安装插件
 
-先限制前端、API 和管理端口的访问。按照[初次配置](docs/deployment.md#初次配置)替换 `.env` 中的示例密钥和服务凭据，设置首位管理员邮箱 `WEKBGO_BOOTSTRAP_SYSTEM_ADMIN_EMAIL`，保留该邮箱的注册入口。
+在 [Releases](https://github.com/somnifex/wekbgo-harness/releases) 中查找对应平台的插件包和 `SHA256SUMS`。若尚无对应附件，请按[源码构建](#源码构建)生成主包。在下载目录运行以下命令，确认输出与清单中的对应摘要一致后再安装。
 
-```bash
-docker compose config --quiet
-docker compose up -d --build
-docker compose ps
-curl -fsS http://localhost:18081/health
-```
+~~~powershell
+Get-FileHash .\wekbgo-harness-0.1.0.tgz -Algorithm SHA256
+Get-Content .\SHA256SUMS
+~~~
 
-1. 健康检查返回 `{"status":"ok"}` 后，打开 [WeKBGo](http://localhost:18080)，使用与引导配置完全一致的邮箱注册。核实权限后[移除引导配置](docs/deployment.md#首位系统管理员)。
-2. 按[首次检索教程](docs/getting-started.md)配置模型，创建「工程手册」，上传示例文档并核对检索结果。
-3. 按需[授权给同事](docs/permissions.md#给团队分配权限)或[接入应用](docs/integrations.md)。对外发布知识库后仍需认证。
+~~~powershell
+dsh plugin add ./wekbgo-harness-0.1.0.tgz
+~~~
 
-## 系统架构
+### 2. 创建知识库
 
-```mermaid
-flowchart LR
-    Web[Web 控制台] --> App[WeKBGo · Go]
-    Client[REST API / MCP 客户端] --> App
-    App --> DB[(PostgreSQL · 元数据与检索)]
-    App --> Queue[Redis / Asynq]
-    Queue --> Worker[应用内后台任务]
-    Worker --> Parser[DocReader · 文档解析]
-    Worker --> DB
-    Worker --> Storage[MinIO / 外部存储]
-    App --> Storage
-    Worker --> Models[模型渠道]
-    App --> Models
-    App -.-> Graph[(Neo4j · 图谱)]
-    App -.-> Vector[(Qdrant · 可选向量库)]
-```
+在 DSH 的 **插件管理 → WeKBGo-Harness** 中选择一个专用文件夹并保存。默认目录为 `~/Knowledge`。打开 **管理知识库**，可直接浏览文件或通过 **导入文件** 将原件复制到库内的 `资料` 目录。重名文件不会被覆盖。
 
-默认部署使用 PostgreSQL 17、Redis、MinIO 和 DocReader。Compose 同时启动 Neo4j，知识图谱按库启用。可选服务、端口、备份和反向代理见[部署与运维](docs/deployment.md)。
+### 3. 保存并找回一条笔记
 
-## 项目来源
+在同一会话中依次输入以下两条消息。收到写入确认时，核对保存路径和内容。
 
-WeKBGo 从腾讯 [WeKnora](https://github.com/Tencent/WeKnora) 的知识库模块独立演进。每套部署独立管理账号、权限、模型和存储。标准服务聚焦知识管理和检索，对话编排、Agent 运行时、IM 机器人和沙箱执行由外部系统承担。
+> 把“每月第一个工作日检查离心泵出口压力”保存为笔记《设备巡检》，添加“维护”标签。
 
-## 许可证
+> 在知识库中查找离心泵的检查时间，引用原文并给出文件路径。
 
-Copyright (c) 2026 WeKBGo Contributors
+这两步只需要主包。也可以把现有 Markdown 文件放入知识库文件夹，再用混合检索同步并查找内容。
 
-WeKBGo 贡献者新增的代码、文档及修改部分采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)，条款来自 [the-shop/mitnc](https://github.com/the-shop/mitnc)。该许可明确排除 Anthropic 及条款中定义的相关主体，允许其他符合条件的使用者商业使用。
+## 文档解析与语义检索
 
-来自腾讯 WeKnora 的原有代码仍按 MIT 许可使用。腾讯版权声明、MIT 许可全文及原项目列出的第三方声明见 [LICENSE-WeKnora](LICENSE-WeKnora)。第三方组件各自遵循其原有许可。再分发时请一并保留这两份文件及适用的第三方声明。
+需要 PDF、Office、OCR 或本地 BGE 时，校验并解压 `wekbgo-components-win-x64-cp312.zip`，运行 `install.cmd`，然后重启 DSH。可[按功能安装组件](plugins/wekbgo-harness/components/README.md)。旧版 Office 转换另需 LibreOffice。
 
-## 友情链接
+| 检索方式 | 所需配置 | 适用场景 |
+| --- | --- | --- |
+| 本地词形匹配（默认） | 无 | 编号、关键词和相近拼写 |
+| 本地语义检索 · BGE | 安装向量组件，选择随包模型 | 用不同表述查找同一概念 |
+| Ollama | 本机服务地址、已安装的嵌入模型 | 复用本机模型 |
+| OpenAI 兼容接口 | 嵌入地址、模型、宿主托管凭据 | 使用已有模型服务 |
 
-- [Go](https://go.dev/)：支持并发编程的静态类型编译型语言。
-- [Vue](https://vuejs.org/)：用于构建用户界面的渐进式 JavaScript 框架。
-- [TypeScript](https://www.typescriptlang.org/)：在 JavaScript 基础上增加静态类型检查的编程语言。
-- [Vite](https://vite.dev/)：提供开发服务器、模块热更新和生产构建功能的前端工具。
-- [WeKnora](https://github.com/Tencent/WeKnora)：腾讯推出的文档理解与检索框架，支持文档解析、知识检索和问答。
-- [fastRAG](https://github.com/IntelLabs/fastRAG)：英特尔实验室开发的检索增强生成（RAG）研究框架。
-- [LightRAG](https://github.com/HKUDS/LightRAG)：结合知识图谱与向量检索的 RAG 框架。
-- [LINUX DO](https://linux.do/)：交流开发经验、分享开源项目的中文技术社区。
-- [Dify](https://github.com/langgenius/dify)：支持工作流编排、知识库管理和智能体开发的 AI 应用平台。
-- [FastGPT](https://github.com/labring/FastGPT)：提供文档问答和可视化工作流编排的知识库应用开发平台。
-- [RAGFlow](https://github.com/infiniflow/ragflow)：专注于文档解析与知识检索的 RAG 引擎。
-- [PostgreSQL](https://www.postgresql.org/)：支持事务、全文检索和自定义扩展的开源关系型数据库。
-- [Redis](https://redis.io/)：支持多种数据结构的内存数据库，常用于缓存和消息队列。
-- [Neo4j](https://neo4j.com/)：使用节点和关系组织数据、支持 Cypher 查询语言的图数据库。
-- [Docker](https://www.docker.com/)：用于构建、分发和运行容器化应用的平台。
+向量索引默认启用。词形匹配采用 1024 维特征哈希，BGE 使用 512 维语义向量。切换模型后需要**重建索引**。详见[检索配置与回退](plugins/wekbgo-harness/README.md#向量检索)。
+
+## 数据与隐私
+
+- 笔记和原件保存在所选目录。隐藏目录 `.wekbgo` 含索引、解析缓存、任务断点和笔记历史。备份前先停用插件，复制整个知识库，包含隐藏文件。
+- 会话引用的内容会交给当前聊天模型。远程嵌入服务会收到查询及新增或修改的资料，重排服务会收到查询和候选片段。启用前请确认知识库范围与接收方。
+- 远程解析可能发送页图或整份原件。请核对发送范围及调用额度，使用 DSH 的凭据管理功能保存密钥。
+
+## 源码构建
+
+需要 Go 1.26 或更新版本、支持 CGO 的 C 编译器、npm 和符合[插件清单](plugins/wekbgo-harness/package.json)要求的 Node.js。首次构建会下载并校验 BGE 模型。离线模型目录和测试方法见[贡献指南](CONTRIBUTING.md#插件开发)。
+
+~~~powershell
+git clone https://github.com/somnifex/wekbgo-harness.git
+cd wekbgo-harness/plugins/wekbgo-harness
+npm test
+npm pack
+~~~
+
+生成的 `.tgz` 适用于构建主机的系统和架构。插件源码位于 [plugins/wekbgo-harness](plugins/wekbgo-harness)，原生入口与核心逻辑分别位于 [cmd/wekbgo-harness](cmd/wekbgo-harness) 和 [internal/harness](internal/harness)。仓库保留 [WeKBGo 服务端](SERVER.md) 及共享解析代码。
+
+## 贡献与许可
+
+欢迎提交 [Issue](https://github.com/somnifex/wekbgo-harness/issues) 和 Pull Request。提交问题前请阅读[贡献指南](CONTRIBUTING.md)，移除原件、凭据及个人信息。
+
+本项目沿用 WeKBGo 的 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)，包含特定主体和用途限制。源自 [Tencent/WeKnora](https://github.com/Tencent/WeKnora) 的代码保留[原许可及第三方声明](LICENSE-WeKnora)。随包 BGE 模型按 [MIT 许可](plugins/wekbgo-harness/README.md#模型来源)分发，离线组件各自适用其许可条款。

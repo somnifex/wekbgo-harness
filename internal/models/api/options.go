@@ -39,6 +39,8 @@ const (
 // caller asks for, and the protocol package decides how (or whether) the
 // vendor can honour it.
 type Options struct {
+	TemperatureSet bool `json:"-"`
+	RequireImage   bool // Image-dependent calls must never retry as text-only.
 	// RuntimeNotice is trusted, request-scoped recovery context. Adapters append
 	// it after the conversation so stable instructions/history retain their cache
 	// prefix. Never populate it with user input or external tool output.
@@ -83,6 +85,11 @@ type Options struct {
 	// When the model accepts temperature, the request sends 0. Zero on an
 	// ordinary call still means unset.
 	Isolated bool `json:"-"`
+}
+
+// HasTemperature distinguishes an explicitly requested zero from an unset value.
+func (o *Options) HasTemperature() bool {
+	return o != nil && (o.Temperature > 0 || o.Temperature == 0 && o.TemperatureSet)
 }
 
 // CompletionBudget is the single per-call generation cap. MaxTokens and

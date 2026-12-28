@@ -11,27 +11,25 @@ services:
     pull_policy: never
     env_file: !override [tests/e2e/.env.e2e]
     environment:
-      SSRF_WHITELIST_EXTRA: mock-model,minio${E2E_MODEL_HOSTS:+,}${E2E_MODEL_HOSTS:-}
+      SSRF_WHITELIST_EXTRA: mock-model${E2E_MODEL_HOSTS:+,}${E2E_MODEL_HOSTS:-}
       WEKBGO_BOOTSTRAP_SYSTEM_ADMIN_EMAIL: ${E2E_ADMIN:-}
       LOG_LEVEL: warn
     ports: !override ["127.0.0.1:28081:8080"]
   postgres:
     container_name: !reset null
     ports: ["127.0.0.1:28432:5432"]
+  docreader-auth-init:
+    image: wekbgo-e2e/docreader:fixture
+    pull_policy: never
   docreader:
     container_name: !reset null
     image: wekbgo-e2e/docreader:fixture
     pull_policy: never
   redis:
     container_name: !reset null
-  minio:
-    container_name: !reset null
-    ports: !reset []
-  neo4j:
-    container_name: !reset null
-    ports: !reset []
   mock-model:
     image: wekbgo-e2e/mock:fixture
+    ports: ["127.0.0.1:28082:8080"]
     build:
       context: ./tests/e2e/mock-model
     networks: [wekbgo-network]

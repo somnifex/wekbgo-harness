@@ -20,6 +20,7 @@ import {
 } from '@/api/datasource'
 import SettingDrawer from '@/components/settings/SettingDrawer.vue'
 import DataSourceTypeIcon from './DataSourceTypeIcon.vue'
+import WeComDrivePicker from './WeComDrivePicker.vue'
 import { getDatasourceIconUrl } from './datasourceIcons'
 
 const props = defineProps<{
@@ -88,13 +89,16 @@ async function confirmRemoveCredentials() {
   if (!props.dataSource?.id) return
   removingCredentials.value = true
   try {
-    await deleteDataSourceCredentials(props.dataSource.id)
+    const drive = form.value.type === 'wecom_drive'
+    await deleteDataSourceCredentials(props.dataSource.id, drive ? driveRevision.value : undefined)
     credentialsConfigured.value = false
     replaceCredentialsMode.value = false
     pendingRemoveCredentials.value = false
     form.value.config.credentials = {}
     MessagePlugin.success(t('credential.removedToast'))
+    if (drive) emit('saved')
   } catch (e: any) {
+    if (e?.status === 409) return showSettingsConflict()
     MessagePlugin.error(e?.message || t('credential.removeFailed'))
   } finally {
     removingCredentials.value = false
@@ -613,6 +617,8 @@ const prereqExpanded = ref(false)
 
 // Temp data source for resource listing
 const tempDsId = ref('')
+const driveRevision = ref('')
+const drivePaused = ref(false)
 
 // Schedule presets
 const schedulePresets = computed(() => [
@@ -644,6 +650,14 @@ interface ConnectorDef {
 }
 
 const connectorDefs = computed<ConnectorDef[]>(() => [
+  {
+    type: 'wecom_drive', available: true,
+    docUrl: '', permissionDocUrl: '', permissionPageUrl: '', requiredPermissions: [],
+    fields: [
+      { key: 'bot_id', labelKey: 'datasource.wecom.botId', placeholder: '' },
+      { key: 'bot_secret', labelKey: 'datasource.wecom.botSecret', placeholder: '', secret: true },
+    ],
+  },
   {
     type: 'feishu',
     available: true,
@@ -880,6 +894,8 @@ watch(visible, async (v) => {
     }
     return
   }
+  driveRevision.value = props.dataSource?.updated_at ?? ''
+  drivePaused.value = props.dataSource?.status === 'paused'
   step.value = isEdit.value ? 1 : 0
   testResult.value = ''
   testErrorMsg.value = ''
@@ -995,7 +1011,15 @@ watch(
 
 function selectType(def: ConnectorDef) {
   if (!def.available) return
+  if (def.type !== form.value.type && tempDsId.value && !isEdit.value) {
+    void deleteDataSource(tempDsId.value).catch(() => {})
+    tempDsId.value = ''
+    selectedResourceIds.value = []
+    form.value.config.resource_ids = []
+    form.value.config.settings = {}
+  }
   form.value.type = def.type
+  form.value.sync_deletions = def.type !== 'wecom_drive'
   form.value.name = t(`datasource.connector.${def.type}`)
   form.value.config.credentials = def.type === "confluence" ? { edition: "server" } : {}
   if (isFeishuFamilyConnector(def.type)) {
@@ -1099,7 +1123,7 @@ function canCreateTempDataSource(): boolean {
 // session nor be left behind as an orphan.
 async function ensureTempDataSource(persist = false): Promise<string> {
   if (tempDsId.value) {
-    if (persist || !isEdit.value) {
+    if (form.value.type !== 'wecom_drive' && (persist || !isEdit.value)) {
       await updateDataSource(tempDsId.value, {
         ...form.value,
         knowledge_base_id: props.kbId,
@@ -1129,6 +1153,7 @@ async function ensureTempDataSource(persist = false): Promise<string> {
     pending = (async () => {
       const res = await createDataSource({
         ...form.value,
+        ...(form.value.type === 'wecom_drive' ? { config: { settings: {}, resource_ids: [] } } : {}),
         knowledge_base_id: props.kbId,
         status: 'paused',
       } as any)
@@ -1154,6 +1179,7 @@ async function ensureTempDataSource(persist = false): Promise<string> {
         // tempDsId unset, so the next attempt can create a usable draft.
         throw new Error(t('datasource.saveFailed'))
       }
+      if (form.value.type === 'wecom_drive') driveRevision.value = created.updated_at ?? ''
       tempDsId.value = createdId
       return createdId
     })().finally(() => {
@@ -1409,9 +1435,50 @@ function validateStep1Fields(): boolean {
   return true
 }
 
+function showSettingsConflict() {
+  MessagePlugin.error(t('datasource.settingsChanged'))
+}
+
+async function prepareWeComDrive() {
+  const session = drawerSession
+  const credentials = { ...form.value.config.credentials }
+  submitting.value = true
+  try {
+    const id = await ensureTempDataSource()
+    if (!id || session !== drawerSession) return
+    const previous = driveRevision.value
+    if (needsConnectionTest()) {
+      const saved = await putDataSourceCredentials(id, credentials, previous)
+      if (session !== drawerSession) return
+      driveRevision.value = saved?.updated_at ?? previous
+    }
+    const res = await getDataSource(id)
+    if (session !== drawerSession) return
+    const ds = res?.data ?? res
+    if (driveRevision.value && ds.updated_at !== driveRevision.value) return showSettingsConflict()
+    if (ds.updated_at !== previous) {
+      selectedResourceIds.value = ds.config?.resource_ids ?? []
+      form.value.config.settings.wecom_names = ds.config?.settings?.wecom_names ?? {}
+    }
+    driveRevision.value = ds.updated_at
+    drivePaused.value = ds.status === 'paused'
+    credentialsConfigured.value = true
+    replaceCredentialsMode.value = false
+    if (isEdit.value) form.value.config.credentials = {}
+    step.value = 2
+  } catch (e: any) {
+    if (session !== drawerSession) return
+    if (e?.status === 409) return showSettingsConflict()
+    MessagePlugin.error(t('credential.saveFailed'))
+  } finally {
+    submitting.value = false
+  }
+}
+
 async function nextStep() {
   if (step.value === 1) {
     if (!validateStep1Fields()) return
+    if (form.value.type === 'wecom_drive') return prepareWeComDrive()
     if (needsConnectionTest() && testResult.value !== 'success') {
       await testConnection()
       if ((testResult.value as string) !== 'success') return
@@ -1436,6 +1503,10 @@ async function nextStep() {
   // Seafile has no "whole account" scope: the backend rejects an empty selection.
   if (step.value === 2 && isSeafileConnector(form.value.type) && selectedResourceIds.value.length === 0) {
     MessagePlugin.warning(t('datasource.seafile.selectionRequired'))
+    return
+  }
+  if (step.value === 2 && form.value.type === 'wecom_drive' && !selectedResourceIds.value.length) {
+    MessagePlugin.warning(t('datasource.wecom.selectionRequired'))
     return
   }
   if (step.value === 2 && form.value.type === 'nextcloud' && selectedResourceIds.value.length === 0) {
@@ -1476,7 +1547,7 @@ function buildConfigPayload(): Record<string, unknown> {
   syncGitLabProjectsToSettings()
   syncConfluencePublicFieldsToSettings()
   return {
-    credentials: isEdit.value ? {} : { ...form.value.config.credentials },
+    credentials: isEdit.value || form.value.type === 'wecom_drive' ? {} : { ...form.value.config.credentials },
     resource_ids: form.value.config.resource_ids,
     settings: form.value.config.settings,
   }
@@ -1526,7 +1597,8 @@ async function handleSubmit() {
         ...form.value,
         config: buildConfigPayload(),
         knowledge_base_id: props.kbId,
-        status: 'active',
+        status: isEdit.value && (form.value.type === 'wecom_drive' ? drivePaused.value : props.dataSource?.status === 'paused') ? 'paused' : 'active',
+        ...(form.value.type === 'wecom_drive' ? { updated_at: driveRevision.value } : {}),
       } as any)
     } else {
       const res = await createDataSource({
@@ -1558,7 +1630,8 @@ async function handleSubmit() {
     tempDsId.value = ''
     visible.value = false
   } catch (e: any) {
-    MessagePlugin.error(e?.message || e?.error || t('datasource.saveFailed'))
+    if (e?.status === 409) showSettingsConflict()
+    else MessagePlugin.error(e?.message || e?.error || t('datasource.saveFailed'))
   }
   submitting.value = false
 }
@@ -1807,7 +1880,7 @@ const drawerConfirmText = computed(() => {
             <span class="ds-type-name">{{ t(`datasource.connector.${def.type}`) }}</span>
             <span v-if="!def.available" class="ds-type-soon">{{ t('datasource.comingSoon') }}</span>
           </div>
-          <div class="ds-type-desc">{{ t(`datasource.connectorDesc.${def.type}`) }}</div>
+          <div v-if="def.type !== 'wecom_drive'" class="ds-type-desc">{{ t(`datasource.connectorDesc.${def.type}`) }}</div>
         </button>
       </div>
     </section>
@@ -2075,7 +2148,9 @@ const drawerConfirmText = computed(() => {
 
     <!-- Step 2: Select resources -->
     <section v-if="step === 2" class="setting-drawer__section ds-resource-section">
-      <template v-if="isGitLabConnector(form.type)">
+      <WeComDrivePicker v-if="form.type === 'wecom_drive'" :id="tempDsId" :revision="driveRevision"
+        v-model="selectedResourceIds" v-model:names="form.config.settings.wecom_names" />
+      <template v-else-if="isGitLabConnector(form.type)">
         <h4 class="setting-drawer__section-title">{{ t('datasource.gitlab.projects') }}</h4>
         <p class="ds-resource-hint">{{ t('datasource.gitlab.projectsHint') }}</p>
         <div class="gitlab-project-list">
@@ -2387,7 +2462,7 @@ const drawerConfirmText = computed(() => {
           <p class="form-desc">{{ t('datasource.parseModeHint') }}</p>
         </div>
 
-        <div class="form-item form-item--flat">
+        <div v-if="form.type !== 'wecom_drive'" class="form-item form-item--flat">
           <t-checkbox v-model="form.sync_deletions">{{ t('datasource.syncDeletions') }}</t-checkbox>
         </div>
       </section>

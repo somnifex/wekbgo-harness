@@ -26,11 +26,7 @@ func NewBackendScopedFileService(backendID string, inner interfaces.FileService)
 	return &backendScopedFileService{backendID: backendID, inner: inner}
 }
 
-// storageBackendInnerPath strips the canonical storage://<backend-id>/ wrapper
-// from path when present. Drivers wrapped in backendScopedFileService already
-// unwrap through it; drivers reached bare (process-global env storage, legacy
-
-// resolve to their provider path instead of failing scheme/bucket validation.
+// storageBackendInnerPath extracts the provider path for drivers called directly.
 func storageBackendInnerPath(path string) string {
 	if _, inner, ok := types.ParseStorageBackendPath(path); ok {
 		return inner
@@ -41,6 +37,9 @@ func storageBackendInnerPath(path string) string {
 func (s *backendScopedFileService) unwrap(path string) (string, error) {
 	id, inner, ok := types.ParseStorageBackendPath(path)
 	if !ok {
+		if strings.HasPrefix(path, "storage:") {
+			return "", fmt.Errorf("invalid storage path")
+		}
 		return path, nil
 	}
 	if id != s.backendID {

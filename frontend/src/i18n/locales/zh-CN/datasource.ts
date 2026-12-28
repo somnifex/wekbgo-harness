@@ -431,6 +431,7 @@ export default {
     createAndSync: '创建并立即同步',
     createAndSyncSuccess: '数据源创建成功，同步任务已提交',
     createButSyncFailed: '数据源已创建，但触发同步失败',
+    settingsChanged: '数据源已更新，请刷新后重试',
     updateSuccessSyncHint: '数据源更新成功；编辑不会自动触发同步，如需重新导入请点击“同步”。',
     saveFailed: '保存失败',
     syncHistory: '同步历史',
@@ -575,7 +576,15 @@ export default {
       nextcloud: '通过 WebDAV 同步 Nextcloud 中的目录与文件',
       seafile: '同步 Seafile 资料库中的目录与文件'
     },
+    wecom: {
+      botId: '机器人 ID',
+      botSecret: '机器人密钥',
+      spaces: '空间',
+      selectionRequired: '请选择同步范围',
+      unavailable: '资源不可用',
+    },
     connector: {
+      wecom_drive: '企业微信微盘',
       feishu: '飞书',
       lark: 'Lark（飞书国际版）',
       feishu_drive: '飞书云盘',
@@ -650,6 +659,7 @@ export default {
       loadNotFoundHint: 'folder_token 不存在或已删除，请确认从飞书云盘文件夹 URL 复制的 token 正确。'
     },
     syncError: {
+      wecom_drive_file_too_large: '微盘文件超过上传上限',
       dingtalk_document_failed: '无法读取钉钉文档，请检查访问权限后重试同步。',
       dingtalk_document_too_large: '钉钉文件超过 64 MiB 下载上限，本次已跳过，请压缩或拆分后再同步。',
       dingtalk_resource_failed: '钉钉资源不可用，请检查访问权限和已选资源后重试。',

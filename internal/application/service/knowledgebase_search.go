@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	modelapi "github.com/somnifex/wekbgo/internal/models/api"
 
 	"github.com/somnifex/wekbgo/internal/application/service/retriever"
 	apperrors "github.com/somnifex/wekbgo/internal/errors"
@@ -41,6 +42,7 @@ func (s *knowledgeBaseService) GetQueryEmbedding(ctx context.Context, kbID strin
 		return nil, err
 	}
 
+	ctx = modelapi.WithScope(ctx, modelapi.ModelScope{Source: "search", KB: kbID})
 	vector, err := embeddingModel.Embed(types.WithEmbedQuery(ctx), queryText)
 	if err != nil {
 		return nil, err
@@ -92,6 +94,7 @@ func (s *knowledgeBaseService) GetQueryImageEmbedding(
 		// The caller's bytes, not the service: 400 with the reason.
 		return nil, apperrors.NewBadRequestError(fmt.Sprintf("query image not embeddable: %v", err))
 	}
+	ctx = modelapi.WithScope(ctx, modelapi.ModelScope{Source: "search", KB: kbID})
 	vectors, err := imageModel.BatchEmbedImages(types.WithEmbedQuery(ctx), []embedding.Image{prepared})
 	if err != nil {
 		return nil, err
@@ -595,6 +598,7 @@ func (s *knowledgeBaseService) resolveQueryEmbedding(
 	logger.Infof(ctx, "Embedding model retrieved: %v", embeddingModel)
 
 	logger.Info(ctx, "Starting to generate query embedding")
+	ctx = modelapi.WithScope(ctx, modelapi.ModelScope{Source: "search", KB: kb.ID})
 	queryEmbedding, err := embeddingModel.Embed(types.WithEmbedQuery(ctx), params.QueryText)
 	if err != nil {
 		logger.Errorf(ctx, "Failed to embed query text, query text: %s, error: %v", params.QueryText, err)

@@ -41,7 +41,7 @@ export const useDeploymentCapabilitiesStore = defineStore('deploymentCapabilitie
   const isSupported = (key?: DeploymentCapabilityKey) => {
     const authStore = useAuthStore()
     return isDeploymentCapabilitySupported(capabilities.value, key, {
-      liteMode: authStore.isLiteMode,
+      liteMode: authStore.isHarnessMode,
       edition: edition.value,
     })
   }

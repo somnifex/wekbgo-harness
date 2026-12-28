@@ -1,0 +1,250 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { checkLayoutService } from './worker.js'
+import { probeVision } from './vision.js'
+import { check } from './tools.js'
+import { checkRoot, routeNames, validateSettings } from './config.js'
+import { createJobs, estimate, usesVision } from './jobs.js'
+
+// 只写入当前配置档案下本插件创建的引用，已有的外部引用由其所有者管理。
+async function credential(host, config, { channel, value, name, replace }) {
+  if (!host.profile?.dir || !host.credentials || !['embedding','rerank','layout','mineru'].includes(channel)) throw new Error()
+  const profile = createHash('sha256').update(host.profile.dir).digest('hex').slice(0, 16).toUpperCase()
+  const ref = 'WEKBGO_' + profile + '_' + channel.toUpperCase()
+  const existing = config[channel + 'Credential']
+  if (name && name !== ref && name !== existing) throw new Error()
+  const target = name || ref
+  const api = host.credentials
+  const info = await api.describe(target)
+  const writable = target === ref && info.writable === true
+  if (value === undefined) return { name: target, configured: info.configured === true, writable }
+  if (!writable || name !== ref || info.configured !== replace || typeof value !== 'string' || !value.trim() || value.length > 8192) throw new Error()
+  await api.set(ref, value)
+  return { name: ref, configured: true, writable, saved: true }
+}
+
+async function visionModels(llm, signal) {
+  const providers = llm?.listProviders() || []
+  const groups = await Promise.allSettled(providers.map(async provider => {
+    const models = await llm.listModels(provider.id)
+    signal.throwIfAborted()
+    return models.filter(m => m.inputModalities?.includes('image')).map(m => ({
+      provider: provider.id, model: m.id, label: (provider.name || provider.id) + ' · ' + (m.name || m.id),
+    }))
+  }))
+  return groups.flatMap(group => group.value || [])
+}
+
+// DSH restricts exact Fetch routes to the profile owner. Agent calls always use tools.
+export function registerManagement(ctx, config, getWorker, jobs) {
+  ctx.connection?.fetch.register(managementRoute(config, getWorker, jobs))
+}
+
+export function managementRoute(config, getWorker, jobs = createJobs(config, getWorker), host = {}) {
+  const instance = randomUUID()
+  const historyKey = createHash('sha256').update('suggestions-v1').digest('hex')
+  let pendingLayout, pendingMove, pendingRequest, pendingSuggestions, upload
+  const status = async () => ({ ...await jobs.status(), instance })
+  const reply = data => Response.json(data, { headers: { 'Cache-Control': 'no-store' } })
+  return {
+    path: '/api/wekbgo-harness', methods: ['POST'], requestBody: 'buffered',
+    async fetch(request) {
+      if (request.headers.get('content-type') !== 'application/json') return new Response(null, { status: 415 })
+      try {
+        const { op, args = {}, session, consent } = await request.json()
+        if (op === 'status') return reply(await status())
+        if (op === 'credential') {
+          try {
+            const result = await credential(host, config, args)
+            if (result.saved && args.channel === 'layout') pendingLayout = undefined
+            const response = reply(result)
+            if (result.saved) response.headers.set('X-WeKBGo-Credential-Saved', '1')
+            return response
+          } catch { return reply({ error: '凭据不可用' }) }
+        }
+        if (op === 'visionModels') return reply({ models: await visionModels(host.llm, request.signal) })
+        if (op === 'probeVision') {
+          try { return reply({ ok: await probeVision(host, args, request.signal) }) }
+          catch { return reply({ error: '视觉模型检测失败' }) }
+        }
+        if (op === 'probeLayout') {
+          const test = pendingLayout
+          if (!test || test.token !== consent || test.expires < Date.now()) return reply({ error: '请重新确认布局服务' })
+          pendingLayout = undefined
+          try {
+            await checkLayoutService(host, test, request.signal)
+            return reply({ ok: true })
+          } catch { return reply({ error: '布局服务检测失败，请检查地址、凭据和返回格式' }) }
+        }
+        if (op === 'validateSettings') {
+          pendingLayout = undefined
+          try {
+            const layout = await validateSettings(host, config, args, request.signal)
+            if (layout) {
+              if (layout.ref) await credential(host, config, { channel: 'layout', name: layout.ref })
+              pendingLayout = { ...layout, token: randomUUID(), expires: Date.now() + 60000 }
+              return reply({ layout: layout.url, consent: pendingLayout.token })
+            }
+            return reply({ ok: true })
+          } catch (err) {
+            const safe = /^(请同时填写提供方和视觉模型|请选择支持图片的模型|找不到本地布局模型|请选择本地布局模型|请使用 HTTPS 地址|找不到所选凭据|请检查本地布局模型及 ONNX Runtime|布局服务需要 HTTPS 或本机地址|模型服务地址无效)$/
+            return reply({ error: safe.test(err.message) ? err.message : '请检查服务地址、模型和凭据' })
+          }
+        }
+        if (op === 'checkRoot') {
+          try { return reply({ root: await checkRoot(args.root) }) }
+          catch { return reply({ error: '请选择可读写的知识库目录' }) }
+        }
+        if (session !== instance) return reply({ error: '设置已更改，请重新打开' })
+        if (op === 'review') {
+          const job = await jobs.status()
+          const review = job?.report?.review
+          const pages = Array.isArray(review) ? job.path === args.path && review : review?.[args.path]
+          if (!job || args.id !== job.id || !Array.isArray(pages) || !pages.includes(args.page)) return reply({ error: '请重新读取任务' })
+          const worker = await getWorker()
+          const frame = await worker.request('kb_preview', { path: args.path, revision: job.revision, page: args.page, mode: 'original' }, request.signal)
+          if (!frame.image) return reply({ error: '无法显示原页' })
+          const header = Buffer.from(frame.image.slice(0, 32), 'base64')
+          const ratio = header.length >= 24 ? header.readUInt32BE(16) / header.readUInt32BE(20) : 1
+          return reply({ data: { path: args.path, page: args.page, image: frame.image, suspects: frame.suspects, ratio } })
+        }
+        if (op === 'cancel') {
+          jobs.cancel(args.id)
+          return reply(await status())
+        }
+        if (op === 'upload') {
+          const worker = await getWorker()
+          const send = params => worker.request('kb_upload', params, request.signal)
+          if (args.mode === 'start') {
+            if (upload && upload.expires > Date.now()) return reply({ error: '正在导入文件' })
+            if (typeof args.name !== 'string' || !Number.isSafeInteger(args.size) || args.size < 1 || args.size > 128 * 1024 * 1024) return reply({ error: '文件无效或超过 128 MB' })
+            const entry = upload = { expires: Date.now() + 300000 }
+            try {
+              const { id } = await send({ mode: 'start', path: args.name, size: args.size })
+              entry.id = id
+              return reply({ data: { id } })
+            } catch (err) { if (upload === entry) upload = undefined; throw err }
+          }
+          if (!upload?.id || upload.id !== args.id || upload.expires < Date.now()) return reply({ error: '请重新选择文件' })
+          const entry = upload
+          const key = entry.id
+          try {
+            if (args.mode === 'append') {
+              if (typeof args.data !== 'string' || args.data.length > 350000 || !Number.isSafeInteger(args.offset)) throw new Error('文件分段无效')
+              return reply({ data: await send({ mode: 'append', key, offset: args.offset, data: args.data }) })
+            }
+            if (args.mode === 'finish') return reply({ data: await send({ mode: 'finish', key, revision: args.revision }) })
+            return reply({ data: await send({ mode: 'cancel', key }) })
+          } catch (err) {
+            if (upload === entry) upload = undefined
+            try { await worker.request('kb_upload', { mode: 'cancel', key }, undefined, 5000) } catch {}
+            if (err.message === '文件分段无效') return reply({ error: err.message })
+            throw err
+          } finally {
+            if (args.mode !== 'append' && upload === entry) upload = undefined
+          }
+        }
+        if (op === 'suggestions') {
+          const worker = await getWorker()
+          const run = (name, params) => worker.request(name, params, request.signal)
+          if (consent) {
+            const pending = pendingSuggestions
+            pendingSuggestions = undefined
+            if (!pending || pending.token !== consent || pending.expires < Date.now()) return reply({ error: '请重新预览' })
+            const { updates } = await run('kb_suggest', { confirm: true, selections: pending.items.map(item => item.id) })
+            const history = pending.items.map((item, i) => ({ ...item, applied: updates[i]?.id === item.id && updates[i].applied }))
+            await run('kb_record', { mode: 'put', key: historyKey, record: history })
+            return reply({ data: { history } })
+          }
+          const result = await run('kb_suggest', {})
+          const items = result.items || []
+          if (!args.ids) {
+            const history = await run('kb_record', { mode: 'get', key: historyKey })
+            return reply({ data: { items, history: Array.isArray(history) ? history : [] } })
+          }
+          if (!Array.isArray(args.ids) || !args.ids.length || args.ids.length > 100) return reply({ error: '请选择整理项' })
+          const chosen = items.filter(item => args.ids.includes(item.id))
+          if (chosen.length !== args.ids.length) return reply({ error: '资料已更新，请重新预览' })
+          const token = randomUUID()
+          pendingSuggestions = { items: chosen, token, expires: Date.now() + 60000 }
+          return reply({ token, targets: chosen.map(item => item.kind + ' · ' + item.path + '\n' + item.before + ' → ' + item.after) })
+        }
+        if (op === 'organize') {
+          const worker = await getWorker()
+          if (!consent) {
+            const moves = args.moves
+            check('kb_update', { mode: 'move', moves })
+            if (moves.some(m => !m.from.startsWith('Inbox/') || m.to !== '归档/' + m.from.slice(6))) return reply({ error: '请选择收件箱笔记' })
+            await worker.request('kb_update', { mode: 'move', moves, confirm: false }, request.signal)
+            const token = randomUUID()
+            pendingMove = { token, moves, expires: Date.now() + 60000 }
+            return reply({ token, targets: moves.map(m => m.from + ' → ' + m.to) })
+          }
+          if (!pendingMove || pendingMove.token !== consent || pendingMove.expires < Date.now()) return reply({ error: '请重新预览' })
+          const { moves } = pendingMove
+          pendingMove = undefined
+          const updates = []
+          for (const move of moves) {
+            request.signal.throwIfAborted()
+            try {
+              await worker.request('kb_update', { mode: 'move', moves: [move], confirm: true }, request.signal)
+              updates.push({ path: move.from, moved: true })
+            } catch { updates.push({ path: move.from, moved: false }) }
+          }
+          return reply({ data: { updates } })
+        }
+        if (!['kb_search','kb_read','kb_inspect','kb_list','kb_reindex','kb_import'].includes(op)) return reply({ error: '操作无效' })
+        check(op, args, true)
+        if (op === 'kb_inspect' && args.jobId) return reply({ data: await jobs.status(args.jobId) })
+        const tracked = op === 'kb_import' || op === 'kb_reindex'
+        if (tracked && jobs.snapshot()?.state === '进行中') {
+          const active = jobs.snapshot()
+          return !consent && op === 'kb_reindex' && active.method === op && active.mode === args.mode ? reply(await status()) : reply({ error: '已有任务进行中' })
+        }
+        const channels = routeNames(config, op, args)
+        const targets = []
+        let info
+        if (op === 'kb_import') {
+          if (usesVision(config, args.path)) return reply({ error: '原件已保留，请在会话中使用视觉模型导入' })
+          targets.unshift('导入资料 · ' + args.path)
+        }
+        if (op === 'kb_reindex') targets.unshift(args.mode === 'rollback' ? '回退索引' : '重建索引')
+        if (targets.length || channels.length) {
+          const signature = JSON.stringify({ op, args, targets, channels })
+          if (!consent) {
+            const token = randomUUID()
+            if (tracked) {
+              const worker = await getWorker()
+              const preview = await estimate(config, op, args, (method, params) => worker.request(method, params, request.signal))
+              info = preview.info
+              targets.push(...preview.lines)
+            }
+            const context = ['知识库 · ' + config.root, ...targets]
+            pendingRequest = { token, signature, info, context, index: 1, expires: Date.now() + 60000 }
+            return reply({ targets: context.concat(channels.slice(0, 1)), token })
+          }
+          const pending = pendingRequest
+          pendingRequest = undefined
+          if (!pending || pending.token !== consent || pending.signature !== signature || pending.expires < Date.now()) return reply({ error: '请重新确认' })
+          if (pending.index < channels.length) {
+            const token = randomUUID()
+            const channel = channels[pending.index++]
+            pendingRequest = { ...pending, token }
+            return reply({ targets: [...pending.context, channel], nextChannel: true, token })
+          }
+          info = pending.info
+        }
+        if (tracked) {
+          if (op === 'kb_import') args.revision = info.revision
+          jobs.start(op, args, info).catch(() => {})
+          return reply(await status())
+        }
+        const worker = await getWorker()
+        return reply({ data: await worker.request(op, args, request.signal) })
+      } catch (err) {
+        if (err.message.startsWith('索引空间不足')) return reply({ error: err.message })
+        if (err.message === '版本冲突，请重新读取') return reply({ error: '文件已存在或版本冲突' })
+        return reply({ error: '请检查文件、服务配置和知识库目录' })
+      }
+    },
+  }
+}

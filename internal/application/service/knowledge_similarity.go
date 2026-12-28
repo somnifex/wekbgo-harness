@@ -15,11 +15,14 @@ import (
 	"github.com/lib/pq"
 	"github.com/somnifex/wekbgo/internal/application/service/retriever"
 	app "github.com/somnifex/wekbgo/internal/errors"
+	"github.com/somnifex/wekbgo/internal/searchutil"
 	"github.com/somnifex/wekbgo/internal/types"
 	"gorm.io/gorm"
+	"time"
 )
 
-const localDocument = `type='file' AND NOT version_stage AND parse_status='completed' AND coalesce(metadata->>'datasource_id','')=''`
+const localFile = `type='file' AND NOT version_stage AND coalesce(metadata->>'datasource_id','')=''`
+const localDocument = localFile + ` AND parse_status='completed'`
 
 func loadUpdateFile(db *gorm.DB, kb, id string) (*types.Knowledge, error) {
 	var k types.Knowledge
@@ -28,6 +31,23 @@ func loadUpdateFile(db *gorm.DB, kb, id string) (*types.Knowledge, error) {
 }
 
 func documentRevision(db *gorm.DB, k *types.Knowledge) (string, error) {
+	if db.Dialector.Name() == "sqlite" {
+		var chunks []struct {
+			ID              string
+			ContentRevision int
+			IsEnabled       bool
+			UpdatedAt       time.Time
+		}
+		if err := db.Model(&types.Chunk{}).Select("id,content_revision,is_enabled,updated_at").Where("knowledge_id=? AND knowledge_base_id=?", k.ID, k.KnowledgeBaseID).Order("id").Find(&chunks).Error; err != nil {
+			return "", err
+		}
+		h := sha256.New()
+		fmt.Fprintf(h, "%q/%q", k.FileHash, k.FilePath)
+		for _, c := range chunks {
+			fmt.Fprintf(h, "/%q:%d:%t:%s", c.ID, c.ContentRevision, c.IsEnabled, c.UpdatedAt.UTC().Format(time.RFC3339Nano))
+		}
+		return fmt.Sprintf("%x", h.Sum(nil)), nil
+	}
 	var revision string
 	err := db.Raw(`SELECT md5(? || coalesce(string_agg(id||':'||content_revision||':'||is_enabled||':'||extract(epoch FROM updated_at)::text,',' ORDER BY id),'')) FROM chunks WHERE knowledge_id=? AND knowledge_base_id=? AND deleted_at IS NULL`, k.FileHash+"/"+k.FilePath, k.ID, k.KnowledgeBaseID).Scan(&revision).Error
 	return revision, err
@@ -140,7 +160,7 @@ func textSimilarity(a, b []int32) float64 {
 
 func indexDocument(db *gorm.DB, k *types.Knowledge, d documentText, keys []int32) error {
 	sig := append([]int32{}, keys[:min(128, len(keys))]...)
-	return db.Exec(`INSERT INTO knowledge_document_features(knowledge_id,knowledge_base_id,revision,content_hash,signature) VALUES (?,?,?,?,?::integer[]) ON CONFLICT(knowledge_id) DO UPDATE SET knowledge_base_id=excluded.knowledge_base_id,revision=excluded.revision,content_hash=excluded.content_hash,signature=excluded.signature,updated_at=now()`, k.ID, k.KnowledgeBaseID, d.Revision, d.Hash, pq.Array(sig)).Error
+	return db.Exec(`INSERT INTO knowledge_document_features(knowledge_id,knowledge_base_id,revision,content_hash,signature) VALUES (?,?,?,?,?) ON CONFLICT(knowledge_id) DO UPDATE SET knowledge_base_id=excluded.knowledge_base_id,revision=excluded.revision,content_hash=excluded.content_hash,signature=excluded.signature,updated_at=CURRENT_TIMESTAMP`, k.ID, k.KnowledgeBaseID, d.Revision, d.Hash, documentArray(db, sig)).Error
 }
 
 const semanticSampleLimit = 24
@@ -306,7 +326,7 @@ func (s *knowledgeService) detectFile(ctx context.Context, j detectionTask) erro
 		return err
 	}
 	if more {
-		return db.Model(&detectionTask{}).Where("id=? AND attempt=? AND status='running'", j.ID, j.Attempt).Updates(map[string]any{"status": "waiting", "next_run_at": gorm.Expr("now()")}).Error
+		return db.Model(&detectionTask{}).Where("id=? AND attempt=? AND status='running'", j.ID, j.Attempt).Updates(map[string]any{"status": "waiting", "next_run_at": gorm.Expr("CURRENT_TIMESTAMP")}).Error
 	}
 	keys := shingles(d.Text)
 	var ids []string
@@ -320,14 +340,8 @@ func (s *knowledgeService) detectFile(ctx context.Context, j detectionTask) erro
 	}
 	var compare func(documentText) *semanticMatch
 	if j.Mode != "off" && len(keys) > 0 {
-		var names, similar []string
-		if err = db.Model(&types.Knowledge{}).Where(localDocument).Where("knowledge_base_id=? AND id<>? AND lower(file_name) % lower(?)", j.KnowledgeBaseID, k.ID, k.FileName).Order("updated_at DESC").Limit(5).Pluck("id", &names).Error; err != nil {
-			return err
-		}
-		sig := pq.Array(keys[:min(128, len(keys))])
-		if err = db.Raw(`SELECT knowledge_id FROM knowledge_document_features
- WHERE knowledge_base_id=? AND knowledge_id<>? AND signature && ?::integer[]
- ORDER BY cardinality(ARRAY(SELECT unnest(signature) INTERSECT SELECT unnest(?::integer[]))) DESC, knowledge_id LIMIT 12`, j.KnowledgeBaseID, k.ID, sig, sig).Scan(&similar).Error; err != nil {
+		names, similar, err := documentCandidates(db, k, keys[:min(128, len(keys))])
+		if err != nil {
 			return err
 		}
 		if j.Mode == "deep" {
@@ -393,7 +407,7 @@ func saveMatches(tx *gorm.DB, j detectionTask, d documentText, matches []updateM
 	if err := lockDetection(tx, j); err != nil {
 		return err
 	}
-	if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?,0))", j.KnowledgeBaseID).Error; err != nil {
+	if err := lockDocument(tx, j.KnowledgeBaseID); err != nil {
 		return err
 	}
 	k, e := loadUpdateFile(tx, j.KnowledgeBaseID, d.ID)
@@ -407,7 +421,21 @@ func saveMatches(tx *gorm.DB, j detectionTask, d documentText, matches []updateM
 	if rev != d.Revision {
 		return app.NewConflictError("document changed")
 	}
-	if err := tx.Exec(`UPDATE knowledge_update_items SET status='superseded',revision=revision+1,processed_at=now() WHERE knowledge_id=? AND knowledge_base_id=? AND match_type<>'file' AND status='pending'`, d.ID, j.KnowledgeBaseID).Error; err != nil {
+	// An upload's exact-only check can finish after an explicit similarity scan.
+	// Keep the review for this revision, including its original selection token.
+	if j.Mode == "off" {
+		var pending bool
+		if err := tx.Raw(`SELECT EXISTS(SELECT 1 FROM knowledge_update_items i
+ JOIN knowledge_detection_tasks t ON t.id=i.task_id
+ WHERE i.knowledge_base_id=? AND i.knowledge_id=? AND i.source_revision=?
+ AND i.status='pending' AND i.match_type<>'file' AND t.mode IN ('quick','deep'))`, j.KnowledgeBaseID, d.ID, rev).Scan(&pending).Error; err != nil {
+			return err
+		}
+		if pending {
+			return finishDetection(tx, j)
+		}
+	}
+	if err := tx.Exec(`UPDATE knowledge_update_items SET status='superseded',revision=revision+1,processed_at=CURRENT_TIMESTAMP WHERE knowledge_id=? AND knowledge_base_id=? AND match_type<>'file' AND status='pending'`, d.ID, j.KnowledgeBaseID).Error; err != nil {
 		return err
 	}
 	item := uuid.NewString()
@@ -429,7 +457,7 @@ func saveMatches(tx *gorm.DB, j detectionTask, d documentText, matches []updateM
 		slices.Sort(pair)
 		key := digestText(strings.Join(pair, "/"))
 		var skip bool
-		if err := tx.Raw(`SELECT EXISTS(SELECT FROM knowledge_update_candidates c JOIN knowledge_update_items i ON i.id=c.item_id WHERE c.pair_key=? AND i.knowledge_base_id=? AND (c.dismissed OR i.status='pending'))`, key, j.KnowledgeBaseID).Scan(&skip).Error; err != nil {
+		if err := tx.Raw(`SELECT EXISTS(SELECT 1 FROM knowledge_update_candidates c JOIN knowledge_update_items i ON i.id=c.item_id WHERE c.pair_key=? AND i.knowledge_base_id=? AND (c.dismissed OR i.status='pending'))`, key, j.KnowledgeBaseID).Scan(&skip).Error; err != nil {
 			return err
 		}
 		if skip {
@@ -460,15 +488,22 @@ func saveMatches(tx *gorm.DB, j detectionTask, d documentText, matches []updateM
 		}
 		if err := tx.Exec(`INSERT INTO knowledge_update_candidates
             (item_id,knowledge_id,revision,similarity,source_coverage,target_coverage,pair_key,block_pairs)
-            VALUES(?,?,?,?,?,?,?,?::jsonb)`, item, m.ID, m.Revision, m.Score, source, target, key, pairs).Error; err != nil {
+            VALUES(?,?,?,?,?,?,?,?)`, item, m.ID, m.Revision, m.Score, source, target, key, pairs).Error; err != nil {
 			return err
 		}
 	}
-	return tx.Model(&detectionTask{}).Where("id=?", j.ID).Updates(map[string]any{"status": "completed", "error_message": j.Warning, "updated_at": gorm.Expr("now()")}).Error
+	return finishDetection(tx, j)
+}
+
+func finishDetection(tx *gorm.DB, j detectionTask) error {
+	return tx.Model(&detectionTask{}).Where("id=?", j.ID).Updates(map[string]any{"status": "completed", "error_message": j.Warning, "updated_at": gorm.Expr("CURRENT_TIMESTAMP")}).Error
 }
 
 // 只在计算本批正文时持锁。进程中断由事务回滚自动释放，其他检测任务等待整库补齐后再召回。
 func fillDocumentFeatures(db *gorm.DB, k *types.Knowledge, d documentText) (bool, error) {
+	if db.Dialector.Name() == "sqlite" {
+		return fillSQLiteFeatures(db, k, d)
+	}
 	var more bool
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var locked bool
@@ -508,7 +543,80 @@ func fillDocumentFeatures(db *gorm.DB, k *types.Knowledge, d documentText) (bool
 				return err
 			}
 		}
-		return tx.Raw("SELECT EXISTS(SELECT FROM knowledge_document_features WHERE knowledge_base_id=? AND revision='')", k.KnowledgeBaseID).Scan(&more).Error
+		return tx.Raw("SELECT EXISTS(SELECT 1 FROM knowledge_document_features WHERE knowledge_base_id=? AND revision='')", k.KnowledgeBaseID).Scan(&more).Error
 	})
+	return more, err
+}
+
+func documentCandidates(db *gorm.DB, k *types.Knowledge, keys []int32) (names, similar []string, err error) {
+	if db.Dialector.Name() != "sqlite" {
+		if err = db.Model(&types.Knowledge{}).Where(localDocument).Where("knowledge_base_id=? AND id<>? AND lower(file_name) % lower(?)", k.KnowledgeBaseID, k.ID, k.FileName).Order("updated_at DESC").Limit(5).Pluck("id", &names).Error; err != nil {
+			return nil, nil, err
+		}
+		sig := pq.Array(keys)
+		if err = db.Raw(`SELECT knowledge_id FROM knowledge_document_features
+ WHERE knowledge_base_id=? AND knowledge_id<>? AND signature && ?::integer[]
+ ORDER BY cardinality(ARRAY(SELECT unnest(signature) INTERSECT SELECT unnest(?::integer[]))) DESC, knowledge_id LIMIT 12`, k.KnowledgeBaseID, k.ID, sig, sig).Scan(&similar).Error; err != nil {
+			return nil, nil, err
+		}
+
+		return names, similar, nil
+	}
+	grams := searchutil.TitleTrigrams(k.FileName)
+	for offset := 0; len(grams) > 0 && len(names) < 5; offset += 128 {
+		var files []struct{ ID, FileName string }
+		if err = db.Model(&types.Knowledge{}).Select("id,file_name").Where(localDocument).Where("knowledge_base_id=? AND id<>?", k.KnowledgeBaseID, k.ID).Order("updated_at DESC,id").Limit(128).Offset(offset).Find(&files).Error; err != nil {
+			return nil, nil, err
+		}
+		for _, f := range files {
+			if searchutil.TrigramJaccard(grams, searchutil.TitleTrigrams(f.FileName)) >= 0.3 {
+				names = append(names, f.ID)
+				if len(names) == 5 {
+					break
+				}
+			}
+		}
+		if len(files) < 128 {
+			break
+		}
+	}
+	err = db.Raw(`SELECT f.knowledge_id FROM knowledge_document_features f,json_each(f.signature) s
+ WHERE f.knowledge_base_id=? AND f.knowledge_id<>? AND s.value IN (SELECT value FROM json_each(?))
+ GROUP BY f.knowledge_id ORDER BY count(DISTINCT s.value) DESC,f.knowledge_id LIMIT 12`, k.KnowledgeBaseID, k.ID, documentArray(db, keys)).Scan(&similar).Error
+	return names, similar, err
+}
+
+// Compute shingles before taking the single SQLite writer, then verify the
+// revision again in the same transaction as the upsert.
+func fillSQLiteFeatures(db *gorm.DB, k *types.Knowledge, d documentText) (bool, error) {
+	var ids []string
+	if err := db.Raw(`SELECT knowledge_id FROM knowledge_document_features WHERE knowledge_base_id=? AND revision='' AND knowledge_id<>? ORDER BY knowledge_id LIMIT 31`, k.KnowledgeBaseID, k.ID).Scan(&ids).Error; err != nil {
+		return false, err
+	}
+	for _, id := range append(ids, k.ID) {
+		doc, body := k, d
+		if id != k.ID {
+			var err error
+			doc, err = loadUpdateFile(db, k.KnowledgeBaseID, id)
+			if err != nil {
+				return false, err
+			}
+			body, err = readDocument(db, doc)
+			if err != nil {
+				return false, err
+			}
+		}
+		keys := shingles(body.Text)
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			if err := checkCandidateRevision(tx, k.KnowledgeBaseID, id, body.Revision); err != nil {
+				return err
+			}
+			return indexDocument(tx, doc, body, keys)
+		}); err != nil {
+			return false, err
+		}
+	}
+	var more bool
+	err := db.Raw("SELECT EXISTS(SELECT 1 FROM knowledge_document_features WHERE knowledge_base_id=? AND revision='')", k.KnowledgeBaseID).Scan(&more).Error
 	return more, err
 }

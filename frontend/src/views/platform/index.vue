@@ -73,7 +73,7 @@ provide('app:reload', reloadApp)
 
 // 仅在 Wails 桌面端运行时拦截 Cmd/Ctrl+R：
 // 桌面端没有浏览器地址栏，整页重载会白屏，所以用前端软刷新替代。
-// 浏览器（含 Web 版 / 非 Lite 部署）里不拦截，交给浏览器做真正的整页刷新，
+// 浏览器（含 Web 版 / 非 Harness 部署）里不拦截，交给浏览器做真正的整页刷新，
 // 否则会出现左侧菜单、全局设置、Pinia store 等不随"刷新"一起重置的问题。
 // @ts-ignore
 const isWailsDesktop = typeof window !== 'undefined' && !!(window as any).runtime?.EventsOn

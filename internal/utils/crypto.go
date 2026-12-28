@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -14,14 +15,38 @@ import (
 // EncPrefix marks a string as AES-256-GCM encrypted
 const EncPrefix = "enc:v1:"
 
-// GetAESKey reads the 32-byte AES key from SYSTEM_AES_KEY env.
-// Returns nil if not set or not exactly 32 bytes.
-func GetAESKey() []byte {
-	key := []byte(os.Getenv("SYSTEM_AES_KEY"))
-	if len(key) == 32 {
-		return key
+// ParseAESKey gives existing 32-byte plaintext configurations precedence.
+func ParseAESKey(raw string) ([]byte, error) {
+	switch len(raw) {
+	case 0:
+		return nil, nil
+	case 32:
+		return []byte(raw), nil
+	case 64:
+		if key, err := hex.DecodeString(raw); err == nil {
+			return key, nil
+		}
+	case 43, 44:
+		for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+			if key, err := encoding.Strict().DecodeString(raw); err == nil && len(key) == 32 && encoding.EncodeToString(key) == raw {
+				return key, nil
+			}
+		}
 	}
-	return nil
+	return nil, errors.New("SYSTEM_AES_KEY must be 32 bytes, 64 hex digits, or Base64 encoding of 32 bytes")
+}
+
+func GetAESKey() []byte {
+	key, _ := ParseAESKey(os.Getenv("SYSTEM_AES_KEY"))
+	return key
+}
+
+func UsesRandomJWTSecret(value string) bool {
+	switch strings.TrimSpace(value) {
+	case "", "weknora-jwt-secret", "CHANGE-ME-jwt-secret":
+		return true
+	}
+	return false
 }
 
 // EncryptAESGCM encrypts plaintext with AES-256-GCM.
@@ -34,6 +59,21 @@ func EncryptAESGCM(plaintext string, key []byte) (string, error) {
 		return plaintext, nil
 	}
 
+	return EncryptNewSecret(plaintext, key)
+}
+
+// EncryptNewSecret accepts explicit user input, including literal strings starting
+// with EncPrefix. A prefixed value cannot be stored unambiguously without a key.
+func EncryptNewSecret(plaintext string, key []byte) (string, error) {
+	if plaintext == "" {
+		return "", nil
+	}
+	if key == nil {
+		if strings.HasPrefix(plaintext, EncPrefix) {
+			return "", ErrEncryptedDataMissingKey
+		}
+		return plaintext, nil
+	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", err

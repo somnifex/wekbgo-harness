@@ -11,7 +11,7 @@
       <p class="section-description">{{ skillText('description') }}</p>
     </div>
 
-    <!-- Lite has no sandbox settings page, so its script kill switch is cleared here. -->
+    <!-- Harness has no sandbox settings page, so its script kill switch is cleared here. -->
 
     <div v-if="loading" class="loading-container">
       <t-loading :text="$t('common.loading')" />

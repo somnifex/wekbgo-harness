@@ -34,7 +34,9 @@ func resolveQuestionGenerationModel(
 	id := ResolveProcessConfig(kb, overrides).QuestionGenerationConfig.ModelID
 	explicit := kb.QuestionGenerationConfig != nil && strings.TrimSpace(kb.QuestionGenerationConfig.ModelID) != ""
 	if overrides != nil && overrides.QuestionGenerationConfig != nil {
-		explicit = explicit || strings.TrimSpace(overrides.QuestionGenerationConfig.ModelID) != ""
+		if requested := overrides.QuestionGenerationConfig.ModelID; requested != nil {
+			explicit = strings.TrimSpace(*requested) != ""
+		}
 	}
 	if !explicit {
 		return id, nil

@@ -116,13 +116,17 @@ func TestResolveKeepsOneGenerationDuringReload(t *testing.T) {
 					t.Errorf("resolve: %v", err)
 					return
 				}
-				generation := resolved.Vendor.Headers["X-Generation"]
+				generation := resolved.Vendor.DeploymentHeaders["X-Generation"]
+				if generation == "" || resolved.Vendor.Headers["X-Generation"] != "" {
+					t.Error("deployment header missing or copied into fixed provider headers")
+					return
+				}
 				if resolved.BaseURL != "https://generation-"+generation+".example/v1" ||
 					fmt.Sprint(resolved.Spec.ContextWindow) != generation {
 					t.Errorf("mixed provider/catalog generation: %s, %s, %d",
 						generation, resolved.BaseURL, resolved.Spec.ContextWindow)
 				}
-				resolved.Vendor.Headers["X-Generation"] = "caller mutation"
+				resolved.Vendor.DeploymentHeaders["X-Generation"] = "caller mutation"
 			}
 		}()
 	}

@@ -117,3 +117,35 @@ test('a stale paged response landing after a filter reset is discarded', async (
   assert.equal(api.listFAQEntries.mock.callCount(), callCount)
   await resetPromise
 })
+
+test('completed imports use localized counts and distinguish failures, merges and empty inputs', t => {
+  const { vm } = setup(t)
+  vm.importResult = { total_entries: 50, success_count: 0, failed_count: 50, message: '服务端提示' }
+  assert.equal(vm.recentOutcome.level, 'error')
+  assert.match(vm.importResultSummary, /faqManager.import.success 0/)
+  assert.doesNotMatch(vm.importResultSummary, /服务端提示/)
+  assert.equal(vm.importOutcome({ total: 3, merged_count: 3 }).level, 'success')
+  assert.equal(vm.importOutcome({ total: 3, success_count: 3, merged_count: 3 }).counts[1][1], 3)
+  assert.equal(vm.importOutcome({ total: 3, success_count: 2, failed_count: 1 }).level, 'warning')
+  assert.equal(vm.importOutcome({ total: 0 }).level, 'info')
+})
+
+test('failed pages stop filling a short viewport until the user retries', async t => {
+  const { vm, api, setHandler } = setup(t)
+  await flush()
+  vm.scrollContainer = { clientHeight: 400, scrollHeight: 400 }
+  setHandler(async () => { throw new Error('offline') })
+  await vm.loadEntries()
+  assert.equal(vm.loadFailed, true)
+  vm.checkAndLoadMore()
+  setHandler(async () => pageRes([entry('1', 'First')], 2))
+  await vm.loadEntries()
+  assert.equal(vm.loadFailed, false)
+  setHandler(async () => { throw new Error('offline') })
+  await vm.loadEntries(true)
+  const count = api.listFAQEntries.mock.callCount()
+  t.mock.timers.tick(420)
+  await flush()
+  assert.equal(api.listFAQEntries.mock.callCount(), count)
+  assert.equal(vm.entries.length, 1)
+})

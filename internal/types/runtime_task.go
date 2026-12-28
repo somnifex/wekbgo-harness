@@ -1,6 +1,7 @@
 package types
 
 import (
+	"context"
 	"errors"
 	"time"
 )
@@ -53,6 +54,8 @@ const (
 // Raw payloads and results are deliberately excluded because they may contain
 // document content, signed object URLs, or connector credentials.
 type RuntimeTaskInfo struct {
+	PayloadDigest [32]byte `json:"-"`
+	Attempt       int      `json:"-"`
 	// ErrorCategory is a heuristic summary; raw upstream errors are not sent to the assistant.
 	ErrorCategory  string              `json:"error_category,omitempty" extensions:"x-agent"`
 	ID             string              `json:"id" extensions:"x-agent"`
@@ -99,4 +102,22 @@ func (t RuntimeTaskInfo) Allows(action RuntimeTaskAction) bool {
 		}
 	}
 	return false
+}
+
+// DocumentTaskLimit protects work submitted by a newer parse.
+type DocumentTaskLimit struct {
+	KnowledgeBaseID string
+	Before          int
+}
+type selectedRuntimeTaskKey struct{}
+
+func WithSelectedRuntimeTask(ctx context.Context, task RuntimeTaskInfo) context.Context {
+	return context.WithValue(ctx, selectedRuntimeTaskKey{}, task)
+}
+func SelectedRuntimeTask(ctx context.Context) (RuntimeTaskInfo, bool) {
+	t, ok := ctx.Value(selectedRuntimeTaskKey{}).(RuntimeTaskInfo)
+	return t, ok
+}
+func (t RuntimeTaskInfo) SameTask(other *RuntimeTaskInfo) bool {
+	return other != nil && t.Queue == other.Queue && t.ID == other.ID && t.Type == other.Type && t.KnowledgeID == other.KnowledgeID && t.KnowledgeBaseID == other.KnowledgeBaseID && t.Attempt == other.Attempt && t.PayloadDigest == other.PayloadDigest
 }

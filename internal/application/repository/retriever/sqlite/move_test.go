@@ -57,6 +57,10 @@ func TestMoveIndicesPreservesVectorsAndExactScopeAcrossRetry(t *testing.T) {
 			require.Equal(t, "old-tag", row.TagID)
 		}
 	}
+	// Reflect the business transaction moving the document before the next search.
+	require.NoError(t, repo.db.Exec(`INSERT INTO knowledge_bases(id) VALUES ('target');
+		UPDATE knowledges SET knowledge_base_id='target' WHERE id='doc' AND knowledge_base_id='source';
+		UPDATE chunks SET knowledge_base_id='target' WHERE knowledge_id='doc' AND knowledge_base_id='source'`).Error)
 	results, err := repo.vectorRetrieve(
 		ctx,
 		types.RetrieveParams{

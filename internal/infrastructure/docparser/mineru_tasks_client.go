@@ -69,6 +69,11 @@ func (c *minerUTasksClient) ParseWithLayout(
 		payload["ocr_mode"] = opts.OCRMode
 	}
 	var task minerUTask
+	if c.beforeSubmit != nil {
+		if err := c.beforeSubmit(); err != nil {
+			return "", nil, nil, err
+		}
+	}
 	// A create request is never retried: its outcome may be unknown on failure.
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/tasks", payload, &task); err != nil {
 		return "", nil, nil, fmt.Errorf("create parse task: %w", err)
@@ -108,6 +113,11 @@ func (c *minerUTasksClient) ParseWithLayout(
 		if file.Error != nil {
 			return "", nil, nil, fmt.Errorf("parse task %s file %s: %w", taskID, fileID, file.Error)
 		}
+		switch task.Status {
+		case "waiting-file", "pending", "queued", "running", "completed":
+		default:
+			return "", nil, nil, fmt.Errorf("parse task %s: unexpected task status %q", taskID, task.Status)
+		}
 		if terminal && file.Status != "completed" {
 			return "", nil, nil, fmt.Errorf("parse task %s ended %s", taskID, task.Status)
 		}
@@ -117,7 +127,7 @@ func (c *minerUTasksClient) ParseWithLayout(
 		case "completed":
 			// Creation receipts omit result URLs even for cache hits. Always
 			// query a fresh snapshot before attempting the download.
-			if queried {
+			if queried && task.Status == "completed" {
 				if file.ResultURL == "" {
 					return "", nil, nil, fmt.Errorf("parse task %s completed without result_url", taskID)
 				}

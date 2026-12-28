@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { HardDrive } from 'lucide-vue-next'
 import { getDatasourceIconUrl, datasourceIconMap } from './datasourceIcons'
 import { useConnectorLabel } from '@/composables/useConnectorLabel'
 
@@ -43,8 +44,9 @@ function fallbackText(type: string) {
     :class="`ds-type-icon--${variant}`"
     :style="variant === 'inline' ? { width: `${size}px`, height: `${size}px` } : undefined"
   >
+    <HardDrive v-if="type === 'wecom_drive'" :size="size" :aria-label="connectorLabel(type)" />
     <img
-      v-if="iconMap[type]"
+      v-else-if="iconMap[type]"
       :src="iconMap[type]"
       :alt="connectorLabel(type)"
       class="ds-type-icon__img"

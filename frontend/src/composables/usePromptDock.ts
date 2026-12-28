@@ -24,7 +24,7 @@ export function promptSubmission(pendingId: string): Record<string, unknown> | u
 
 function isDockable(e: PromptEvent): boolean {
   if (!DOCKED_TYPES.has(String(e?.type || '')) || e.resolved || !e.pending_id) return false
-  // Lite host commands use the composer card, which shows the command and grant.
+  // Harness host commands use the composer card, which shows the command and grant.
   if (e.type === 'tool_approval_required' && isHostApprovalEvent(e)) return false
   if (e.type === 'agent_prompt_required' && e.kind !== 'ask_user' && e.kind !== 'secure_form') return false
   if (submissions.has(e.pending_id)) return false

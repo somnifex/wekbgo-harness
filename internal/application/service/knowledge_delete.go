@@ -272,9 +272,11 @@ func (s *knowledgeService) cleanupWikiReferences(
 
 	// Persist the retract page set before removing source refs. Otherwise an
 	// enqueue failure would leave the retry unable to rediscover those pages.
+	pageIDs := map[string]string{}
 	var pageSlugs, folderIDs []string
 	for _, page := range pages {
 		if page.PageType != types.WikiPageTypeIndex {
+			pageIDs[page.Slug] = page.ID
 			pageSlugs = append(pageSlugs, page.Slug)
 			folderIDs = append(folderIDs, page.FolderID)
 		}
@@ -283,7 +285,7 @@ func (s *knowledgeService) cleanupWikiReferences(
 	if err := enqueueWikiRetract(ctx, s.task, s.taskPendingRepo, WikiRetractPayload{
 		KnowledgeBaseID: kbID, KnowledgeID: knowledgeID,
 		DocTitle: docTitle, DocSummary: docSummary, Language: lang,
-		PageSlugs: pageSlugs, FolderIDs: uniqueWikiFolderIDs(folderIDs),
+		PageIDs: pageIDs, PageSlugs: pageSlugs, FolderIDs: uniqueWikiFolderIDs(folderIDs),
 	}); err != nil {
 		return errors.Join(cleanupErr, err)
 	}
@@ -296,8 +298,9 @@ func (s *knowledgeService) cleanupWikiReferences(
 
 		remaining := removeSourceRef(page.SourceRefs, knowledgeID)
 
-		if len(remaining) == 0 {
-			if err := s.wikiService.DeletePage(ctx, kbID, page.Slug); err != nil {
+		writeCtx := types.WithWikiPageWriteSnapshot(ctx, page)
+		if len(remaining) == 0 && page.LastEditSource != types.WikiEditSourceUser && page.LastEditSource != types.WikiEditSourceRevert {
+			if err := s.wikiService.DeletePage(writeCtx, kbID, page.Slug); err != nil {
 				logger.Warnf(ctx, "wiki cleanup: failed to delete page %s: %v", page.Slug, err)
 				cleanupErr = errors.Join(cleanupErr, err)
 			} else {
@@ -306,7 +309,10 @@ func (s *knowledgeService) cleanupWikiReferences(
 		} else {
 			page.SourceRefs = remaining
 			page.ChunkRefs = removeChunkRefs(page.ChunkRefs, sourceChunkRefs)
-			if err := s.wikiService.UpdatePageMeta(ctx, page); err != nil {
+			if page.ContributionVersion > 0 {
+				writeCtx = wikiRemoveContribution(writeCtx, knowledgeID)
+			}
+			if err := s.wikiService.UpdatePageMeta(writeCtx, page); err != nil {
 				logger.Warnf(ctx, "wiki cleanup: failed to update source refs for page %s: %v", page.Slug, err)
 				cleanupErr = errors.Join(cleanupErr, err)
 			}
@@ -483,32 +489,32 @@ func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, sin
 	// Mark all as deleting first to prevent async task conflicts.
 	// Remember which entries still had queued / in-flight downstream tasks
 	// so we can dequeue them in one pass after marking.
-	var inFlightIDs []string
-	for _, knowledge := range knowledgeList {
-		prev := knowledge.ParseStatus
-		before := *knowledge
-		knowledge.ParseStatus = types.ParseStatusDeleting
+	limits := make(map[string]types.DocumentTaskLimit)
+	seen := make(map[string]bool)
+	var markErr error
+	for _, k := range knowledgeList {
+		if seen[k.ID] {
+			continue
+		}
+		seen[k.ID] = true
+		attempt := 0
 		if !plan.rowsDeleted {
-			if err := s.repo.UpdateKnowledgeForTransfer(ctx, &before, knowledge); err != nil {
-				logger.GetLogger(ctx).WithField("error", err).WithField("knowledge_id", knowledge.ID).
-					Errorf("DeleteKnowledgeList failed to mark as deleting")
-				return err
+			attempt, markErr = s.stopDocument(ctx, k, map[string]any{"parse_status": types.ParseStatusDeleting})
+			if markErr != nil {
+				break
 			}
+		} else {
+			attempt = s.tracker().LatestAttempt(ctx, k.ID)
 		}
-		if prev == types.ParseStatusPending || prev == types.ParseStatusProcessing {
-			inFlightIDs = append(inFlightIDs, knowledge.ID)
+		if isInFlightParseStatus(k.ParseStatus) {
+			limits[k.ID] = types.DocumentTaskLimit{KnowledgeBaseID: k.KnowledgeBaseID, Before: attempt + 1}
 		}
+		k.ParseStatus = types.ParseStatusDeleting
 	}
-	logger.Infof(ctx, "Marked %d knowledge entries as deleting", len(knowledgeList))
-
-	// Best-effort dequeue of downstream tasks for in-flight entries.
-	// Workers also check deletion state; this avoids waking them unnecessarily.
-	// The loop is per-knowledge because
-	// the inspector only filters by knowledge_id, not by ID set.
-	for _, kid := range inFlightIDs {
-		s.dequeueKnowledgeTasks(ctx, kid)
+	s.dequeueBefore(context.WithoutCancel(ctx), limits)
+	if markErr != nil {
+		return markErr
 	}
-
 	chunkImageInfos := plan.imageInfo
 	knowledgeToKB := make(map[string]string)
 	for _, k := range knowledgeList {
@@ -727,10 +733,6 @@ func (s *knowledgeService) cleanupKnowledgeResources(ctx context.Context, knowle
 	if err != nil {
 		return fmt.Errorf("resolve cleanup knowledge base: %w", err)
 	}
-	fileSvc, err := s.resolveFileService(ctx, kb)
-	if err != nil {
-		return err
-	}
 	if knowledge.EmbeddingModelID != "" {
 		retrieveEngine, err := retriever.CreateRetrieveEngineForKB(
 			ctx, s.retrieveEngine, s.ownership, kb.VectorStoreID)
@@ -771,19 +773,12 @@ func (s *knowledgeService) cleanupKnowledgeResources(ctx context.Context, knowle
 	// actually remove a knowledge entry do union -- see mergeKnowledgeReleaseURLs.
 	imageURLs := collectImageURLs(ctx, imageInfoStrs)
 
-	if err := s.chunkRepo.DeleteChunksByKnowledgeID(ctx, knowledge.ID); err != nil {
+	if err := s.removeManualChunks(ctx, kb, knowledge.ID, imageURLs); err != nil {
 		logger.GetLogger(ctx).WithField("error", err).Error("Failed to delete manual knowledge chunks")
 		cleanupErr = errors.Join(cleanupErr, err)
+	} else if len(imageURLs) > 0 && s.db != nil {
+		s.retryRetiredFiles(ctx, knowledge.ID)
 	}
-
-	// Delete extracted images after chunks are deleted. The claims released
-	// here are re-taken by triggerManualProcessing, which always runs after
-	// this cleanup and re-binds whatever the new body still references.
-	imageURLs, err = s.unarchivedImages(ctx, knowledge.ID, imageURLs)
-	if err != nil {
-		return err
-	}
-	deleteExtractedImages(ctx, fileSvc, knowledgeResourceOwners(s.resourceCatalog, knowledge.ID), imageURLs)
 
 	namespace := types.NameSpace{KnowledgeBase: knowledge.KnowledgeBaseID, Knowledge: knowledge.ID}
 	if err := s.graphEngine.DelGraph(ctx, []types.NameSpace{namespace}); err != nil {

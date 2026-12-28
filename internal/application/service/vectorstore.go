@@ -7,6 +7,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/somnifex/wekbgo/internal/application/service/retriever"
 	"github.com/somnifex/wekbgo/internal/errors"
 	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/types"
@@ -217,7 +218,14 @@ func (s *vectorStoreService) isPostgres(db *gorm.DB) bool {
 func (s *vectorStoreService) SaveDetectedVersion(ctx context.Context, store *types.VectorStore, version string) error {
 	updated := *store
 	updated.ConnectionConfig.Version = version
-	return s.repo.UpdateConnectionConfig(ctx, &updated)
+	if err := s.repo.UpdateConnectionConfig(ctx, &updated); err != nil {
+		return err
+	}
+	if store.EngineType == types.ElasticsearchRetrieverEngineType && store.ConnectionConfig.Version != version {
+		s.unregisterSafely(ctx, store.ID)
+		s.registerInRegistry(ctx, &updated)
+	}
+	return nil
 }
 
 func (s *vectorStoreService) EnvDefaultStoreView(_ context.Context) types.StoreDisplay {
@@ -235,21 +243,11 @@ func (s *vectorStoreService) ResolveStoreView(
 		return types.UnavailableStoreDisplay(), err
 	}
 	if store != nil {
-		return types.StoreDisplay{
-			Name:       store.Name,
-			Source:     types.StoreSourceUser,
-			EngineType: string(store.EngineType),
-			Status:     "available",
-		}, nil
+		return s.storeDisplay(store, types.StoreSourceUser), nil
 	}
 	for _, env := range s.envStores {
 		if env.ID == storeID {
-			return types.StoreDisplay{
-				Name:       env.Name,
-				Source:     types.StoreSourceEnv,
-				EngineType: string(env.EngineType),
-				Status:     "available",
-			}, nil
+			return s.storeDisplay(&env, types.StoreSourceEnv), nil
 		}
 	}
 	logger.WarnWithFields(ctx, logger.Fields{
@@ -284,12 +282,7 @@ func (s *vectorStoreService) BatchResolveStoreView(
 		}
 		for _, st := range dbStores {
 			if requested[st.ID] {
-				out[st.ID] = types.StoreDisplay{
-					Name:       st.Name,
-					Source:     types.StoreSourceUser,
-					EngineType: string(st.EngineType),
-					Status:     "available",
-				}
+				out[st.ID] = s.storeDisplay(st, types.StoreSourceUser)
 			}
 		}
 		for _, env := range s.envStores {
@@ -297,12 +290,7 @@ func (s *vectorStoreService) BatchResolveStoreView(
 				continue
 			}
 			if requested[env.ID] {
-				out[env.ID] = types.StoreDisplay{
-					Name:       env.Name,
-					Source:     types.StoreSourceEnv,
-					EngineType: string(env.EngineType),
-					Status:     "available",
-				}
+				out[env.ID] = s.storeDisplay(&env, types.StoreSourceEnv)
 			}
 		}
 	}
@@ -328,10 +316,25 @@ func (s *vectorStoreService) BatchResolveStoreView(
 // branching on Source.
 func (s *vectorStoreService) defaultStoreDisplay() types.StoreDisplay {
 	d := types.DefaultStoreDisplay()
-	if len(s.envStores) > 0 {
-		d.EngineType = string(s.envStores[0].EngineType)
+	for _, store := range s.envStores {
+		if s.storeDisplay(&store, types.StoreSourceEnv).Status == "available" {
+			d.EngineType = string(store.EngineType)
+			return d
+		}
 	}
+	d.Status = "unavailable"
 	return d
+}
+
+func (s *vectorStoreService) storeDisplay(store *types.VectorStore, source string) types.StoreDisplay {
+	view := types.StoreDisplay{Name: store.Name, Source: source, EngineType: string(store.EngineType), Status: "available"}
+	if registry, ok := s.storeRegistry.(interfaces.RetrieveEngineRegistry); ok {
+		caps := retriever.StoreCapabilities(registry, store)
+		if !caps.Vector && !caps.Keyword {
+			view.Status = "unavailable"
+		}
+	}
+	return view
 }
 
 // registerInRegistry creates an engine service and registers it in the registry.
@@ -348,6 +351,12 @@ func (s *vectorStoreService) registerInRegistry(ctx context.Context, store *type
 	factoryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
+	if registry, ok := s.storeRegistry.(interfaces.RetrieveEngineRegistry); ok {
+		if _, err := registry.GetOrLoadByStoreID(factoryCtx, store.ID); err != nil {
+			logger.Warnf(ctx, "Could not load retrieval instance %s: %v", store.ID, err)
+		}
+		return
+	}
 	svc, err := s.factory(factoryCtx, *store)
 	if err != nil {
 		logger.Warnf(ctx, "Failed to create engine for store %s, will be available after restart: %v", store.ID, err)
@@ -368,6 +377,9 @@ func validateConnectionConfig(engineType types.RetrieverEngineType, config types
 			return errors.NewValidationError("addr or use_default_connection is required for postgres")
 		}
 	case types.QdrantRetrieverEngineType:
+		if config.Port < 0 || config.Port > 65535 {
+			return errors.NewValidationError("use the Qdrant gRPC port (default 6334)")
+		}
 		if config.Host == "" {
 			return errors.NewValidationError("host is required for qdrant")
 		}

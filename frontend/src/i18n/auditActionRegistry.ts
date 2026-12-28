@@ -21,6 +21,7 @@ export const SYSTEM_GLOBAL_AUDIT_ACTIONS = [
   'account.close',
   'rbac.access_denied',
   'system.setting_changed',
+  'system.docreader_reconnect',
   'system.admin_promoted',
   'system.api_key_created',
   'system.api_key_revoked',

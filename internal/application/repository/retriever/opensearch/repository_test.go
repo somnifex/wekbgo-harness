@@ -79,7 +79,17 @@ func TestNewTestClient_IsolatesTransportFromOtherServers(t *testing.T) {
 // caller supplies the http handler that simulates the cluster.
 func newTestRepo(t *testing.T, handler http.HandlerFunc) (*Repository, *httptest.Server) {
 	t.Helper()
-	ts := httptest.NewServer(handler)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/_mapping") {
+			var dim int
+			if _, err := fmt.Sscanf(r.URL.Path, "/wekbgo_test_%d/_mapping", &dim); err == nil {
+				body, _ := buildIndexMapping(internalCfg{knnEngine: "lucene", hnswM: 16, hnswEFConstruction: 100}, dim)
+				fmt.Fprintf(w, "{\"custom_v1\":%s}", body)
+				return
+			}
+		}
+		handler(w, r)
+	}))
 	client := newTestClient(t, ts.URL)
 	repo := &Repository{
 		client:    client,
@@ -91,8 +101,6 @@ func newTestRepo(t *testing.T, handler http.HandlerFunc) (*Repository, *httptest
 			hnswEFConstruction: 100,
 			efSearch:           100,
 		},
-		once:    make(map[int]*sync.Once),
-		initErr: make(map[int]error),
 	}
 	return repo, ts
 }
@@ -900,10 +908,7 @@ func TestProbeKNNPlugin_EmptyResponse(t *testing.T) {
 
 func TestEnsureReady_ZeroDim_Rejected(t *testing.T) {
 	t.Parallel()
-	r := &Repository{
-		once:    make(map[int]*sync.Once),
-		initErr: make(map[int]error),
-	}
+	r := &Repository{}
 	err := r.ensureReady(context.Background(), 0)
 	if !errors.Is(err, ErrDimensionMismatch) {
 		t.Errorf("dim=0: want ErrDimensionMismatch, got %v", err)
@@ -912,10 +917,7 @@ func TestEnsureReady_ZeroDim_Rejected(t *testing.T) {
 
 func TestEnsureReady_DimAboveLimit_Rejected(t *testing.T) {
 	t.Parallel()
-	r := &Repository{
-		once:    make(map[int]*sync.Once),
-		initErr: make(map[int]error),
-	}
+	r := &Repository{}
 	err := r.ensureReady(context.Background(), 16001)
 	if !errors.Is(err, ErrDimensionMismatch) {
 		t.Errorf("dim>16000: want ErrDimensionMismatch, got %v", err)
@@ -924,10 +926,7 @@ func TestEnsureReady_DimAboveLimit_Rejected(t *testing.T) {
 
 func TestEnsureReady_NilCtx_Rejected(t *testing.T) {
 	t.Parallel()
-	r := &Repository{
-		once:    make(map[int]*sync.Once),
-		initErr: make(map[int]error),
-	}
+	r := &Repository{}
 	err := r.ensureReady(nil, 768) //nolint:staticcheck — explicit nil ctx test
 	if err == nil || !strings.Contains(err.Error(), "non-nil ctx") {
 		t.Errorf("nil ctx: want error about non-nil ctx, got %v", err)
@@ -979,8 +978,6 @@ func TestEnsureReady_ConcurrentCallers_SingleCreate(t *testing.T) {
 		client:    newTestClient(t, ts.URL),
 		baseIndex: "wekbgo_test",
 		cfg:       internalCfg{shards: 1, replicas: 0, knnEngine: "lucene", hnswM: 16, hnswEFConstruction: 100, efSearch: 100},
-		once:      make(map[int]*sync.Once),
-		initErr:   make(map[int]error),
 	}
 
 	var wg sync.WaitGroup
@@ -1008,8 +1005,6 @@ func TestEnsureReady_PerDimensionIsolation(t *testing.T) {
 		client:    newTestClient(t, ts.URL),
 		baseIndex: "wekbgo_test",
 		cfg:       internalCfg{shards: 1, replicas: 0, knnEngine: "lucene", hnswM: 16, hnswEFConstruction: 100, efSearch: 100},
-		once:      make(map[int]*sync.Once),
-		initErr:   make(map[int]error),
 	}
 
 	for _, dim := range []int{768, 1024, 1536} {
@@ -1060,12 +1055,12 @@ func TestEnsureReady_TransientError_NotCached(t *testing.T) {
 		client:    newTestClient(t, ts.URL),
 		baseIndex: "wekbgo_test",
 		cfg:       internalCfg{shards: 1, replicas: 0, knnEngine: "lucene", hnswM: 16, hnswEFConstruction: 100, efSearch: 100},
-		once:      make(map[int]*sync.Once),
-		initErr:   make(map[int]error),
 	}
 
 	// First call fails with transient 5xx.
-	_ = repo.ensureReady(context.Background(), 768)
+	if err := repo.ensureReady(context.Background(), 768); err == nil {
+		t.Fatal("expected transient failure")
+	}
 	first := h.indexPutsAttempted.Load()
 
 	// Second call MUST retry — transient errors are not persisted.
@@ -1190,10 +1185,7 @@ func TestStub_SwapToVersion_ReturnsFeatureNotEnabled(t *testing.T) {
 
 func TestDeleteByChunkIDList_OverCap_ReturnsErrBatchTooLarge(t *testing.T) {
 	t.Parallel()
-	r := &Repository{
-		once:    make(map[int]*sync.Once),
-		initErr: make(map[int]error),
-	}
+	r := &Repository{}
 	ids := make([]string, 1001)
 	for i := range ids {
 		ids[i] = fmt.Sprintf("c%d", i)
@@ -1206,10 +1198,7 @@ func TestDeleteByChunkIDList_OverCap_ReturnsErrBatchTooLarge(t *testing.T) {
 
 func TestDeleteByChunkIDList_Empty_NoOp(t *testing.T) {
 	t.Parallel()
-	r := &Repository{
-		once:    make(map[int]*sync.Once),
-		initErr: make(map[int]error),
-	}
+	r := &Repository{}
 	if err := r.DeleteByChunkIDList(context.Background(), nil, 768, ""); err != nil {
 		t.Errorf("empty list: want nil, got %v", err)
 	}
@@ -1221,10 +1210,7 @@ func TestDeleteByChunkIDList_Empty_NoOp(t *testing.T) {
 
 func TestBatchSave_OverDocCountCap_ReturnsErrBatchTooLarge(t *testing.T) {
 	t.Parallel()
-	r := &Repository{
-		once:    make(map[int]*sync.Once),
-		initErr: make(map[int]error),
-	}
+	r := &Repository{}
 	infos := make([]*types.IndexInfo, 1001)
 	embMap := make(map[string][]float32, 1001)
 	for i := range infos {
@@ -1245,10 +1231,7 @@ func TestBatchSave_OverDocCountCap_ReturnsErrBatchTooLarge(t *testing.T) {
 
 func TestBatchSave_EmptyList_NoOp(t *testing.T) {
 	t.Parallel()
-	r := &Repository{
-		once:    make(map[int]*sync.Once),
-		initErr: make(map[int]error),
-	}
+	r := &Repository{}
 	if err := r.BatchSave(context.Background(), nil, nil); err != nil {
 		t.Errorf("empty infos: want nil, got %v", err)
 	}

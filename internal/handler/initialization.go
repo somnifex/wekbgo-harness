@@ -1,10 +1,15 @@
 package handler
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"math/rand"
 	"net/http"
@@ -153,7 +158,7 @@ type InitializationRequest struct {
 	} `json:"multimodal"`
 
 	DocumentSplitting struct {
-		ChunkSize    int      `json:"chunkSize" binding:"required,min=100,max=10000"`
+		ChunkSize    int      `json:"chunkSize" binding:"omitempty,min=100,max=10000"`
 		ChunkOverlap int      `json:"chunkOverlap" binding:"min=0"`
 		Separators   []string `json:"separators" binding:"required,min=1"`
 	} `json:"documentSplitting" binding:"required"`
@@ -220,6 +225,12 @@ func (h *InitializationHandler) UpdateKBConfig(c *gin.Context) {
 		return
 	}
 
+	if size := req.DocumentSplitting.ChunkSize; size != nil {
+		if err := service.ValidateChunkSize(*size); err != nil {
+			_ = c.Error(err)
+			return
+		}
+	}
 	questionModelID, err := h.resolveQuestionGenerationModel(
 		ctx, req.QuestionGeneration.ModelID, kb.QuestionGenerationConfig,
 	)
@@ -944,7 +955,7 @@ func (h *InitializationHandler) loadTestModel(c *gin.Context, req ModelTestReque
 // @x-api-key {"scope":"platform","anyOf":["manage_models"]}
 // @Router       /initialization/remote/check [post]
 func (h *InitializationHandler) CheckRemoteModel(c *gin.Context) {
-	ctx := c.Request.Context()
+	ctx := probeContext(c.Request.Context(), h.modelService)
 
 	logger.Info(ctx, "Checking remote model connection")
 
@@ -962,7 +973,13 @@ func (h *InitializationHandler) CheckRemoteModel(c *gin.Context) {
 	if model == nil {
 		return
 	}
-	available, message := h.checkChatModelConnection(ctx, model)
+	var available bool
+	var message string
+	if req.Vision {
+		available, message = checkVisionConnection(ctx, model)
+	} else {
+		available, message = h.checkChatModelConnection(ctx, model)
+	}
 
 	logger.Infof(ctx, "Remote model check completed, available: %v, message: %s", available, message)
 
@@ -989,7 +1006,7 @@ func (h *InitializationHandler) CheckRemoteModel(c *gin.Context) {
 // @x-api-key {"scope":"platform","anyOf":["manage_models"]}
 // @Router       /initialization/embedding/test [post]
 func (h *InitializationHandler) TestEmbeddingModel(c *gin.Context) {
-	ctx := c.Request.Context()
+	ctx := probeContext(c.Request.Context(), h.modelService)
 
 	logger.Info(ctx, "Testing embedding model connectivity and functionality")
 
@@ -1150,7 +1167,7 @@ func (h *InitializationHandler) checkRerankModelConnection(
 // @x-api-key {"scope":"platform","anyOf":["manage_models"]}
 // @Router       /initialization/rerank/check [post]
 func (h *InitializationHandler) CheckRerankModel(c *gin.Context) {
-	ctx := c.Request.Context()
+	ctx := probeContext(c.Request.Context(), h.modelService)
 
 	logger.Info(ctx, "Checking rerank model connection and functionality")
 
@@ -1191,7 +1208,7 @@ func (h *InitializationHandler) CheckRerankModel(c *gin.Context) {
 // @x-api-key {"scope":"platform","anyOf":["manage_models"]}
 // @Router       /initialization/asr/check [post]
 func (h *InitializationHandler) CheckASRModel(c *gin.Context) {
-	ctx := c.Request.Context()
+	ctx := probeContext(c.Request.Context(), h.modelService)
 
 	logger.Info(ctx, "Checking ASR model connection")
 
@@ -1304,7 +1321,7 @@ type testMultimodalForm struct {
 // @x-api-key {"scope":"platform","anyOf":["manage_models"]}
 // @Router       /initialization/multimodal/test [post]
 func (h *InitializationHandler) TestMultimodalFunction(c *gin.Context) {
-	ctx := c.Request.Context()
+	ctx := probeContext(c.Request.Context(), h.modelService)
 
 	logger.Info(ctx, "Testing multimodal functionality")
 
@@ -1709,4 +1726,55 @@ func RandomSelect(strs []string, n int) []string {
 		n = len(strs)
 	}
 	return result[:n]
+}
+
+func checkVisionConnection(ctx context.Context, model *types.Model) (bool, string) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	cfg := chat.ConfigFromModel(model)
+	cfg.ModelType = types.ModelTypeVLLM
+	instance, err := chat.NewChat(cfg)
+	if err != nil {
+		return false, classifyConnectionError(err)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 64, 64))
+	for i := range img.Rect.Dx() {
+		for j := range img.Rect.Dy() {
+			img.SetRGBA(i, j, color.RGBA{R: 255, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err = png.Encode(&buf, img); err != nil {
+		return false, "生成测试图失败"
+	}
+	uri := "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+	messages := []chat.Message{{Role: "user", MultiContent: []chat.MessageContentPart{{Type: "text", Text: "What color is this image? Reply with just the color."}, {Type: "image_url", ImageURL: &chat.ImageURL{URL: uri}}}}}
+	thinking := false
+	result, err := instance.Chat(ctx, messages, &chat.ChatOptions{MaxTokens: 128, Thinking: &thinking, RequireImage: true})
+	if err != nil {
+		return false, classifyConnectionError(err)
+	}
+	if ctx.Err() != nil || !validVisionProbe(result) {
+		return false, "模型未返回完整内容"
+	}
+	return true, "连接正常，模型可用"
+}
+func validVisionProbe(result *types.ChatResponse) bool {
+	if result == nil {
+		return false
+	}
+	switch strings.ToLower(result.FinishReason) {
+	case "stop", "end_turn", "completed", "end", "finish":
+	default:
+		return false
+	}
+	content := strings.TrimSpace(result.Content)
+	for strings.HasPrefix(content, "<think>") {
+		_, tail, ok := strings.Cut(content, "</think>")
+		if !ok {
+			return false
+		}
+		content = strings.TrimSpace(tail)
+	}
+	return content != ""
 }

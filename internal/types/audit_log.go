@@ -65,9 +65,10 @@ const (
 	// session revocation, but never contain the old or new password.
 	AuditActionSystemUserPasswordReset AuditAction = "system.user_password_reset"
 
-	AuditActionSystemUserCreated   AuditAction = "system.user_created"
-	AuditActionSystemAPIKeyCreated AuditAction = "system.api_key_created"
-	AuditActionSystemAPIKeyRevoked AuditAction = "system.api_key_revoked"
+	AuditActionSystemUserCreated        AuditAction = "system.user_created"
+	AuditActionSystemAPIKeyCreated      AuditAction = "system.api_key_created"
+	AuditActionSystemAPIKeyRevoked      AuditAction = "system.api_key_revoked"
+	AuditActionSystemDocReaderReconnect AuditAction = "system.docreader_reconnect"
 
 	// Runtime queue mutations are privileged SystemAdmin actions. Retrying an
 	// archived task can repeat its original side effects; deleting one removes
@@ -122,25 +123,25 @@ const (
 	AuditActionFAQImportFailed    AuditAction = "faq.import_failed"
 
 	// Unified IAM, role, KB grant and service account audit actions.
-	AuditActionIAMRoleCreated          AuditAction = "iam.role_created"
-	AuditActionIAMRoleUpdated          AuditAction = "iam.role_updated"
-	AuditActionIAMRoleDeleted          AuditAction = "iam.role_deleted"
-	AuditActionIAMRoleStatusChanged    AuditAction = "iam.role_status_changed"
-	AuditActionIAMRolePermissionsSet   AuditAction = "iam.role_permissions_updated"
-	AuditActionIAMRoleScopesSet        AuditAction = "iam.role_scopes_updated"
-	AuditActionIAMUserRoleGranted      AuditAction = "iam.user_role_granted"
-	AuditActionIAMUserRoleRevoked      AuditAction = "iam.user_role_revoked"
-	AuditActionIAMKBOwnerAdded         AuditAction = "iam.kb_owner_added"
-	AuditActionIAMKBOwnerRemoved       AuditAction = "iam.kb_owner_removed"
-	AuditActionIAMKBRoleGrantUpserted  AuditAction = "iam.kb_role_grant_upserted"
-	AuditActionIAMKBRoleGrantRevoked   AuditAction = "iam.kb_role_grant_revoked"
-	AuditActionIAMKBUserGrantUpserted  AuditAction = "iam.kb_user_grant_upserted"
-	AuditActionIAMKBUserGrantRevoked   AuditAction = "iam.kb_user_grant_revoked"
-	AuditActionServiceAccountCreated   AuditAction = "system.service_account_created"
-	AuditActionServiceAccountUpdated   AuditAction = "system.service_account_updated"
-	AuditActionServiceAccountDeleted   AuditAction = "system.service_account_deleted"
-	AuditActionServiceAccountRoleSet   AuditAction = "system.service_account_role_updated"
-	AuditActionServiceAccountKeyIssued AuditAction = "system.service_account_key_issued"
+	AuditActionIAMRoleCreated           AuditAction = "iam.role_created"
+	AuditActionIAMRoleUpdated           AuditAction = "iam.role_updated"
+	AuditActionIAMRoleDeleted           AuditAction = "iam.role_deleted"
+	AuditActionIAMRoleStatusChanged     AuditAction = "iam.role_status_changed"
+	AuditActionIAMRolePermissionsSet    AuditAction = "iam.role_permissions_updated"
+	AuditActionIAMRoleScopesSet         AuditAction = "iam.role_scopes_updated"
+	AuditActionIAMUserRoleGranted       AuditAction = "iam.user_role_granted"
+	AuditActionIAMUserRoleRevoked       AuditAction = "iam.user_role_revoked"
+	AuditActionIAMKBOwnerAdded          AuditAction = "iam.kb_owner_added"
+	AuditActionIAMKBOwnerRemoved        AuditAction = "iam.kb_owner_removed"
+	AuditActionIAMKBRoleGrantUpserted   AuditAction = "iam.kb_role_grant_upserted"
+	AuditActionIAMKBRoleGrantRevoked    AuditAction = "iam.kb_role_grant_revoked"
+	AuditActionIAMKBUserGrantUpserted   AuditAction = "iam.kb_user_grant_upserted"
+	AuditActionIAMKBUserGrantRevoked    AuditAction = "iam.kb_user_grant_revoked"
+	AuditActionServiceAccountCreated    AuditAction = "system.service_account_created"
+	AuditActionServiceAccountUpdated    AuditAction = "system.service_account_updated"
+	AuditActionServiceAccountDeleted    AuditAction = "system.service_account_deleted"
+	AuditActionServiceAccountRoleSet    AuditAction = "system.service_account_role_updated"
+	AuditActionServiceAccountKeyIssued  AuditAction = "system.service_account_key_issued"
 	AuditActionServiceAccountKeyRevoked AuditAction = "system.service_account_key_revoked"
 )
 

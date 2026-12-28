@@ -25,6 +25,9 @@ assert cipher.decrypt(nonce, encrypted, b'probe') == b'docreader startup probe'
 
 def runtime_environment():
     env = os.environ.copy()
+    # Windows uppercases keys when copying the process environment.
+    if os.name == "nt" and "OPENSSL_ARMCAP" in env:
+        env["OPENSSL_armcap"] = env.pop("OPENSSL_ARMCAP")
     if platform.machine().lower() not in {"arm64", "aarch64"} or "OPENSSL_armcap" in env:
         return env
     command = [sys.executable, "-c", PROBE]

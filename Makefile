@@ -16,13 +16,13 @@ help:
 	@echo "  docker-build-all      构建所有 Docker 镜像"
 
 build:
-	go build -o $(BINARY_NAME) $(MAIN_PATH)
+	go build -tags sqlite_fts5 -o $(BINARY_NAME) $(MAIN_PATH)
 
 run: build
 	./$(BINARY_NAME)
 
 test:
-	go test ./...
+	go test -tags sqlite_fts5 ./...
 
 docs:
 	go tool swag init -g cmd/server/main.go \

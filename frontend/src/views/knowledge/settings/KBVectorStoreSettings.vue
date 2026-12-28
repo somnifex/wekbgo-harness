@@ -44,11 +44,17 @@
               :key="s.id"
               :value="s.id || ''"
               :label="s.name"
+              :disabled="!compatible(s)"
             >
               <span class="select-option">
                 <span>{{ s.name }}</span>
                 <t-tag theme="success" variant="light" size="small">
                   {{ s.engine_type }}
+                  <template v-if="s.available === false"> · {{ t('vectorStoreSettings.unavailable') }}</template>
+                  <template v-else-if="s.capabilities">
+                    <template v-if="s.capabilities.vector"> · {{ t('vectorStoreSettings.vector') }}</template>
+                    <template v-if="s.capabilities.keyword"> · {{ t('vectorStoreSettings.keyword') }}</template>
+                  </template>
                 </t-tag>
               </span>
             </t-option>
@@ -106,6 +112,8 @@ const props = defineProps<{
   mode: 'create' | 'edit'
   // create mode — current selection (empty string for env-default)
   vectorStoreId?: string
+  requireVector?: boolean
+  requireKeyword?: boolean
   // edit mode — bound store info already on the KB
   boundSource?: VectorStoreSource
   boundName?: string
@@ -115,6 +123,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'update:vectorStoreId', id: string): void
+  (e: 'capabilities', caps: {vector:boolean,keyword:boolean}): void
 }>()
 
 const { t } = useI18n()
@@ -136,10 +145,20 @@ const userStores = computed(() => allStores.value.filter((s) => s.source === 'us
 // KBs (e.g. "postgres"). When the env-store entry is missing or its
 // engine type is not populated, the tag is hidden entirely rather than
 // showing a placeholder.
-const envEngineType = computed(() => {
-  const envStore = allStores.value.find((s) => s.source === 'env')
-  return envStore?.engine_type || ''
+function compatible(store: VectorStoreEntity) {
+  const caps = store.capabilities
+  if (store.available === false) return false
+  return !caps || (!props.requireVector && !props.requireKeyword) || caps.vector || caps.keyword
+}
+watch([allStores,localVectorStoreId], ([stores,id]) => {
+  if (props.mode !== 'create') return
+  const selected = stores.filter(s => s.available !== false && (id ? s.id === id : s.source === 'env'))
+  if (!selected.length || selected.some(s => !s.capabilities)) return
+  emit('capabilities', {vector:selected.some(s=>s.capabilities?.vector), keyword:selected.some(s=>s.capabilities?.keyword)})
 })
+const envEngineType = computed(() => allStores.value
+  .filter(s => s.source === 'env' && s.available !== false)
+  .map(s => s.engine_type).join(' + '))
 
 watch(
   () => props.vectorStoreId,
@@ -151,7 +170,7 @@ watch(
 const handleChange = (val: string | undefined) => {
   // t-select's clear emits undefined; normalize to empty string so the
   // parent treats both as "use system default".
-  if (props.mode !== 'create' || (val && !userStores.value.some(s => s.id === val))) return
+  if (props.mode !== 'create' || (val && !userStores.value.some(s => s.id === val && compatible(s)))) return
   emit('update:vectorStoreId', val || '')
 }
 

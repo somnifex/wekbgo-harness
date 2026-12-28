@@ -168,3 +168,25 @@ test('a current detail error is still reported', async t => {
   assert.deepEqual(p.messages, ['manualEditor.error.fetchDetailFailed'])
   assert.equal(p.vm.contentLoading, false)
 })
+
+test('mixed line endings remain lossless until the first textarea edit', async t => {
+  const doc = detail('mixed')
+  const raw = '第一行\r\n🍋正文\r最后一行'
+  doc.data.metadata.content = raw
+  const p = setup(t, { getKnowledgeDetails: async () => doc })
+  await p.open('mixed')
+  const text = '第一行\n🍋正文\n最后一行'
+  assert.equal(p.vm.contentStats.lines, 3)
+  assert.equal(p.vm.selectionRange.start, text.length)
+  assert.equal(p.vm.isDirty(), false)
+  p.vm.form.title = 'Title only'
+  await p.vm.handleSave('draft')
+  assert.equal(p.writes[0].payload.content, raw)
+  await p.hide()
+  await p.open('mixed')
+  const offset = text.indexOf('正文')
+  p.vm.setSelectionRange(offset, offset + 2)
+  p.vm.wrapSelection('**', '**', '')
+  assert.equal(p.vm.form.content, text.replace('正文', '**正文**'))
+  assert.equal(p.vm.form.content.slice(p.vm.selectionRange.start, p.vm.selectionRange.end), '正文')
+})

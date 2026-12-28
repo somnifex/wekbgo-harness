@@ -81,6 +81,7 @@ func KnowledgeResponse(ctx context.Context, k *types.Knowledge) *types.Knowledge
 	p, _ := ctx.Value(policyKey{}).(*requestPolicy)
 	out := *k
 	out.FilePath = ""
+	out.Metadata = k.PublicMetadata()
 	if k.Type == "manual" {
 		canEdit := false
 		if p != nil {
@@ -89,7 +90,7 @@ func KnowledgeResponse(ctx context.Context, k *types.Knowledge) *types.Knowledge
 		}
 		if !canEdit {
 			var data map[string]json.RawMessage
-			if json.Unmarshal(k.Metadata, &data) == nil {
+			if json.Unmarshal(out.Metadata, &data) == nil {
 				delete(data, "content")
 				out.Metadata, _ = json.Marshal(data)
 			} else {

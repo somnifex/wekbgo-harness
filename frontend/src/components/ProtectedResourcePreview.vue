@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, shallowRef } from 'vue'
-import DocumentPreview from './document-preview.vue'
+import { defineAsyncComponent, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { RESOURCE_PREVIEW_EVENT, type LoadedProtectedFile } from '@/utils/protectedResource'
 
+const DocumentPreview = defineAsyncComponent(() => import('./document-preview.vue'))
 const file = shallowRef<LoadedProtectedFile | null>(null)
 const visible = ref(false)
 const version = ref(0)
@@ -10,18 +10,28 @@ function open(event: Event) {
   const detail = (event as CustomEvent<LoadedProtectedFile>).detail
   if (!detail || !(detail.blob instanceof Blob) || !detail.blobURL?.startsWith('blob:')) return
   event.preventDefault()
-  file.value = detail
+  // The source card owns its cached URL and may unmount before the drawer.
+  releasePreview()
+  file.value = { ...detail, blobURL: URL.createObjectURL(detail.blob) }
   version.value++
   visible.value = true
 }
 onMounted(() => window.addEventListener(RESOURCE_PREVIEW_EVENT, open))
-onUnmounted(() => window.removeEventListener(RESOURCE_PREVIEW_EVENT, open))
+function releasePreview() {
+  if (file.value) URL.revokeObjectURL(file.value.blobURL)
+  file.value = null
+}
+watch(visible, open => { if (!open) releasePreview() }, { flush: 'sync' })
+onUnmounted(() => {
+  window.removeEventListener(RESOURCE_PREVIEW_EVENT, open)
+  releasePreview()
+})
 </script>
 
 <template>
   <t-drawer v-model:visible="visible" :header="file?.fileName" size="70%"
     :z-index="2200" attach="body" :footer="false" destroy-on-close>
-    <template v-if="file">
+    <template v-if="visible && file">
       <a :href="file.blobURL" :download="file.fileName">{{ $t('agent.artifactDrawer.download') }}</a>
       <DocumentPreview :key="version" :source-blob="file.blob" :file-name="file.fileName"
         :file-type="file.blob.type" :active="visible" />

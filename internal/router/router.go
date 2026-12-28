@@ -20,6 +20,7 @@ import (
 	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/mcpserver"
 	"github.com/somnifex/wekbgo/internal/middleware"
+	"github.com/somnifex/wekbgo/internal/ratelimit"
 	"github.com/somnifex/wekbgo/internal/tracing/langfuse"
 	"github.com/somnifex/wekbgo/internal/types/interfaces"
 
@@ -65,6 +66,7 @@ type RouterParams struct {
 	MCPEndpointService           interfaces.MCPEndpointService
 	MCPServer                    *mcpserver.Server
 	RedisClient                  *redis.Client
+	ClosureLimiter               *ratelimit.Limiter
 	DataSourceHandler            *handler.DataSourceHandler
 	DataSourceCredentialsHandler *handler.DataSourceCredentialsHandler
 	WikiPageHandler              *handler.WikiPageHandler
@@ -145,7 +147,7 @@ func NewRouter(params RouterParams) *gin.Engine {
 
 		v1.Use(rbacGuards.apiKeyAuthorizer.Middleware())
 
-		RegisterAuthRoutes(v1, params.AuthHandler, rbacGuards)
+		RegisterAuthRoutes(v1, params.AuthHandler, rbacGuards, params.ClosureLimiter)
 
 		RegisterKnowledgeBaseRoutes(v1, params.KBHandler, rbacGuards)
 		v1.GET("/knowledge-bases/:id/permissions", getPermissionSettings(store))

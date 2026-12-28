@@ -1,6 +1,6 @@
 import { mermaidConfig } from './mermaidConfig'
 import type { Tokens } from 'marked'
-import hljs from 'highlight.js'
+import { highlightCode, fenceLanguage } from './codeHighlight.ts'
 import 'highlight.js/styles/github.css'
 import {
   buildCodeBlockHtml,
@@ -10,42 +10,32 @@ import {
   syncMermaidExpandButtons,
 } from '@/utils/markdownEnhancements'
 
-hljs.registerAliases('mermaid', { languageName: 'plaintext' })
+let loading: Promise<typeof import('mermaid')> | undefined
+let initialized: { dark: boolean; promise: Promise<typeof import('mermaid')['default']> } | undefined
 
-let mermaidMod: typeof import('mermaid') | null = null
-let initializedTheme: boolean | undefined
-let initPromise: Promise<void> | null = null
-
-async function getMermaid() {
-  if (!mermaidMod) {
-    mermaidMod = await import('mermaid')
-  }
-  return mermaidMod.default
+function loadMermaid() {
+  if (loading) return loading
+  const request = import('mermaid')
+  loading = request
+  request.catch(() => { if (loading === request) loading = undefined })
+  return request
 }
 
-function highlightCode(text: string, lang?: string | null) {
-  const language = (lang || '').trim()
-  if (language && hljs.getLanguage(language)) {
-    try {
-      const result = hljs.highlight(text, { language })
-      return { html: result.value, language: result.language || language }
-    } catch {
-      // fall through
-    }
-  }
-  const auto = hljs.highlightAuto(text, language ? [language] : undefined)
-  return { html: auto.value, language: auto.language || language || 'plaintext' }
-}
-
-export const ensureMermaidInitialized = () => {
+function ensureMermaidInitialized() {
   const dark = document.documentElement.getAttribute('theme-mode') === 'dark'
-  if (!initPromise || initializedTheme !== dark) {
-    initializedTheme = dark
-    initPromise = (async () => {
-      const mermaid = await getMermaid()
-      mermaid.initialize(mermaidConfig(dark) as Parameters<typeof mermaid.initialize>[0])
-    })()
-  }
+  if (initialized?.dark === dark) return initialized.promise
+  // Mermaid initialization mutates global settings. Serialize theme changes,
+  // including a switch back while an earlier initialization is still pending.
+  const previous = initialized?.promise
+  const promise = (async () => {
+    await previous?.catch(() => undefined)
+    const { default: mermaid } = await loadMermaid()
+    await mermaid.initialize(mermaidConfig(dark) as Parameters<typeof mermaid.initialize>[0])
+    return mermaid
+  })()
+  initialized = { dark, promise }
+  promise.catch(() => { if (initialized?.promise === promise) initialized = undefined })
+  return promise
 }
 
 let mermaidCount = 0
@@ -53,21 +43,19 @@ let mermaidCount = 0
 export const createMermaidCodeRenderer = (idPrefix: string) => {
   return ({ text, lang }: Tokens.Code) => {
     const { html: highlighted, language: highlightLang } = highlightCode(text, lang)
-    if (lang === 'mermaid') {
+    if (fenceLanguage(lang) === 'mermaid') {
       const id = `${idPrefix}-${++mermaidCount}`
       const inner = `<code class="hljs language-${highlightLang}">${highlighted}</code>`
       return buildMermaidBlockHtml(inner, `id="${id}" data-mermaid="false"`)
     }
-    return buildCodeBlockHtml(lang || highlightLang, highlighted, highlightLang)
+    return buildCodeBlockHtml(fenceLanguage(lang) || highlightLang, highlighted, highlightLang)
   }
 }
 
 export const renderMermaidToSvg = async (code: string, id?: string): Promise<string | null> => {
   if (!code.trim()) return null
   try {
-    const mermaid = await getMermaid()
-    ensureMermaidInitialized()
-    await initPromise
+    const mermaid = await ensureMermaidInitialized()
     await mermaid.parse(code)
     // Mermaid reuses the render id as the SVG root id. Always mint a fresh
     // one so a later render cannot collide with an SVG already in the DOM.
@@ -120,7 +108,7 @@ export const renderMermaidInContainer = async (
       const current = { source }
       diagrams.set(el, current)
       const svg = await renderMermaidToSvg(source)
-      if (!svg || diagrams.get(el) !== current) continue
+      if (!svg || diagrams.get(el) !== current || !rootElement.contains(el) || !el.isConnected) continue
       el.classList.add('mermaid')
       el.innerHTML = svg
       el.setAttribute('data-mermaid', 'true')

@@ -127,6 +127,9 @@ func (s *knowledgeBaseService) iterativeRetrieveWithDeduplication(ctx context.Co
 		retrieveResults, err := s.retrieveFromStores(
 			ctx, groups, retriever.EngineAwareNormalizer{})
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			// Typed AppErrors must surface to HybridSearch so the user
 			// sees the failure rather than a silently truncated chunk
 			// list. Non-AppError failures (e.g. transient infra hiccups)

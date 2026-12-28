@@ -3,6 +3,7 @@ package doris
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -273,8 +274,7 @@ func (r *dorisRepository) annIndexReady(ctx context.Context, tableName string) (
 	return true, nil
 }
 
-// listEmbeddingTables 返回当前 database 下所有 <base>_% 命名的表，
-// 用于关键词检索 / 跨维度 BatchUpdate。
+// LIKE 只预筛选候选表。前缀包含下划线或彼此嵌套时，按建表规则精确核对名称。
 func (r *dorisRepository) listEmbeddingTables(ctx context.Context) ([]string, error) {
 	const q = `SELECT TABLE_NAME FROM information_schema.tables
 		WHERE TABLE_SCHEMA = ? AND TABLE_NAME LIKE ?`
@@ -289,7 +289,14 @@ func (r *dorisRepository) listEmbeddingTables(ctx context.Context) ([]string, er
 		if err := rows.Scan(&n); err != nil {
 			return nil, err
 		}
-		names = append(names, n)
+		suffix, ok := strings.CutPrefix(n, r.tableBaseName+"_")
+		if !ok {
+			continue
+		}
+		dim, err := strconv.Atoi(suffix)
+		if err == nil && dim > 0 && strconv.Itoa(dim) == suffix {
+			names = append(names, n)
+		}
 	}
 	return names, rows.Err()
 }

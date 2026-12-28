@@ -36,15 +36,15 @@ func (r *Repository) createIndexAndAlias(ctx context.Context, dim int) error {
 	if err != nil {
 		return fmt.Errorf("alias check %s: %w", alias, err)
 	}
-	if exists {
-		return nil // another writer already set it up
-	}
 
 	body, err := buildIndexMapping(r.cfg, dim)
 	if err != nil {
 		return fmt.Errorf("build mapping for dim=%d: %w", dim, err)
 	}
 
+	if exists {
+		return r.verifyMappingMatches(ctx, alias, body)
+	}
 	indexCreated := false
 	if err := r.indicesCreate(ctx, realIndex, body); err != nil {
 		if isAlreadyExistsError(err) {
@@ -383,17 +383,34 @@ func extractEmbeddingFingerprint(body []byte) (embFingerprint, error) {
 // response and pulls out the embedding-field HNSW fingerprint for the
 // given index.
 func extractMappingFingerprintFromResp(resp *osapi.MappingGetResp, index string) (embFingerprint, error) {
-	indexMapping, ok := resp.Indices[index]
-	if !ok {
-		return embFingerprint{}, fmt.Errorf("index %s not in mapping response", index)
+	if resp == nil || len(resp.Indices) != 1 {
+		return embFingerprint{}, fmt.Errorf("OpenSearch write index %s must resolve to a single mapping: %w", index, ErrConfigInvalid)
 	}
-	// MappingGetResp.Indices[index].Mappings is a json.RawMessage in
-	// the SDK — we decode the inner properties shape ourselves.
+	// Alias lookups return the physical index name instead of the alias.
+	var raw json.RawMessage
+	for _, mapping := range resp.Indices {
+		raw = mapping.Mappings
+	}
 	var m struct {
 		Properties map[string]any `json:"properties"`
 	}
-	if err := json.Unmarshal(indexMapping.Mappings, &m); err != nil {
+	if err := json.Unmarshal(raw, &m); err != nil {
 		return embFingerprint{}, err
+	}
+	for name, typ := range map[string]string{
+		"embedding":         "knn_vector",
+		"content":           "text",
+		"is_enabled":        "boolean",
+		"source_id":         "keyword",
+		"chunk_id":          "keyword",
+		"tag_id":            "keyword",
+		"knowledge_id":      "keyword",
+		"knowledge_base_id": "keyword",
+	} {
+		field, _ := m.Properties[name].(map[string]any)
+		if field["type"] != typ || field["index"] == false {
+			return embFingerprint{}, fmt.Errorf("incompatible OpenSearch mapping for %s: %w", name, ErrConfigInvalid)
+		}
 	}
 	return extractFingerprintFromProps(m.Properties)
 }

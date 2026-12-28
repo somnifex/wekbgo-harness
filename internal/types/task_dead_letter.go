@@ -61,6 +61,7 @@ func (TaskDeadLetter) TableName() string {
 // should prefer these so SQL queries (run from the ops console) don't
 // have to guess at variations.
 const (
+	TaskScopeDocument      = "document"
 	TaskScopeKnowledgeBase = "knowledge_base"
 	TaskScopeKnowledge     = "knowledge"
 	TaskScopeUnknown       = "unknown"

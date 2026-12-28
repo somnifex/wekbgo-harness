@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -104,6 +105,21 @@ func TestMinerUMiddleNormalizedGeometryAndNestedBlocks(t *testing.T) {
 	require.Equal(t, "mineru:2:4:0", blocks[0].Locator.SourceID)
 	require.Equal(t, "exact", blocks[0].Locator.Mapping)
 	require.Equal(t, []float64{0.1, 0.46, 0.9, 0.8}, blocks[2].Locator.BBox)
+}
+
+func TestMinerUMiddleVersions(t *testing.T) {
+	const md = "设备验收合格"
+	expected := minerUMiddleSourceBlocks(md, []byte(middleFixture))
+	require.NotEmpty(t, expected)
+	for _, v := range []string{"2.1", "2.2", "3.0"} {
+		raw := strings.Replace(middleFixture, "\"2.0\"", "\""+v+"\"", 1)
+		actual := minerUMiddleSourceBlocks(md, []byte(raw))
+		if v == "2.1" {
+			require.Equal(t, expected, actual)
+		} else {
+			require.Empty(t, actual)
+		}
+	}
 }
 
 func TestMinerUMiddleZIPPreferredToLegacy(t *testing.T) {

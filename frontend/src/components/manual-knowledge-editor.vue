@@ -197,6 +197,10 @@ const clampRange = (start: number, end: number, length: number) => {
   return { safeStart, safeEnd }
 }
 
+// Textarea selection offsets always address LF-normalized UTF-16 text.
+// Keep the original line endings in untouched drafts and title-only saves.
+const editorText = computed(() => (form.content ?? '').replace(/\r\n?/g, '\n'))
+
 const updateContentWithSelection = (content: string, start: number, end: number) => {
   form.content = content
   setSelectionRange(start, end)
@@ -215,7 +219,7 @@ const findLineEnd = (value: string, index: number) => {
 }
 
 const transformSelectedLines = (transformer: (line: string, index: number) => string) => {
-  const value = form.content ?? ''
+  const value = editorText.value
   const { start, end } = getSelectionRange()
   const { safeStart, safeEnd } = clampRange(start, end, value.length)
   const lineStart = findLineStart(value, safeStart)
@@ -229,7 +233,7 @@ const transformSelectedLines = (transformer: (line: string, index: number) => st
 }
 
 const wrapSelection = (prefix: string, suffix: string, placeholder: string) => {
-  const value = form.content ?? ''
+  const value = editorText.value
   const { start, end } = getSelectionRange()
   const { safeStart, safeEnd } = clampRange(start, end, value.length)
   const hasSelection = safeEnd > safeStart
@@ -246,7 +250,7 @@ const insertBlock = (
   selectionStartOffset?: number,
   selectionEndOffset?: number,
 ) => {
-  const value = form.content ?? ''
+  const value = editorText.value
   const { start, end } = getSelectionRange()
   const { safeStart, safeEnd } = clampRange(start, end, value.length)
   const before = value.slice(0, safeStart)
@@ -322,7 +326,7 @@ const insertTable = () => {
 }
 
 const insertLink = () => {
-  const value = form.content ?? ''
+  const value = editorText.value
   const { start, end } = getSelectionRange()
   const { safeStart, safeEnd } = clampRange(start, end, value.length)
   const selectedText =
@@ -338,7 +342,7 @@ const insertLink = () => {
 }
 
 const insertImage = () => {
-  const value = form.content ?? ''
+  const value = editorText.value
   const { start, end } = getSelectionRange()
   const { safeStart, safeEnd } = clampRange(start, end, value.length)
   const altText = safeEnd > safeStart ? value.slice(safeStart, safeEnd) : t('manualEditor.placeholders.imageAlt')
@@ -497,7 +501,7 @@ const applyPatch = (patch: { value: string; start: number; end: number }) => {
 const readEditorState = (event: KeyboardEvent) => {
   const textarea = event.currentTarget instanceof HTMLTextAreaElement ? event.currentTarget : null
   return {
-    value: form.content ?? '',
+    value: editorText.value,
     start: textarea?.selectionStart ?? selectionRange.start,
     end: textarea?.selectionEnd ?? selectionRange.end,
   }
@@ -555,7 +559,7 @@ const handleEditorKeydown = (event: KeyboardEvent) => {
   }
 }
 
-const contentStats = computed(() => countContent(form.content))
+const contentStats = computed(() => countContent(editorText.value))
 const counterText = computed(() =>
   t('manualEditor.status.counter', {
     chars: contentStats.value.characters,
@@ -905,7 +909,7 @@ watch(visible, async (val) => {
     await initialize(version)
     await nextTick()
     if (!isCurrentLoad(version)) return
-    const length = form.content ? form.content.length : 0
+    const length = editorText.value.length
     setSelectionRange(length, length)
   } else {
     resetForm()

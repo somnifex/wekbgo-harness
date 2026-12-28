@@ -5,46 +5,31 @@ package container
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
-	"net"
-	"net/url"
+
 	"os"
 
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	modelruntime "github.com/somnifex/wekbgo/internal/models/runtime"
 
-	esv7 "github.com/elastic/go-elasticsearch/v7"
-	"github.com/elastic/go-elasticsearch/v8"
-	_ "github.com/go-sql-driver/mysql" // 给 Doris (database/sql) 注册 MySQL 协议驱动
-	"github.com/milvus-io/milvus/client/v2/milvusclient"
 	"github.com/neo4j/neo4j-go-driver/v6/neo4j"
 	"github.com/panjf2000/ants/v2"
-	"github.com/qdrant/go-client/qdrant"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/dig"
-	"google.golang.org/grpc"
 	"gorm.io/driver/postgres"
 
 	"gorm.io/gorm"
 
 	"github.com/somnifex/wekbgo/internal/application/repository"
-	dorisRepo "github.com/somnifex/wekbgo/internal/application/repository/retriever/doris"
-	elasticsearchRepoV7 "github.com/somnifex/wekbgo/internal/application/repository/retriever/elasticsearch/v7"
-	elasticsearchRepoV8 "github.com/somnifex/wekbgo/internal/application/repository/retriever/elasticsearch/v8"
-	milvusRepo "github.com/somnifex/wekbgo/internal/application/repository/retriever/milvus"
 	neo4jRepo "github.com/somnifex/wekbgo/internal/application/repository/retriever/neo4j"
-	openSearchRepo "github.com/somnifex/wekbgo/internal/application/repository/retriever/opensearch"
 	postgresRepo "github.com/somnifex/wekbgo/internal/application/repository/retriever/postgres"
-	qdrantRepo "github.com/somnifex/wekbgo/internal/application/repository/retriever/qdrant"
 	sqliteRetrieverRepo "github.com/somnifex/wekbgo/internal/application/repository/retriever/sqlite"
-	tencentVectorDBRepo "github.com/somnifex/wekbgo/internal/application/repository/retriever/tencentvectordb"
-	weaviateRepo "github.com/somnifex/wekbgo/internal/application/repository/retriever/weaviate"
 	"github.com/somnifex/wekbgo/internal/application/service"
 	"github.com/somnifex/wekbgo/internal/application/service/file"
 	"github.com/somnifex/wekbgo/internal/application/service/retriever"
@@ -63,33 +48,36 @@ import (
 	notionConnector "github.com/somnifex/wekbgo/internal/datasource/connector/notion"
 	rssConnector "github.com/somnifex/wekbgo/internal/datasource/connector/rss"
 	seafileConnector "github.com/somnifex/wekbgo/internal/datasource/connector/seafile"
+	"github.com/somnifex/wekbgo/internal/datasource/connector/wecomdrive"
 	yuqueConnector "github.com/somnifex/wekbgo/internal/datasource/connector/yuque"
 	"github.com/somnifex/wekbgo/internal/handler"
 	"github.com/somnifex/wekbgo/internal/infrastructure/docparser"
 	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/mcpserver"
+	"github.com/somnifex/wekbgo/internal/middleware"
 	"github.com/somnifex/wekbgo/internal/models/embedding"
+	"github.com/somnifex/wekbgo/internal/models/governance"
 	"github.com/somnifex/wekbgo/internal/models/limiter"
 	"github.com/somnifex/wekbgo/internal/router"
 	"github.com/somnifex/wekbgo/internal/tracing/langfuse"
 	"github.com/somnifex/wekbgo/internal/types"
 	"github.com/somnifex/wekbgo/internal/types/interfaces"
-	secutils "github.com/somnifex/wekbgo/internal/utils"
-	"github.com/tencent/vectordatabase-sdk-go/tcvectordb"
-	"github.com/weaviate/weaviate-go-client/v5/weaviate"
-	"github.com/weaviate/weaviate-go-client/v5/weaviate/auth"
-	wgrpc "github.com/weaviate/weaviate-go-client/v5/weaviate/grpc"
 )
 
 // BuildContainer constructs the dependency injection container for WeKBGo.
 func BuildContainer(container *dig.Container) *dig.Container {
+	cleaner := NewResourceCleaner()
+	workers := &router.WorkerLifecycle{}
+	defer rollbackStartup(workers, cleaner)
+	must(os.Setenv("REDIS_ADDR", strings.TrimSpace(os.Getenv("REDIS_ADDR"))))
 	if err := modelruntime.Initialize(config.ConfigDir()); err != nil {
 		logger.Warnf(context.Background(), "Load models catalog overlay failed: %v", err)
 	}
 	ctx := context.Background()
 	logger.Debugf(ctx, "[Container] Starting container initialization...")
 
-	must(container.Provide(NewResourceCleaner, dig.As(new(interfaces.ResourceCleaner))))
+	must(container.Provide(func() interfaces.ResourceCleaner { return cleaner }))
+	must(container.Provide(func() *router.WorkerLifecycle { return workers }))
 
 	// Core infrastructure
 	must(container.Provide(config.LoadConfig))
@@ -153,7 +141,8 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(service.NewChunkService))
 	must(container.Provide(service.NewKnowledgeTagService))
 	must(container.Provide(embedding.NewBatchEmbedder))
-	must(container.Provide(service.NewModelService))
+	must(container.Provide(governance.New))
+	must(container.Provide(service.NewGovernedModelService))
 	must(container.Provide(service.NewUserService))
 	must(container.Provide(service.NewSystemSettingService))
 	must(container.Provide(service.NewModelCatalogService))
@@ -218,11 +207,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(initConnectorRegistry))
 	must(container.Provide(datasource.NewScheduler))
 	must(container.Provide(service.NewDataSourceService))
-	must(container.Invoke(startDataSourceScheduler))
-	must(container.Invoke(startAuditLogRetention))
 	must(container.Provide(service.NewHousekeepingService))
-	must(container.Invoke(startHousekeepingService))
-	must(container.Invoke(startDocumentDetections))
 
 	// HTTP handlers
 	must(container.Provide(handler.NewAuditLogHandler))
@@ -249,6 +234,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(handler.NewServiceAccountHandler))
 
 	// Router & task server
+	must(container.Provide(middleware.NewClosureLimiter))
 	must(container.Provide(router.NewRouter))
 	if redisAvailable {
 		must(container.Invoke(router.RunAsynqServer))
@@ -256,6 +242,11 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		must(container.Invoke(router.RegisterSyncHandlers))
 	}
 	must(container.Invoke(recoverPendingWikiTasks))
+	// Scanners must see registered handlers, and stop before workers drain.
+	must(container.Invoke(startDataSourceScheduler))
+	must(container.Invoke(startAuditLogRetention))
+	must(container.Invoke(startHousekeepingService))
+	must(container.Invoke(startDocumentDetections))
 
 	logger.Infof(ctx, "[Container] WeKBGo container initialization completed successfully")
 	return container
@@ -299,10 +290,17 @@ func resolveModelMaxConcurrency(ss interfaces.SystemSettingService) int {
 		"WEKBGO_MODEL_MAX_CONCURRENCY", int64(defaultModelMaxConcurrency)))
 }
 
+func configureParseLimit(ss interfaces.SystemSettingService) {
+	if ss != nil {
+		docparser.SetParseMaxConcurrency(int(ss.GetInt(context.Background(), "docparse.max_concurrency", "WEKBGO_DOCPARSE_MAX_CONCURRENCY", docparser.DefaultParseMaxConcurrency)))
+	}
+}
+
 // registerModelConcurrencyLimiter builds the Redis-backed per-model background
 // concurrency governor (chat + vlm) and installs it. Only available with Redis
 // (the shared semaphore backend); Lite mode uses registerLiteModelConcurrencyLimiter.
 func registerModelConcurrencyLimiter(rdb *redis.Client, ss interfaces.SystemSettingService) {
+	configureParseLimit(ss)
 	limit := resolveModelMaxConcurrency(ss)
 	limiter.SetGovernor(limiter.NewRedisLimiter(rdb), limit)
 	if limit <= 0 {
@@ -319,6 +317,7 @@ func registerModelConcurrencyLimiter(rdb *redis.Client, ss interfaces.SystemSett
 // semaphore is sufficient to keep a background ingestion storm from bursting
 // the whole worker pool against one provider.
 func registerLiteModelConcurrencyLimiter(ss interfaces.SystemSettingService) {
+	configureParseLimit(ss)
 	limit := resolveModelMaxConcurrency(ss)
 	limiter.SetGovernor(limiter.NewLocalLimiter(), limit)
 	if limit <= 0 {
@@ -330,7 +329,7 @@ func registerLiteModelConcurrencyLimiter(ss interfaces.SystemSettingService) {
 		"[ModelLimiter] background model concurrency governed per-model, limit=%d (in-process, lite mode)", limit)
 }
 
-func initRedisClient() (*redis.Client, error) {
+func initRedisClient(cleaner interfaces.ResourceCleaner) (*redis.Client, error) {
 	redisAddr := os.Getenv("REDIS_ADDR")
 	if redisAddr == "" {
 		logger.Infof(context.Background(), "[Redis] No REDIS_ADDR configured, Redis disabled (Lite mode)")
@@ -351,37 +350,67 @@ func initRedisClient() (*redis.Client, error) {
 
 	_, err = client.Ping(context.Background()).Result()
 	if err != nil {
+		_ = client.Close()
 		return nil, fmt.Errorf("连接Redis失败: %w", err)
 	}
+	cleaner.RegisterWithName("Redis", client.Close)
 
 	return client, nil
 }
 
-// initDatabase 校验部署结构后才允许应用执行写入。当前发行包只有 PostgreSQL 基线。
-func initDatabase(cfg *config.Config) (*gorm.DB, error) {
-	if os.Getenv("DB_DRIVER") != "postgres" {
-		return nil, fmt.Errorf("standalone deployment requires PostgreSQL, got %q", os.Getenv("DB_DRIVER"))
+func openPostgres(internalSearch, auto bool, cfg *gorm.Config) (*gorm.DB, func() error, error) {
+	app, install, err := database.PostgresDSNs(internalSearch)
+	if err != nil {
+		return nil, nil, err
 	}
-	dsn := url.URL{
-		Scheme: "postgres", User: url.UserPassword(os.Getenv("DB_USER"), os.Getenv("DB_PASSWORD")),
-		Host: net.JoinHostPort(os.Getenv("DB_HOST"), os.Getenv("DB_PORT")), Path: "/" + os.Getenv("DB_NAME"),
+	if err = database.PrepareSchema(install, auto); err != nil {
+		return nil, nil, fmt.Errorf("database initialization stopped: %w", err)
 	}
-	options := url.Values{"sslmode": {"disable"}, "timezone": {"UTC"}}
-	dsn.RawQuery = options.Encode()
-	appDSN := dsn.String()
-	skip := !slices.Contains(strings.Split(os.Getenv("RETRIEVE_DRIVER"), ","), "postgres")
-	options.Set("options", fmt.Sprintf("-c app.skip_embedding=%t", skip))
-	dsn.RawQuery = options.Encode()
-	auto := os.Getenv("AUTO_INIT_DB") != "false"
-	if err := database.PrepareSchema(dsn.String(), auto); err != nil {
-		return nil, fmt.Errorf("database initialization stopped: %w", err)
+	db, err := gorm.Open(postgres.Open(app), cfg)
+	if err != nil {
+		return nil, nil, err
 	}
-	db, err := gorm.Open(postgres.Open(appDSN), &gorm.Config{
-		NowFunc: func() time.Time { return time.Now().UTC() }, Logger: newGormLogger(os.Stdout),
-	})
+	pool, err := db.DB()
+	if err != nil {
+		return nil, nil, err
+	}
+	pool.SetMaxIdleConns(10)
+	applyDBMaxOpenConns(context.Background(), pool)
+	pool.SetConnMaxLifetime(10 * time.Minute)
+	return db, pool.Close, nil
+}
+
+func autoInitDatabase() bool {
+	return !strings.EqualFold(strings.TrimSpace(os.Getenv("AUTO_INIT_DB")), "false")
+}
+
+func initDatabase(cleaner interfaces.ResourceCleaner) (*gorm.DB, error) {
+	primary := strings.TrimSpace(os.Getenv("DB_DRIVER"))
+	if primary == "" {
+		primary = "postgres"
+	}
+	drivers, err := types.ResolveDrivers(primary, os.Getenv("RETRIEVE_DRIVER"))
 	if err != nil {
 		return nil, err
 	}
+	// All consumers, including virtual stores, see the same validated order.
+	if err = os.Setenv("RETRIEVE_DRIVER", strings.Join(drivers, ",")); err != nil {
+		return nil, err
+	}
+	auto := autoInitDatabase()
+	cfg := &gorm.Config{NowFunc: func() time.Time { return time.Now().UTC() }, Logger: newGormLogger(os.Stdout)}
+	var db *gorm.DB
+	var closeDB func() error
+	builtin := slices.Contains(drivers, primary)
+	if primary == "sqlite" {
+		db, closeDB, err = database.OpenSQLite(os.Getenv("DB_PATH"), builtin, auto, cfg)
+	} else {
+		db, closeDB, err = openPostgres(builtin, auto, cfg)
+	}
+	if err != nil {
+		return nil, err
+	}
+	cleaner.RegisterWithName("Database", closeDB)
 	if auto {
 		// Recover tasks interrupted by an application restart.
 		resetPendingTasks(db)
@@ -394,16 +423,6 @@ func initDatabase(cfg *config.Config) (*gorm.DB, error) {
 	} else {
 		logger.Infof(context.Background(), "Database initialization is disabled (AUTO_INIT_DB=false)")
 	}
-
-	// Get underlying SQL DB object
-	sqlDB, err := db.DB()
-	if err != nil {
-		return nil, err
-	}
-
-	sqlDB.SetMaxIdleConns(10)
-	applyDBMaxOpenConns(context.Background(), sqlDB)
-	sqlDB.SetConnMaxLifetime(time.Duration(10) * time.Minute)
 
 	return db, nil
 }
@@ -558,49 +577,10 @@ func initRawFileService(_ *config.Config) (interfaces.FileService, error) {
 	}
 }
 
-// initRetrieveEngineRegistry initializes the retrieval engine registry
-// Sets up and configures various search engine backends based on configuration
-// Supports multiple retrieval engines (PostgreSQL, ElasticsearchV7, ElasticsearchV8)
-// Parameters:
-//   - db: Database connection
-//   - cfg: Application configuration
-//
-// Returns:
-//   - Configured retrieval engine registry
-//   - Error if initialization fails
-//
-// newEnvQdrantClient builds the env-configured qdrant client, refusing a host
-// whitelist-only mode does not admit before the client exists.
-//
-// These two clients are the one outbound path the dial-time guard cannot
-// cover: gRPC resolves its own target through its dns resolver before calling
-// any dialer, so by the time a dialer sees the address the name is gone and
-// the query has already happened. Judging the configured name here is what
-// keeps a non-whitelisted vector store host from ever being resolved (#3378).
-func newEnvQdrantClient(host string, port int, apiKey string, useTLS bool) (*qdrant.Client, error) {
-	if err := secutils.CheckSSRFWhitelistOnly(host); err != nil {
-		return nil, err
-	}
-	return qdrant.NewClient(&qdrant.Config{Host: host, Port: port, APIKey: apiKey, UseTLS: useTLS})
-}
-
-// newEnvMilvusClient is newEnvQdrantClient's twin for the env-configured
-// milvus client; its address carries the port, which the whitelist never
-// matches on.
-func newEnvMilvusClient(ctx context.Context, cfg *milvusclient.ClientConfig) (*milvusclient.Client, error) {
-	host := cfg.Address
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	if err := secutils.CheckSSRFWhitelistOnly(host); err != nil {
-		return nil, err
-	}
-	return milvusclient.New(ctx, cfg)
-}
-
+// Environment and persisted stores use the same factory. Only the former
+// participate in default engine selection.
 func initRetrieveEngineRegistry(
-	db *gorm.DB, cfg *config.Config, auditSvc interfaces.AuditLogService,
-	storeRepo interfaces.VectorStoreRepository, engineFactory interfaces.EngineFactory,
+	db *gorm.DB, storeRepo interfaces.VectorStoreRepository, engineFactory interfaces.EngineFactory,
 ) (interfaces.RetrieveEngineRegistry, error) {
 	// storeRepo and engineFactory let the registry rebuild a store engine that
 	// is absent from this process, which happens when startup skipped it after
@@ -608,8 +588,6 @@ func initRetrieveEngineRegistry(
 	registry := retriever.NewRetrieveEngineRegistry(storeRepo, engineFactory)
 	retrieveDriver := strings.Split(os.Getenv("RETRIEVE_DRIVER"), ",")
 	log := logger.GetLogger(context.Background())
-	// Audit sink for OpenSearch driver events (index created / reindex). Driver
-	auditSink := newAuditSinkAdapter(auditSvc)
 
 	if slices.Contains(retrieveDriver, "postgres") {
 		postgresRepo := postgresRepo.NewPostgresRetrieveEngineRepository(db)
@@ -622,7 +600,10 @@ func initRetrieveEngineRegistry(
 		}
 	}
 	if slices.Contains(retrieveDriver, "sqlite") {
-		sqliteRepo := sqliteRetrieverRepo.NewSQLiteRetrieveEngineRepository(db)
+		sqliteRepo, err := sqliteRetrieverRepo.NewSQLiteRetrieveEngineRepository(db, autoInitDatabase())
+		if err != nil {
+			return nil, err
+		}
 		if err := registry.Register(
 			retriever.NewKVHybridRetrieveEngine(sqliteRepo, types.SQLiteRetrieverEngineType),
 		); err != nil {
@@ -631,289 +612,36 @@ func initRetrieveEngineRegistry(
 			log.Infof("Register sqlite retrieve engine success")
 		}
 	}
-	if slices.Contains(retrieveDriver, "elasticsearch_v8") {
-		client, err := elasticsearch.NewTypedClient(elasticsearch.Config{
-			Addresses: []string{os.Getenv("ELASTICSEARCH_ADDR")},
-			Username:  os.Getenv("ELASTICSEARCH_USERNAME"),
-			Password:  os.Getenv("ELASTICSEARCH_PASSWORD"),
-		})
+	for _, store := range types.BuildEnvVectorStores(os.Getenv("RETRIEVE_DRIVER"), os.Getenv) {
+		if store.EngineType == types.PostgresRetrieverEngineType || store.EngineType == types.SQLiteRetrieverEngineType {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), retriever.EngineBuildTimeout)
+		svc, err := engineFactory(ctx, store)
+		cancel()
 		if err != nil {
-			log.Errorf("Create elasticsearch_v8 client failed: %v", err)
-		} else {
-			elasticsearchRepo := elasticsearchRepoV8.NewElasticsearchEngineRepository(client, cfg, nil)
-			if err := registry.Register(
-				retriever.NewKVHybridRetrieveEngine(
-					elasticsearchRepo, types.ElasticsearchRetrieverEngineType,
-				),
-			); err != nil {
-				log.Errorf("Register elasticsearch_v8 retrieve engine failed: %v", err)
-			} else {
-				log.Infof("Register elasticsearch_v8 retrieve engine success")
-			}
+			log.Errorf("Initialize retrieval engine %s: %v", store.ID, err)
+			continue
+		}
+		if err := registry.Register(svc); err != nil {
+			log.Errorf("Register retrieval engine %s: %v", store.ID, err)
 		}
 	}
-
-	if slices.Contains(retrieveDriver, "elasticsearch_v7") {
-		client, err := esv7.NewClient(esv7.Config{
-			Addresses: []string{os.Getenv("ELASTICSEARCH_ADDR")},
-			Username:  os.Getenv("ELASTICSEARCH_USERNAME"),
-			Password:  os.Getenv("ELASTICSEARCH_PASSWORD"),
-		})
-		if err != nil {
-			log.Errorf("Create elasticsearch_v7 client failed: %v", err)
-		} else {
-			elasticsearchRepo := elasticsearchRepoV7.NewElasticsearchEngineRepository(client, cfg, nil)
-			if err := registry.Register(
-				retriever.NewKVHybridRetrieveEngine(
-					elasticsearchRepo, types.ElasticsearchRetrieverEngineType,
-				),
-			); err != nil {
-				log.Errorf("Register elasticsearch_v7 retrieve engine failed: %v", err)
-			} else {
-				log.Infof("Register elasticsearch_v7 retrieve engine success")
-			}
-		}
-	}
-
-	if slices.Contains(retrieveDriver, "opensearch") {
-		cc := &types.ConnectionConfig{
-			Addr:               os.Getenv("OPENSEARCH_ADDR"),
-			Username:           os.Getenv("OPENSEARCH_USERNAME"),
-			Password:           os.Getenv("OPENSEARCH_PASSWORD"),
-			InsecureSkipVerify: strings.EqualFold(os.Getenv("OPENSEARCH_INSECURE_SKIP_VERIFY"), "true"),
-		}
-		client, err := openSearchRepo.NewOpenSearchClient(cc)
-		if err != nil {
-			log.Errorf("Create opensearch client failed: %v", err)
-		} else if repo, err := openSearchRepo.NewRepository(
-			context.Background(), client, "", nil, openSearchRepo.WithAuditSink(auditSink),
-		); err != nil {
-			log.Errorf("Create opensearch repository failed: %v", err)
-		} else if err := registry.Register(
-			retriever.NewKVHybridRetrieveEngine(repo, types.OpenSearchRetrieverEngineType),
-		); err != nil {
-			log.Errorf("Register opensearch retrieve engine failed: %v", err)
-		} else {
-			log.Infof("Register opensearch retrieve engine success")
-		}
-	}
-
-	if slices.Contains(retrieveDriver, "qdrant") {
-		store := types.FindEnvVectorStore("qdrant", os.Getenv, "__env_qdrant__")
-		cc := store.ConnectionConfig
-
-		log.Infof("Connecting to Qdrant at %s:%d (TLS: %v)", cc.Host, cc.Port, cc.UseTLS)
-
-		client, err := newEnvQdrantClient(cc.Host, cc.Port, cc.APIKey, cc.UseTLS)
-		if err != nil {
-			log.Errorf("Create qdrant client failed: %v", err)
-		} else {
-			qdrantRepository := qdrantRepo.NewQdrantRetrieveEngineRepository(client, &store.IndexConfig)
-			if err := registry.Register(
-				retriever.NewKVHybridRetrieveEngine(
-					qdrantRepository, types.QdrantRetrieverEngineType,
-				),
-			); err != nil {
-				log.Errorf("Register qdrant retrieve engine failed: %v", err)
-			} else {
-				log.Infof("Register qdrant retrieve engine success")
-			}
-		}
-	}
-	if slices.Contains(retrieveDriver, "weaviate") {
-		weaviateHost := os.Getenv("WEAVIATE_HOST")
-		if weaviateHost == "" {
-			// Docker compose default (service name inside network)
-			weaviateHost = "weaviate:8080"
-		}
-		weaviateGrpcAddress := os.Getenv("WEAVIATE_GRPC_ADDRESS")
-		if weaviateGrpcAddress == "" {
-			weaviateGrpcAddress = "weaviate:50051"
-		}
-		weaviateScheme := os.Getenv("WEAVIATE_SCHEME")
-		if weaviateScheme == "" {
-			weaviateScheme = "http"
-		}
-		var authConfig auth.Config
-		if strings.EqualFold(strings.TrimSpace(os.Getenv("WEAVIATE_AUTH_ENABLED")), "true") {
-			if apiKey := strings.TrimSpace(os.Getenv("WEAVIATE_API_KEY")); apiKey != "" {
-				authConfig = auth.ApiKey{Value: apiKey}
-			}
-		}
-		weaviateClient, err := weaviate.NewClient(weaviate.Config{
-			Host: weaviateHost,
-			GrpcConfig: &wgrpc.Config{
-				Host: weaviateGrpcAddress,
-			},
-			Scheme:     weaviateScheme,
-			AuthConfig: authConfig,
-		})
-		if err != nil {
-			log.Errorf("Create weaviate client failed: %v", err)
-		} else {
-			weaviateRepository := weaviateRepo.NewWeaviateRetrieveEngineRepository(weaviateClient, nil)
-			if err := registry.Register(
-				retriever.NewKVHybridRetrieveEngine(
-					weaviateRepository, types.WeaviateRetrieverEngineType,
-				),
-			); err != nil {
-				log.Errorf("Register weaviate retrieve engine failed: %v", err)
-			} else {
-				log.Infof("Register weaviate retrieve engine success")
-			}
-		}
-	}
-	if slices.Contains(retrieveDriver, "milvus") {
-		milvusCfg := milvusclient.ClientConfig{
-			DialOptions: []grpc.DialOption{grpc.WithTimeout(5 * time.Second)},
-		}
-		milvusAddress := os.Getenv("MILVUS_ADDRESS")
-		if milvusAddress == "" {
-			milvusAddress = "localhost:19530"
-		}
-		milvusCfg.Address = milvusAddress
-		milvusUsername := os.Getenv("MILVUS_USERNAME")
-		if milvusUsername != "" {
-			milvusCfg.Username = milvusUsername
-		}
-		milvusPassword := os.Getenv("MILVUS_PASSWORD")
-		if milvusPassword != "" {
-			milvusCfg.Password = milvusPassword
-		}
-		milvusDBName := os.Getenv("MILVUS_DB_NAME")
-		if milvusDBName != "" {
-			milvusCfg.DBName = milvusDBName
-		}
-		milvusCli, err := newEnvMilvusClient(context.Background(), &milvusCfg)
-		if err != nil {
-			log.Errorf("Create milvus client failed: %v", err)
-		} else {
-			milvusRepository := milvusRepo.NewMilvusRetrieveEngineRepository(milvusCli, nil)
-			if err := registry.Register(
-				retriever.NewKVHybridRetrieveEngine(
-					milvusRepository, types.MilvusRetrieverEngineType,
-				),
-			); err != nil {
-				log.Errorf("Register milvus retrieve engine failed: %v", err)
-			} else {
-				log.Infof("Register milvus retrieve engine success")
-			}
-		}
-	}
-	if slices.Contains(retrieveDriver, "doris") {
-		dorisAddr := os.Getenv("DORIS_ADDR")
-		if dorisAddr == "" {
-			// docker-compose 默认服务名 + Doris FE MySQL 端口
-			dorisAddr = "doris-fe:9030"
-		}
-		dorisDatabase := os.Getenv("DORIS_DATABASE")
-		if dorisDatabase == "" {
-			dorisDatabase = "wekbgo"
-		}
-		dorisUsername := os.Getenv("DORIS_USERNAME")
-		if dorisUsername == "" {
-			dorisUsername = "root"
-		}
-		dorisPassword := os.Getenv("DORIS_PASSWORD")
-		dorisHTTPPort := 8030
-		if portStr := os.Getenv("DORIS_HTTP_PORT"); portStr != "" {
-			if port, err := strconv.Atoi(portStr); err == nil {
-				dorisHTTPPort = port
-			}
-		}
-
-		dsn := fmt.Sprintf("%s:%s@tcp(%s)/%s?charset=utf8mb4&parseTime=true&loc=Local&interpolateParams=true",
-			dorisUsername, dorisPassword, dorisAddr, dorisDatabase)
-		dorisDB, err := sql.Open("mysql", dsn)
-		if err != nil {
-			log.Errorf("Create doris client failed: %v", err)
-		} else {
-			dorisDB.SetMaxOpenConns(20)
-			dorisDB.SetMaxIdleConns(5)
-			dorisDB.SetConnMaxLifetime(time.Hour)
-
-			httpBase := "http://" + hostFromAddr(dorisAddr) + ":" + strconv.Itoa(dorisHTTPPort)
-			dorisRepository := dorisRepo.NewDorisRetrieveEngineRepository(
-				dorisDB, httpBase, dorisUsername, dorisPassword, dorisDatabase, nil,
-			)
-			if err := registry.Register(
-				retriever.NewKVHybridRetrieveEngine(
-					dorisRepository, types.DorisRetrieverEngineType,
-				),
-			); err != nil {
-				log.Errorf("Register doris retrieve engine failed: %v", err)
-			} else {
-				log.Infof("Register doris retrieve engine success: %s db=%s", dorisAddr, dorisDatabase)
-			}
-		}
-	}
-	if slices.Contains(retrieveDriver, "tencent_vectordb") {
-		addr := os.Getenv("TENCENT_VECTORDB_ADDR")
-		username := os.Getenv("TENCENT_VECTORDB_USERNAME")
-		apiKey := os.Getenv("TENCENT_VECTORDB_API_KEY")
-		if addr == "" || username == "" || apiKey == "" {
-			log.Errorf("Missing Tencent VectorDB configuration")
-		} else {
-			client, err := tcvectordb.NewRpcClient(addr, username, apiKey, &tcvectordb.ClientOption{
-				ReadConsistency: tcvectordb.EventualConsistency,
-				Timeout:         10 * time.Second,
-			})
-			if err != nil {
-				log.Errorf("Create tencent_vectordb client failed: %v", err)
-			} else {
-				tencentRepository := tencentVectorDBRepo.NewTencentVectorDBRetrieveEngineRepository(
-					client,
-					os.Getenv("TENCENT_VECTORDB_DATABASE"),
-					nil,
-				)
-				if err := registry.Register(
-					retriever.NewKVHybridRetrieveEngine(
-						tencentRepository, types.TencentVectorDBRetrieverEngineType,
-					),
-				); err != nil {
-					log.Errorf("Register tencent_vectordb retrieve engine failed: %v", err)
-				} else {
-					log.Infof("Register tencent_vectordb retrieve engine success")
-				}
-			}
-		}
-	}
-	// ─── DB store registration (byStoreID) ───
-	if storeReg, ok := registry.(*retriever.RetrieveEngineRegistry); ok {
-		loadDBStoresIntoRegistry(storeReg, db, cfg, auditSink)
-	}
-
+	loadDBStoresIntoRegistry(registry, db)
 	return registry, nil
 }
 
-// loadDBStoresIntoRegistry loads VectorStore records from DB and registers them
-// in the registry's byStoreID map. Failures are logged and skipped (non-fatal).
-func loadDBStoresIntoRegistry(
-	storeRegistry interfaces.StoreRegistry, db *gorm.DB, cfg *config.Config, auditSink openSearchRepo.AuditSink,
-) {
+func loadDBStoresIntoRegistry(registry interfaces.RetrieveEngineRegistry, db *gorm.DB) {
 	ctx := context.Background()
-	log := logger.GetLogger(ctx)
-
-	var stores []types.VectorStore
-	// GORM soft delete automatically adds "deleted_at IS NULL" condition
-	if err := db.Find(&stores).Error; err != nil {
-		log.Warnf("Failed to load vector stores from DB: %v", err)
+	var ids []string
+	if err := db.Model(&types.VectorStore{}).Pluck("id", &ids).Error; err != nil {
+		logger.Warnf(ctx, "Failed to list retrieval instances: %v", err)
 		return
 	}
-
-	if len(stores) == 0 {
-		return
-	}
-
-	log.Infof("Loading %d vector store(s) from database", len(stores))
-	for _, store := range stores {
-		svc, err := createEngineServiceFromStore(ctx, store, db, cfg, auditSink)
-		if err != nil {
-			log.Errorf("Failed to create engine for store %s (%s): %v", store.ID, store.Name, err)
-			continue
+	for _, id := range ids {
+		if _, err := registry.GetOrLoadByStoreID(ctx, id); err != nil {
+			logger.Warnf(ctx, "Failed to load retrieval instance %s: %v", id, err)
 		}
-		storeRegistry.RegisterWithStoreID(store.ID, svc)
-		log.Infof("Registered DB vector store: id=%s, name=%s, engine=%s", store.ID, store.Name, store.EngineType)
 	}
 }
 
@@ -966,28 +694,25 @@ func registerLangfuseCleanup(mgr *langfuse.Manager, cleaner interfaces.ResourceC
 }
 
 // initDocReaderClient initializes the DocumentReader client (lightweight API).
-func initDocReaderClient(cfg *config.Config) (interfaces.DocumentReader, error) {
-	addr := strings.TrimSpace(os.Getenv("DOCREADER_ADDR"))
-	transport := strings.TrimSpace(os.Getenv("DOCREADER_TRANSPORT"))
-	if transport == "" {
-		transport = "grpc"
+func initDocReaderClient(cleaner interfaces.ResourceCleaner) (interfaces.DocumentReader, error) {
+	addr, transport, err := docparser.NormalizeReaderAddress(os.Getenv("DOCREADER_ADDR"), os.Getenv("DOCREADER_TRANSPORT"))
+	if err != nil {
+		return nil, err
 	}
-	if addr == "" {
-		logger.Infof(context.Background(), "[DocConverter] No DOCREADER_ADDR configured, starting disconnected")
+	var reader interfaces.DocumentReader
+	if transport == "grpc" {
+		reader, err = docparser.NewGRPCDocumentReader(addr)
+	} else {
+		reader, err = docparser.NewHTTPReaderForTransport(addr, transport)
 	}
-	transport = strings.ToLower(transport)
-	switch transport {
-	case "http", "https":
-		if addr != "" && !strings.HasPrefix(addr, "http://") && !strings.HasPrefix(addr, "https://") {
-			addr = "http://" + addr
-		}
-		return docparser.NewHTTPDocumentReader(addr)
-	default:
-		return docparser.NewGRPCDocumentReader(addr)
+	if err != nil {
+		return nil, err
 	}
+	cleaner.RegisterWithName("DocReader", reader.Close)
+	return reader, nil
 }
 
-func initNeo4jClient() (neo4j.Driver, error) {
+func initNeo4jClient(cleaner interfaces.ResourceCleaner) (neo4j.Driver, error) {
 	ctx := context.Background()
 	if strings.ToLower(os.Getenv("NEO4J_ENABLE")) != "true" {
 		logger.Debugf(ctx, "NOT SUPPORT RETRIEVE GRAPH")
@@ -1014,6 +739,23 @@ func initNeo4jClient() (neo4j.Driver, error) {
 
 		err = driver.VerifyAuthentication(ctx, nil)
 		if err == nil {
+			probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+			capabilities, probeErr := neo4j.ExecuteQuery(probe, driver, `SHOW PROCEDURES YIELD name WHERE name IN ['apoc.merge.node','apoc.merge.relationship','apoc.periodic.iterate'] RETURN name`, nil, neo4j.EagerResultTransformer)
+			if probeErr == nil && len(capabilities.Records) == 3 {
+				_, probeErr = neo4j.ExecuteQuery(probe, driver, "RETURN apoc.coll.union([1],[2])", nil, neo4j.EagerResultTransformer)
+			} else if probeErr == nil {
+				probeErr = errors.New("required APOC procedures are unavailable")
+			}
+			cancel()
+			if probeErr != nil {
+				_ = driver.Close(ctx)
+				return nil, fmt.Errorf("Neo4j graph capability check: %w", probeErr)
+			}
+			cleaner.RegisterWithName("Neo4j", func() error {
+				closeCtx, done := context.WithTimeout(context.Background(), cleanupStepTimeout)
+				defer done()
+				return driver.Close(closeCtx)
+			})
 			if attempt > 1 {
 				logger.Infof(ctx, "Successfully connected to Neo4j after %d attempts", attempt)
 			}
@@ -1072,6 +814,9 @@ func initConnectorRegistry() (*datasource.ConnectorRegistry, error) {
 	if err := registry.Register(gitlabConnector.NewConnector()); err != nil {
 		errs = errors.Join(errs, fmt.Errorf("register gitlab connector: %w", err))
 	}
+	if err := registry.Register(wecomdrive.NewConnector()); err != nil {
+		errs = errors.Join(errs, fmt.Errorf("register wecom_drive connector: %w", err))
+	}
 	if err := registry.Register(seafileConnector.NewConnector()); err != nil {
 		errs = errors.Join(errs, fmt.Errorf("register seafile connector: %w", err))
 	}
@@ -1089,15 +834,13 @@ func initConnectorRegistry() (*datasource.ConnectorRegistry, error) {
 }
 
 // startDataSourceScheduler starts the data source cron scheduler and registers cleanup.
-func startDataSourceScheduler(scheduler *datasource.Scheduler, cleaner interfaces.ResourceCleaner) {
+func startDataSourceScheduler(scheduler *datasource.Scheduler, lifecycle *router.WorkerLifecycle, client *redis.Client) {
+	scheduler.BindRedis(client)
 	if err := scheduler.Start(context.Background()); err != nil {
 		logger.Warnf(context.Background(), "[Container] data source scheduler start failed: %v", err)
 	}
 
-	cleaner.RegisterWithName("DataSourceScheduler", func() error {
-		scheduler.StopWithin(cleanupStepTimeout)
-		return nil
-	})
+	lifecycle.RegisterScheduler(scheduler.BeginStop)
 }
 
 // startHousekeepingService starts the knowledge housekeeping cron and registers
@@ -1105,41 +848,32 @@ func startDataSourceScheduler(scheduler *datasource.Scheduler, cleaner interface
 // "processing" past a configurable threshold (see HousekeepingService for
 // rationale). Best-effort: a startup error is logged but does NOT abort the
 // container — the rest of the system stays usable.
-func startHousekeepingService(svc *service.HousekeepingService, cleaner interfaces.ResourceCleaner) {
+func startHousekeepingService(svc *service.HousekeepingService, lifecycle *router.WorkerLifecycle) {
 	if svc == nil {
 		return
 	}
 	if err := svc.Start(context.Background()); err != nil {
 		logger.Warnf(context.Background(), "[Container] housekeeping start failed: %v", err)
 	}
-	cleaner.RegisterWithName("KnowledgeHousekeeping", func() error {
-		svc.StopWithin(cleanupStepTimeout)
-		return nil
-	})
+	lifecycle.RegisterScheduler(svc.BeginStop)
 }
 
-// startAuditLogRetention spins up the daily audit_logs purge sweep
-// and registers shutdown cleanup. Mirrors the data-source-scheduler
-// pattern: container init kicks the goroutine, ResourceCleaner stops
-// it during graceful shutdown so a SIGTERM during a sweep doesn't
-// orphan the goroutine.
+// startAuditLogRetention registers the purge sweep with other schedulers.
 //
 // retention_days <= 0 is the configured way to disable retention;
 // the runner short-circuits Start() on that path so we don't need
 // to gate the wiring here.
 func startAuditLogRetention(
-	runner *service.AuditLogRetentionRunner, cleaner interfaces.ResourceCleaner,
+	runner *service.AuditLogRetentionRunner, lifecycle *router.WorkerLifecycle,
 ) {
 	runner.Start(context.Background())
-	cleaner.RegisterWithName("AuditLogRetentionRunner", func() error {
-		runner.StopWithin(cleanupStepTimeout)
-		return nil
-	})
+	lifecycle.RegisterScheduler(runner.BeginStop)
 }
 
-func startDocumentDetections(svc interfaces.KnowledgeService, cleaner interfaces.ResourceCleaner) {
+func startDocumentDetections(svc interfaces.KnowledgeService, lifecycle *router.WorkerLifecycle) {
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
+	var workers sync.WaitGroup
+	workers.Go(func() {
 		tick := time.NewTicker(5 * time.Second)
 		defer tick.Stop()
 		for {
@@ -1150,8 +884,8 @@ func startDocumentDetections(svc interfaces.KnowledgeService, cleaner interfaces
 				svc.DispatchDocumentDetections(ctx)
 			}
 		}
-	}()
-	go func() {
+	})
+	workers.Go(func() {
 		tick := time.NewTicker(30 * time.Second)
 		defer tick.Stop()
 		for {
@@ -1162,6 +896,6 @@ func startDocumentDetections(svc interfaces.KnowledgeService, cleaner interfaces
 				svc.MaintainDocumentVersions(ctx)
 			}
 		}
-	}()
-	cleaner.RegisterWithName("DocumentDetections", func() error { cancel(); return nil })
+	})
+	lifecycle.Register(cancel, workers.Wait)
 }

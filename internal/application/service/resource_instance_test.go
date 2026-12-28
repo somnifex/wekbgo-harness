@@ -22,6 +22,9 @@ func TestResourceCatalogSeparatesLocationsAndImageReuseByInstance(t *testing.T) 
 	defer sqlDB.Close()
 	sqlDB.SetMaxOpenConns(1)
 	require.NoError(t, db.AutoMigrate(&types.StoredResource{}))
+	require.NoError(t, db.Exec(`CREATE TABLE storage_usage(object_bytes INTEGER,index_bytes INTEGER);
+		INSERT INTO storage_usage VALUES(0,0);
+		CREATE TABLE system_settings(key TEXT PRIMARY KEY,value TEXT)`).Error)
 	catalog := NewResourceCatalog(repository.NewResourceRepository(db))
 	ctx := context.Background()
 	const path = "local://7/exports/shared.png"

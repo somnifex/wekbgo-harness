@@ -114,6 +114,9 @@ func (s *copyTestServer) repository(t *testing.T, count int) (*qdrantRepository,
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		switch request := req.(type) {
+		case *qdrant.GetCollectionInfoRequest:
+			reply.(*qdrant.GetCollectionInfoResponse).Result = testCollectionInfo(64)
+			return nil
 		case *qdrant.CollectionExistsRequest:
 			reply.(*qdrant.CollectionExistsResponse).Result = &qdrant.CollectionExists{Exists: true}
 			return nil

@@ -283,3 +283,12 @@ func (s *Server) knowledgeInKnowledgeBases(
 	}
 	return k, kb, nil
 }
+
+func requiredKBSelector(req mcp.CallToolRequest) (string, error) {
+	id, err := req.RequireString("knowledge_base_id")
+	id = strings.TrimSpace(id)
+	if err != nil || id == "" {
+		return "", errors.New("knowledge_base_id is required")
+	}
+	return id, nil
+}

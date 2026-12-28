@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -117,19 +118,63 @@ func TestSmallCloudPDFWithoutQPDFPreservesExistingParsing(t *testing.T) {
 // Exercise real Cloud requests and ZIP merging without a persistence fixture.
 func mockSplitCloud(t *testing.T) (*MinerUCloudReader, *atomic.Int32) {
 	t.Helper()
+	return mockCloudArtifact(t, func(w http.ResponseWriter, r *http.Request) {
+		first, last := 1, 100
+		if strings.HasSuffix(r.URL.Path, "/2") {
+			first, last = 101, 105
+		}
+		text := fmt.Sprintf("pages %d-%d 庄子齐物论研究", first, last)
+		md := "![image](images/0.jpg) <img src=\"images/0.jpg\">\n\n" + text
+		list, _ := json.Marshal([]map[string]any{{
+			"type": "text", "text": text, "page_idx": 0, "bbox": []int{0, 0, 100, 100},
+		}, {
+			"type": "image", "img_path": "images/0.jpg", "page_idx": 2,
+		}})
+		z := zip.NewWriter(w)
+		for name, data := range map[string][]byte{
+			"full.md": []byte(md), "images/0.jpg": createTestPNG(128, 128), "book_content_list.json": list,
+		} {
+			f, err := z.Create(name)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_, _ = f.Write(data)
+		}
+		if err := z.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func mockCloudArtifact(t *testing.T, artifact http.HandlerFunc) (*MinerUCloudReader, *atomic.Int32) {
+	t.Helper()
 	var uploads atomic.Int32
 	var batches atomic.Int32
+	var ids sync.Map
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost:
 			id := batches.Add(1)
+			var request struct {
+				Files []map[string]string `json:"files"`
+			}
+			if json.NewDecoder(r.Body).Decode(&request) != nil || len(request.Files) != 1 || request.Files[0]["data_id"] == "" {
+				t.Error("missing upload identity")
+				http.Error(w, "invalid", 400)
+				return
+			}
+			ids.Store(fmt.Sprint(id), request.Files[0]["data_id"])
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 0, "data": map[string]any{
 					"batch_id": fmt.Sprint(id), "file_urls": []string{server.URL + "/upload"},
 				},
 			})
 		case r.Method == http.MethodPut:
+			if r.Header.Get("Authorization") != "" {
+				t.Error("unexpected cloud credentials on upload")
+			}
 			data, err := io.ReadAll(r.Body)
 			if err != nil || !bytes.HasPrefix(data, []byte("%PDF")) {
 				t.Error("missing PDF upload")
@@ -137,37 +182,14 @@ func mockSplitCloud(t *testing.T) (*MinerUCloudReader, *atomic.Int32) {
 			uploads.Add(1)
 		case strings.HasPrefix(r.URL.Path, "/extract-results/batch/"):
 			id := strings.TrimPrefix(r.URL.Path, "/extract-results/batch/")
+			dataID, _ := ids.Load(id)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 0, "data": map[string]any{
-					"extract_result": []map[string]string{{"state": "done", "full_zip_url": server.URL + "/zip/" + id}},
+					"batch_id": id, "extract_result": []map[string]string{{"data_id": dataID.(string), "state": "done", "full_zip_url": server.URL + "/zip/" + id}},
 				},
 			})
 		case strings.HasPrefix(r.URL.Path, "/zip/"):
-			first, last := 1, 100
-			if strings.HasSuffix(r.URL.Path, "/2") {
-				first, last = 101, 105
-			}
-			text := fmt.Sprintf("pages %d-%d 庄子齐物论研究", first, last)
-			md := "![image](images/0.jpg) <img src=\"images/0.jpg\">\n\n" + text
-			list, _ := json.Marshal([]map[string]any{{
-				"type": "text", "text": text, "page_idx": 0, "bbox": []int{0, 0, 100, 100},
-			}, {
-				"type": "image", "img_path": "images/0.jpg", "page_idx": 2,
-			}})
-			z := zip.NewWriter(w)
-			for name, data := range map[string][]byte{
-				"full.md": []byte(md), "images/0.jpg": createTestPNG(128, 128), "book_content_list.json": list,
-			} {
-				f, err := z.Create(name)
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				_, _ = f.Write(data)
-			}
-			if err := z.Close(); err != nil {
-				t.Error(err)
-			}
+			artifact(w, r)
 		default:
 			t.Errorf("unexpected request %s", r.URL.Path)
 			http.NotFound(w, r)

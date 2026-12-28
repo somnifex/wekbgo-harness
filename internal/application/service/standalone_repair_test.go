@@ -192,7 +192,10 @@ func TestStandaloneAtomicWritesPostgres(t *testing.T) {
 	})
 	t.Run("FAQ replacement rollback and replay", func(t *testing.T) {
 		for _, stmt := range []string{
-			"CREATE TEMP TABLE knowledges(id text primary key,knowledge_base_id text,type text,storage_size bigint,updated_at timestamptz,processed_at timestamptz,deleted_at timestamptz)",
+			"CREATE TEMP TABLE knowledges(id text primary key,knowledge_base_id text,type text,storage_size bigint,updated_at timestamptz,processed_at timestamptz,deleted_at timestamptz,parse_status text default 'completed')",
+			"CREATE TEMP TABLE storage_usage(object_bytes bigint,index_bytes bigint)",
+			"INSERT INTO storage_usage VALUES(0,10)",
+			"CREATE TEMP TABLE system_settings(key text primary key,value jsonb)",
 			"CREATE TEMP TABLE task_scopes(id text primary key,source_id text, kind text,faq_cleanup jsonb)",
 			"INSERT INTO knowledges VALUES('doc','kb','faq',10,now(),NULL,NULL)",
 		} {

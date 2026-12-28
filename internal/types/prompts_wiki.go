@@ -595,3 +595,9 @@ func WikiGranularityGuidance(granularity string) string {
 		return WikiGranularityGuidanceStandard
 	}
 }
+
+// Preserve the original language and provenance through hierarchical reduction.
+const WikiSummarySegmentPrompt = `Summarize this section in {{.Language}}. Preserve names, facts, exceptions, numbers, links and image placeholders. Only use information present in the section. Return the concise section text alone.
+{{.Content}}`
+const WikiSummaryReducePrompt = `Combine these ordered section summaries in {{.Language}}. Deduplicate repeated context and preserve distinct facts and source links. Return only the combined summary.
+{{.Content}}`

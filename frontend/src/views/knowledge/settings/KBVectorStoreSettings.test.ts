@@ -20,6 +20,8 @@ test('普通用户只能选择已有向量存储，管理员返回后刷新选�
   const vm = mount('create')
   await flush()
   assert.equal(vm.userStores.length, 1)
+  assert.equal(vm.compatible({ available: false }), false)
+  assert.equal(vm.compatible({ available: true }), true)
   vm.handleChange('missing')
   vm.handleChange('one')
   vm.goToVectorStoreSettings()

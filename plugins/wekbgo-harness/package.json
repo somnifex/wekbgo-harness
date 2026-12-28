@@ -1,0 +1,21 @@
+{
+  "name": "wekbgo-harness",
+  "version": "0.1.0",
+  "description": "WeKBGo-Harness 个人知识库",
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": ["lib", "skills", "bin", "model", "cordis.patch.yml", "LICENSE", "LICENSE-WeKnora"],
+  "engines": { "node": "^24.22.3 || >=26.13.1", "dsh": ">=0.4.0-rc.1 <0.5.0" },
+  "peerDependencies": { "@deepseek-ai/dsh-tools": ">=0.4.0-rc.1 <0.5.0", "@deepseek-ai/schemastery": "^3.21.0" },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "inject": ["@deepseek-ai/dsh-client-ui-plugin-manager"], "platform": "web" }
+  },
+  "scripts": { "test": "node --test test/*.test.js", "prepack": "node pack.js" }
+}

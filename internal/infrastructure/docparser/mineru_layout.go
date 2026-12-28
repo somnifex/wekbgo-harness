@@ -86,7 +86,7 @@ func decodeMinerUContentList(raw []byte) []minerUContentItem {
 	return items
 }
 
-// minerUContentListFromZip prefers supported MiddleJson 2.0 geometry and
+// minerUContentListFromZip prefers supported MiddleJson 2.x geometry and
 // falls back to legacy content_list.json for older MinerU packages.
 func minerUContentListFromZip(zipData []byte) []byte {
 	zr, err := zip.NewReader(bytes.NewReader(zipData), int64(len(zipData)))
@@ -119,13 +119,13 @@ func minerUContentListFromZip(zipData []byte) []byte {
 		return candidates[i].Name < candidates[j].Name
 	})
 	for _, candidate := range candidates {
-		data, err := readZipEntryCapped(candidate, maxZipEntryBytes)
+		data, err := readZipEntryCapped(candidate, minerUMaxZipEntryBytes())
 		if err != nil {
 			continue
 		}
 		if strings.HasSuffix(strings.ToLower(candidate.Name), "middle_json.json") {
 			var doc minerUMiddle
-			if json.Unmarshal(data, &doc) != nil || doc.Schema != "docvortex.middle" || doc.Version != "2.0" {
+			if json.Unmarshal(data, &doc) != nil || !doc.supported() {
 				continue
 			}
 		}
@@ -191,7 +191,7 @@ func minerUBBox(b []float64) ([]float64, bool) {
 	return out, true
 }
 
-// MiddleJson 2.0 uses [0,1] normalized boxes (NOT legacy 0..1000).
+// MiddleJson 2.0 and 2.1 use [0,1] normalized boxes (NOT legacy 0..1000).
 // Child annotations keep their own geometry. Inline spans have no geometry.
 type minerUMiddleBlock struct {
 	Type      string          `json:"type"`
@@ -210,9 +210,13 @@ type minerUMiddle struct {
 	} `json:"pages"`
 }
 
+func (doc minerUMiddle) supported() bool {
+	return doc.Schema == "docvortex.middle" && (doc.Version == "2.0" || doc.Version == "2.1")
+}
+
 func minerUMiddleSourceBlocks(markdown string, raw []byte) []types.SourceBlock {
 	var doc minerUMiddle
-	if json.Unmarshal(raw, &doc) != nil || doc.Schema != "docvortex.middle" || doc.Version != "2.0" {
+	if json.Unmarshal(raw, &doc) != nil || !doc.supported() {
 		return nil
 	}
 	var units []sourceloc.Unit
@@ -316,7 +320,7 @@ func attachMinerUImageLocators(refs []types.ImageRef, raw []byte, fileType strin
 	raw = bytes.TrimSpace(raw)
 	if len(raw) > 0 && raw[0] == '{' {
 		var doc minerUMiddle
-		if json.Unmarshal(raw, &doc) != nil || doc.Schema != "docvortex.middle" || doc.Version != "2.0" {
+		if json.Unmarshal(raw, &doc) != nil || !doc.supported() {
 			return
 		}
 		var visit func(minerUMiddleBlock, int, string, []float64)

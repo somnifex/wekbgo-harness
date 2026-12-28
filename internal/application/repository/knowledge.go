@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/somnifex/wekbgo/internal/types"
 	"github.com/somnifex/wekbgo/internal/types/interfaces"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var ErrKnowledgeNotFound = errors.New("knowledge not found")
@@ -141,8 +143,6 @@ func applyKnowledgeListFilter(query *gorm.DB, filter types.KnowledgeListFilter) 
 			"%"+escaped+"%", likeEscapeChar, "%"+escaped+"%", likeEscapeChar,
 		)
 	}
-	// FileType and Source share the same special-case routing onto `type` for
-	// the "manual" / "url" values, so callers can pick either control.
 	applyTypeOrFileType := func(q *gorm.DB, val string) *gorm.DB {
 		switch val {
 		case "":
@@ -156,7 +156,9 @@ func applyKnowledgeListFilter(query *gorm.DB, filter types.KnowledgeListFilter) 
 	query = applyTypeOrFileType(query, filter.FileType)
 	if filter.Source != "" {
 		switch filter.Source {
-		case "manual", "url":
+		case "url":
+			query = query.Where("type IN ?", []string{"url", "file_url"})
+		case "manual":
 			query = query.Where("type = ?", filter.Source)
 		default:
 			query = query.Where("channel = ?", filter.Source)
@@ -185,12 +187,7 @@ func applyKnowledgeListFilter(query *gorm.DB, filter types.KnowledgeListFilter) 
 		// An empty path means "the whole knowledge base", so no predicate is
 		// needed; otherwise match the folder itself plus everything below it.
 		if filter.FolderPath != "" {
-			query = query.Where(
-				"(folder_path = ? OR folder_path LIKE ? ESCAPE ?)",
-				filter.FolderPath,
-				escapeLikeKeyword(filter.FolderPath)+"/%",
-				likeEscapeChar,
-			)
+			query = folderTree(query, filter.FolderPath)
 		}
 	}
 	return query
@@ -309,38 +306,30 @@ func (r *knowledgeRepository) RenameKnowledgeFolderPath(
 		return 0, errors.New("source folder path is required")
 	}
 
-	// The rewrite is done row by row rather than with SQL string functions so it
-	// behaves identically on PostgreSQL and SQLite.
-	var rows []*types.Knowledge
-	if err := r.db.WithContext(ctx).
-		Select("id", "folder_path").
-		Where("knowledge_base_id = ? AND (folder_path = ? OR folder_path LIKE ? ESCAPE ?)",
-			kbID, from, escapeLikeKeyword(from)+"/%", likeEscapeChar).
-		Find(&rows).Error; err != nil {
-		return 0, err
-	}
-	if len(rows) == 0 {
-		return 0, nil
-	}
-
-	// Group by destination so each distinct rewrite is a single UPDATE.
-	byTarget := map[string][]string{}
-	for _, row := range rows {
-		suffix := strings.TrimPrefix(row.FolderPath, from)
-		byTarget[types.NormalizeKnowledgeFolderPath(to+suffix)] = append(
-			byTarget[types.NormalizeKnowledgeFolderPath(to+suffix)], row.ID)
-	}
-
 	var affected int64
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		for target, targetIDs := range byTarget {
-			result := tx.Model(&types.Knowledge{}).
-				Where("knowledge_base_id = ? AND id IN (?)", kbID, targetIDs).
-				Updates(map[string]interface{}{"folder_path": target, "updated_at": time.Now()})
-			if result.Error != nil {
-				return result.Error
+		var rows []*types.Knowledge
+		q := folderTree(tx.Select("id", "folder_path").Where("knowledge_base_id = ?", kbID), from).Order("id")
+		if tx.Dialector.Name() == "postgres" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := q.Find(&rows).Error; err != nil {
+			return err
+		}
+		groups := map[string][]string{}
+		for _, row := range rows {
+			groups[row.FolderPath] = append(groups[row.FolderPath], row.ID)
+		}
+		for old, ids := range groups {
+			target := types.NormalizeKnowledgeFolderPath(to + strings.TrimPrefix(old, from))
+			res := tx.Model(&types.Knowledge{}).Where("knowledge_base_id=? AND folder_path=? AND id IN ?", kbID, old, ids).Updates(map[string]interface{}{"folder_path": target, "updated_at": time.Now().UTC()})
+			if res.Error != nil {
+				return res.Error
 			}
-			affected += result.RowsAffected
+			if res.RowsAffected != int64(len(ids)) {
+				return errors.New("folder changed")
+			}
+			affected += res.RowsAffected
 		}
 		return nil
 	})
@@ -683,7 +672,7 @@ func (r *knowledgeRepository) FinalizeSubtask(
 		// Take the same write lock as SetFinalizing before reading the latest
 		// attempt. A separate tracker check would race a newer counter seed.
 		// The no-op UPDATE also acquires SQLite's writer lock before any read.
-		if attempt > 0 {
+		{
 			if err := tx.Model(&types.Knowledge{}).Where("id = ?", id).
 				UpdateColumn("pending_subtasks_count", gorm.Expr("pending_subtasks_count")).Error; err != nil {
 				return err
@@ -693,7 +682,7 @@ func (r *knowledgeRepository) FinalizeSubtask(
 				Select("COALESCE(MAX(attempt), 0)").Scan(&latest).Error; err != nil {
 				return err
 			}
-			if latest > attempt {
+			if latest != attempt {
 				return nil
 			}
 		}
@@ -1216,4 +1205,52 @@ func (r *knowledgeRepository) ListIDsByTagIDs(
 		Distinct("knowledges.id").
 		Pluck("knowledges.id", &ids).Error
 	return ids, err
+}
+
+func folderTree(q *gorm.DB, folder string) *gorm.DB {
+	prefix := folder + "/"
+	pattern := escapeLikeKeyword(folder) + "/%"
+	if q.Dialector.Name() == "sqlite" {
+		return q.Where("(folder_path = ? OR (folder_path LIKE ? ESCAPE ? AND substr(folder_path,1,length(?)) = ?))", folder, pattern, likeEscapeChar, prefix, prefix)
+	}
+	return q.Where("(folder_path = ? OR folder_path LIKE ? ESCAPE ?)", folder, pattern, likeEscapeChar)
+}
+
+// OnlySubtaskReleased permits one recheck after a sibling worker updates the
+// counter. Every field other than the counter and its timestamp must match.
+func OnlySubtaskReleased(before, after *types.Knowledge) bool {
+	if before.ParseStatus != types.ParseStatusFinalizing || after.PendingSubtasksCount >= before.PendingSubtasksCount {
+		return false
+	}
+	prior := *before
+	prior.UpdatedAt = after.UpdatedAt
+	prior.PendingSubtasksCount = after.PendingSubtasksCount
+	return reflect.DeepEqual(&prior, after)
+}
+
+// SaveDocumentSummary compares the source snapshot and the last summary write.
+// Other enrichment workers may change counters while a model is running.
+func SaveDocumentSummary(ctx context.Context, db *gorm.DB, prior, next *types.Knowledge, attempt int) (bool, error) {
+	changed := false
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var stored types.Knowledge
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND knowledge_base_id=?", prior.ID, prior.KnowledgeBaseID).Take(&stored).Error; err != nil {
+			return err
+		}
+		if stored.ParseStatus != types.ParseStatusProcessing && stored.ParseStatus != types.ParseStatusFinalizing && stored.ParseStatus != types.ParseStatusCompleted {
+			return nil
+		}
+		if stored.SummaryStatus != prior.SummaryStatus || stored.Description != prior.Description || stored.FileHash != prior.FileHash || stored.FilePath != prior.FilePath || stored.Source != prior.Source || stored.Title != prior.Title || (!stored.UpdatedAt.Equal(prior.UpdatedAt) && !OnlySubtaskReleased(prior, &stored)) {
+			return nil
+		}
+		n, err := NewKnowledgeSpanRepository(tx).LatestAttempt(ctx, prior.ID)
+		if err != nil || n != attempt {
+			return err
+		}
+		next.UpdatedAt = time.Now().UTC().Truncate(time.Microsecond)
+		result := tx.Model(&stored).Updates(map[string]any{"description": next.Description, "profile": next.Profile, "summary_status": next.SummaryStatus, "updated_at": next.UpdatedAt})
+		changed = result.RowsAffected == 1
+		return result.Error
+	})
+	return changed, err
 }

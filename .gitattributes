@@ -4,3 +4,7 @@ Dockerfile* text eol=lf
 docs/swagger.json text eol=lf
 docs/swagger.yaml text eol=lf
 frontend/package.json text eol=lf
+
+# 插件打包时保留源码、技能与组件清单的换行格式
+plugins/wekbgo-harness/** text=auto eol=lf
+internal/harness/**/*.py text eol=lf

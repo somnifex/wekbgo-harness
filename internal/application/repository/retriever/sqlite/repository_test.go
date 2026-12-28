@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -31,8 +32,21 @@ func newSQLiteRetrieverTestRepository(t *testing.T) *sqliteRepository {
 		require.NoError(t, sqlDB.Close())
 	})
 
-	repository, ok := NewSQLiteRetrieveEngineRepository(db).(*sqliteRepository)
+	repo, err := NewSQLiteRetrieveEngineRepository(db, true)
+	if errors.Is(err, errFTS5ModuleMissing) {
+		t.Skip("requires sqlite_fts5")
+	}
+	require.NoError(t, err)
+	repository, ok := repo.(*sqliteRepository)
 	require.True(t, ok)
+	require.NoError(t, db.Exec(`CREATE TABLE knowledge_bases(id TEXT PRIMARY KEY,deleted_at datetime);
+ CREATE TABLE knowledges(id TEXT,knowledge_base_id TEXT,deleted_at datetime,version_stage boolean DEFAULT false,enable_status TEXT DEFAULT 'enabled',parse_status TEXT DEFAULT 'completed',PRIMARY KEY(id,knowledge_base_id));
+ CREATE TABLE chunks(id TEXT PRIMARY KEY,knowledge_id TEXT DEFAULT 'knowledge',knowledge_base_id TEXT DEFAULT 'kb',deleted_at datetime,chunk_type TEXT,is_enabled BOOLEAN DEFAULT true);
+ CREATE TRIGGER publish_fixture AFTER INSERT ON lite_embeddings BEGIN
+ INSERT OR IGNORE INTO knowledge_bases(id) VALUES(NEW.knowledge_base_id);
+ INSERT OR IGNORE INTO knowledges(id,knowledge_base_id) VALUES(NEW.knowledge_id,NEW.knowledge_base_id);
+ INSERT OR IGNORE INTO chunks(id,knowledge_id,knowledge_base_id) VALUES(NEW.chunk_id,NEW.knowledge_id,NEW.knowledge_base_id);
+ END;`).Error)
 	return repository
 }
 

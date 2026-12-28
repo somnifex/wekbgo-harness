@@ -452,6 +452,8 @@ definitions:
         type: string
       name:
         type: string
+      output_format:
+        type: string
       user:
         type: string
     type: object
@@ -599,13 +601,6 @@ definitions:
     properties:
       configured:
         type: boolean
-    type: object
-  github_com_somnifex_wekbgo_internal_handler_dto.CredentialsResponse:
-    properties:
-      fields:
-        additionalProperties:
-          $ref: '#/definitions/github_com_somnifex_wekbgo_internal_handler_dto.CredentialFieldMetadata'
-        type: object
     type: object
   github_com_somnifex_wekbgo_internal_handler_dto.DataSourceConfigDTO:
     properties:
@@ -909,12 +904,16 @@ definitions:
         items:
           type: string
         type: array
-      api:
-        $ref: '#/definitions/github_com_somnifex_wekbgo_internal_models_api.API'
-      compat:
+      alternate_compat:
+        additionalProperties:
+          type: object
         description: |-
           Compat is the protocol-specific overlay for this model (flat object,
           fields depend on API). Decoded lazily by Resolve.
+        type: object
+      api:
+        $ref: '#/definitions/github_com_somnifex_wekbgo_internal_models_api.API'
+      compat:
         type: object
       context_window:
         type: integer
@@ -999,6 +998,124 @@ definitions:
   github_com_somnifex_wekbgo_internal_models_api.ThinkingLevelMap:
     additionalProperties:
       type: string
+    type: object
+  github_com_somnifex_wekbgo_internal_models_governance.Attempt:
+    properties:
+      actor:
+        type: string
+      audio_seconds:
+        type: number
+      channel_id:
+        type: string
+      cost:
+        type: number
+      currency:
+        type: string
+      id:
+        type: string
+      key_id:
+        type: integer
+      kind:
+        $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.ModelType'
+      knowledge_base_id:
+        type: string
+      knowledge_id:
+        type: string
+      model_id:
+        type: string
+      model_name:
+        type: string
+      reserved_cost:
+        type: number
+      reserved_tokens:
+        type: integer
+      source:
+        type: string
+      started_at:
+        type: string
+      status:
+        type: string
+      task_id:
+        type: string
+      tokens:
+        type: integer
+    type: object
+  github_com_somnifex_wekbgo_internal_models_governance.Policy:
+    properties:
+      cooldown_seconds:
+        type: integer
+      daily_calls:
+        type: integer
+      daily_cost:
+        additionalProperties:
+          format: float64
+          type: number
+        type: object
+      daily_tokens:
+        type: integer
+      failure_threshold:
+        type: integer
+      fallbacks:
+        additionalProperties:
+          items:
+            type: string
+          type: array
+        type: object
+      monthly_calls:
+        type: integer
+      monthly_cost:
+        additionalProperties:
+          format: float64
+          type: number
+        type: object
+      monthly_tokens:
+        type: integer
+      revision:
+        type: integer
+    type: object
+  github_com_somnifex_wekbgo_internal_models_governance.Report:
+    properties:
+      end:
+        type: string
+      models:
+        items:
+          $ref: '#/definitions/github_com_somnifex_wekbgo_internal_models_governance.Usage'
+        type: array
+      recent:
+        items:
+          $ref: '#/definitions/github_com_somnifex_wekbgo_internal_models_governance.Attempt'
+        type: array
+      start:
+        type: string
+      totals:
+        items:
+          $ref: '#/definitions/github_com_somnifex_wekbgo_internal_models_governance.Usage'
+        type: array
+    type: object
+  github_com_somnifex_wekbgo_internal_models_governance.Usage:
+    properties:
+      audio_seconds:
+        type: number
+      calls:
+        type: integer
+      cost:
+        type: number
+      currency:
+        type: string
+      estimated_calls:
+        type: integer
+      model_id:
+        type: string
+      model_name:
+        type: string
+      reserved_cost:
+        type: number
+      reserved_tokens:
+        type: integer
+      tokens:
+        type: integer
+      unknown_calls:
+        type: integer
     type: object
   github_com_somnifex_wekbgo_internal_models_limiter.RuntimeStat:
     properties:
@@ -1173,6 +1290,15 @@ definitions:
         type: string
         x-agent: asr_model_id
     type: object
+  github_com_somnifex_wekbgo_internal_types.ASRConfigOverride:
+    properties:
+      enabled:
+        type: boolean
+      language:
+        type: string
+      model_id:
+        type: string
+    type: object
   github_com_somnifex_wekbgo_internal_types.AdminCreateUserRequest:
     properties:
       email:
@@ -1291,6 +1417,7 @@ definitions:
     - system.user_created
     - system.api_key_created
     - system.api_key_revoked
+    - system.docreader_reconnect
     - system.queue_task_retried
     - system.queue_task_deleted
     - system.queue_task_run_now
@@ -1369,6 +1496,7 @@ definitions:
     - AuditActionSystemUserCreated
     - AuditActionSystemAPIKeyCreated
     - AuditActionSystemAPIKeyRevoked
+    - AuditActionSystemDocReaderReconnect
     - AuditActionSystemQueueTaskRetried
     - AuditActionSystemQueueTaskDeleted
     - AuditActionSystemQueueTaskRunNow
@@ -1811,92 +1939,33 @@ definitions:
   github_com_somnifex_wekbgo_internal_types.ChunkingConfigOverride:
     properties:
       child_chunk_size:
-        description: |-
-          ChildChunkSize is the size of child chunks used for embedding (default: 384).
-          Only used when EnableParentChild is true.
-        maximum: 10000
-        minimum: 1
         type: integer
-        x-agent: true
       chunk_overlap:
-        description: Chunk overlap in characters.
-        maximum: 5000
-        minimum: 0
         type: integer
-        x-agent: true
       chunk_size:
-        description: Chunk size in characters. Empty on create uses the server default.
-        maximum: 10000
-        minimum: 100
         type: integer
-        x-agent: true
       enable_parent_child:
-        description: |-
-          EnableParentChild splits into large parent chunks and small child chunks.
-          Search matches a child and returns its parent.
         type: boolean
-        x-agent: true
       languages:
-        description: Languages hints the splitter, for example de or zh. Empty detects
-          the language from the document.
         items:
           type: string
         type: array
-        x-agent: true
-        x-agent-maximum: "20"
       parent_chunk_size:
-        description: |-
-          ParentChunkSize is the size of parent chunks (default: 4096).
-          Only used when EnableParentChild is true.
-        maximum: 20000
-        minimum: 1
         type: integer
-        x-agent: true
       parser_engine_rules:
-        description: |-
-          ParserEngineRules configures which parser engine to use for each file type.
-          When empty, DefaultParserEngine is used (builtin/simple routing, except
-          types that only a specific engine can parse: ppt/pptx fall back to
-          markitdown). A linked anydoc binding is preferred for every type it
-          converts.
         items:
           $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.ParserEngineRule'
         type: array
-        x-agent: true
-        x-agent-response: true
       separators:
-        description: Separators, in the order they are tried.
         items:
           type: string
         type: array
-        x-agent: true
-        x-agent-maximum: "20"
       strategy:
-        description: |-
-          Strategy selects how documents are split: auto, heading, heuristic,
-          recursive or legacy. Empty keeps the server default.
-        enum:
-        - auto
-        - heading
-        - heuristic
-        - recursive
-        - legacy
         type: string
-        x-agent: true
       table_metadata_instructions:
-        description: TableMetadataInstructions is extra guidance for CSV and Excel
-          summaries. The output format stays fixed.
         type: string
-        x-agent: true
-        x-agent-detail: true
-        x-agent-max-bytes: "4000"
       token_limit:
-        description: TokenLimit inherits the knowledge base budget when nil and disables
-          it when zero.
-        maximum: 100000
-        minimum: 0
         type: integer
-        x-agent: true
     type: object
   github_com_somnifex_wekbgo_internal_types.ClosureBlockers:
     properties:
@@ -2203,6 +2272,27 @@ definitions:
         x-agent-detail: true
         x-agent-max-bytes: "8000"
     type: object
+  github_com_somnifex_wekbgo_internal_types.ExtractConfigOverride:
+    properties:
+      custom_instructions:
+        type: string
+      enabled:
+        type: boolean
+      nodes:
+        items:
+          $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.GraphNode'
+        type: array
+      relations:
+        items:
+          $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.GraphRelation'
+        type: array
+      tags:
+        items:
+          type: string
+        type: array
+      text:
+        type: string
+    type: object
   github_com_somnifex_wekbgo_internal_types.FAQBatchUpsertPayload:
     properties:
       dry_run:
@@ -2466,6 +2556,8 @@ definitions:
       dry_run:
         description: 是否为 dry run 模式
         type: boolean
+      enqueued_at:
+        type: integer
       error:
         description: Error message if failed
         type: string
@@ -2485,6 +2577,8 @@ definitions:
         type: string
       imported_at:
         description: 导入完成时间
+        type: string
+      instance_id:
         type: string
       kb_id:
         description: Knowledge Base ID
@@ -3173,6 +3267,8 @@ definitions:
     type: object
   github_com_somnifex_wekbgo_internal_types.IndexConfig:
     properties:
+      analyzer_mode:
+        type: string
       buckets_num:
         description: 'Doris: number of buckets per table (DISTRIBUTED BY HASH ...
           BUCKETS N)'
@@ -3204,6 +3300,8 @@ definitions:
         type: string
       knn_engine:
         description: 'OpenSearch: k-NN backend ("lucene" | "faiss")'
+        type: string
+      metric_type:
         type: string
       number_of_replicas:
         description: ES, OpenSearch
@@ -3927,13 +4025,13 @@ definitions:
   github_com_somnifex_wekbgo_internal_types.KnowledgeProcessOverrides:
     properties:
       asr_config:
-        $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.ASRConfig'
+        $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.ASRConfigOverride'
       chunking_config:
         $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.ChunkingConfigOverride'
       enable_multimodel:
         type: boolean
       extract_config:
-        $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.ExtractConfig'
+        $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.ExtractConfigOverride'
       graph_enabled:
         type: boolean
       image_actions:
@@ -3977,12 +4075,12 @@ definitions:
           $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.ParserEngineRule'
         type: array
       question_generation_config:
-        $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.QuestionGenerationConfig'
+        $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.QuestionGenerationConfigOverride'
       summary_enabled:
         description: SummaryEnabled defaults to true when omitted for backward compatibility.
         type: boolean
       vlm_config:
-        $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.VLMConfig'
+        $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.VLMConfigOverride'
     type: object
   github_com_somnifex_wekbgo_internal_types.KnowledgeProfile:
     properties:
@@ -4436,6 +4534,12 @@ definitions:
       mineru_cloud_model:
         description: MinerU 云 API 解析参数
         type: string
+      mineru_compatible_api_key:
+        type: string
+      mineru_compatible_base_url:
+        type: string
+      mineru_compatible_model:
+        type: string
       mineru_effort:
         description: 'hybrid: medium/high; empty = server default'
         type: string
@@ -4563,6 +4667,17 @@ definitions:
         minimum: 1
         type: integer
         x-agent: question_count
+    type: object
+  github_com_somnifex_wekbgo_internal_types.QuestionGenerationConfigOverride:
+    properties:
+      custom_instructions:
+        type: string
+      enabled:
+        type: boolean
+      model_id:
+        type: string
+      question_count:
+        type: integer
     type: object
   github_com_somnifex_wekbgo_internal_types.QueueStat:
     properties:
@@ -4757,6 +4872,13 @@ definitions:
       url:
         description: URL to access in external system
         type: string
+    type: object
+  github_com_somnifex_wekbgo_internal_types.RetrievalCapabilities:
+    properties:
+      keyword:
+        type: boolean
+      vector:
+        type: boolean
     type: object
   github_com_somnifex_wekbgo_internal_types.RetrievalConfig:
     properties:
@@ -5703,6 +5825,17 @@ definitions:
         type: string
         x-agent: vlm_model_id
     type: object
+  github_com_somnifex_wekbgo_internal_types.VLMConfigOverride:
+    properties:
+      custom_instructions:
+        type: string
+      description_language:
+        type: string
+      enabled:
+        type: boolean
+      model_id:
+        type: string
+    type: object
   github_com_somnifex_wekbgo_internal_types.VectorStoreFieldInfo:
     properties:
       default: {}
@@ -5744,6 +5877,10 @@ definitions:
     type: object
   github_com_somnifex_wekbgo_internal_types.VectorStoreResponse:
     properties:
+      available:
+        type: boolean
+      capabilities:
+        $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.RetrievalCapabilities'
       connection_config:
         allOf:
         - $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.ConnectionConfig'
@@ -5872,6 +6009,50 @@ definitions:
           summary_model_id.
         type: string
         x-agent: wiki_synthesis_model_id
+    type: object
+  github_com_somnifex_wekbgo_internal_types.WikiDocument:
+    properties:
+      attempts:
+        type: integer
+      can_retry:
+        type: boolean
+      fail_count:
+        type: integer
+      knowledge_id:
+        type: string
+      last_error:
+        type: string
+      model_calls:
+        type: integer
+      page_retries:
+        type: integer
+      pages_done:
+        type: integer
+      pages_total:
+        type: integer
+      parse_status:
+        type: string
+      reported_calls:
+        type: integer
+      title:
+        type: string
+      tokens:
+        type: integer
+      wiki_status:
+        type: string
+      wiki_updated_at:
+        type: string
+    type: object
+  github_com_somnifex_wekbgo_internal_types.WikiDocuments:
+    properties:
+      documents:
+        items:
+          $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.WikiDocument'
+        type: array
+      failed_total:
+        type: integer
+      total:
+        type: integer
     type: object
   github_com_somnifex_wekbgo_internal_types.WikiExtractionGranularity:
     enum:
@@ -6111,6 +6292,12 @@ definitions:
       content:
         description: Full markdown content
         type: string
+      contribution_version:
+        type: integer
+      contributions:
+        items:
+          $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.WikiPageContribution'
+        type: array
       created_at:
         description: Creation time
         type: string
@@ -6222,6 +6409,15 @@ definitions:
           category_path, and title. It keeps large directory listings cheap to sort.
         type: string
     type: object
+  github_com_somnifex_wekbgo_internal_types.WikiPageContribution:
+    properties:
+      content:
+        type: string
+      knowledge_id:
+        type: string
+      title:
+        type: string
+    type: object
   github_com_somnifex_wekbgo_internal_types.WikiPageDetail:
     properties:
       aliases:
@@ -6252,6 +6448,12 @@ definitions:
       content:
         description: Full markdown content
         type: string
+      contribution_version:
+        type: integer
+      contributions:
+        items:
+          $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.WikiPageContribution'
+        type: array
       created_at:
         description: Creation time
         type: string
@@ -7901,7 +8103,6 @@ definitions:
             minItems: 1
             type: array
         required:
-        - chunkSize
         - separators
         type: object
       embeddingModelId:
@@ -8755,6 +8956,8 @@ definitions:
       sync_schedule:
         description: Six-field cron including seconds, optionally prefixed with CRON_TZ=Area/City.
           Empty disables scheduled sync.
+        type: string
+      updated_at:
         type: string
     type: object
   internal_handler.PatchKnowledgeBaseRequest:
@@ -9778,8 +9981,19 @@ definitions:
       credentials:
         additionalProperties: true
         type: object
+      updated_at:
+        type: string
     required:
     - credentials
+    type: object
+  internal_handler.dataSourceCredentialsResponse:
+    properties:
+      fields:
+        additionalProperties:
+          $ref: '#/definitions/github_com_somnifex_wekbgo_internal_handler_dto.CredentialFieldMetadata'
+        type: object
+      updated_at:
+        type: string
     type: object
   internal_handler.docReaderAddressBody:
     properties:
@@ -10242,6 +10456,17 @@ definitions:
         type: string
     required:
     - status
+    type: object
+  internal_handler.wikiRetryRequest:
+    properties:
+      knowledge_ids:
+        items:
+          type: string
+        maxItems: 100
+        minItems: 1
+        type: array
+    required:
+    - knowledge_ids
     type: object
   internal_router.filePreviewResponse:
     properties:
@@ -11536,9 +11761,15 @@ paths:
         "200":
           description: OK
           schema:
-            $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.DataSource'
+            $ref: '#/definitions/github_com_somnifex_wekbgo_internal_handler_dto.DataSourceResponse'
         "400":
           description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "409":
+          description: 数据源已更新
           schema:
             additionalProperties:
               type: string
@@ -11580,7 +11811,7 @@ paths:
             - $ref: '#/definitions/internal_handler.DataResponse'
             - properties:
                 data:
-                  $ref: '#/definitions/github_com_somnifex_wekbgo_internal_handler_dto.CredentialsResponse'
+                  $ref: '#/definitions/internal_handler.dataSourceCredentialsResponse'
               type: object
         "400":
           description: 请求参数错误
@@ -11590,6 +11821,12 @@ paths:
           description: 数据源不存在
           schema:
             $ref: '#/definitions/internal_handler.ErrorResponse'
+        "409":
+          description: 数据源已更新
+          schema:
+            additionalProperties:
+              type: string
+            type: object
       security:
       - Bearer: []
       - ApiKeyAuth: []
@@ -11609,6 +11846,10 @@ paths:
         name: id
         required: true
         type: string
+      - description: 编辑时的数据源更新时间
+        in: query
+        name: updated_at
+        type: string
       - description: 字段名（credentials）
         in: path
         name: field
@@ -11627,6 +11868,12 @@ paths:
           description: 数据源不存在
           schema:
             $ref: '#/definitions/internal_handler.ErrorResponse'
+        "409":
+          description: 数据源已更新
+          schema:
+            additionalProperties:
+              type: string
+            type: object
       security:
       - Bearer: []
       - ApiKeyAuth: []
@@ -11781,9 +12028,9 @@ paths:
         scope: application
   /datasource/{id}/resources:
     get:
-      description: List resources available for sync in the external system. Pass
-        parent_id to lazily load the direct children of a resource (used for large
-        hierarchical sources such as Feishu wiki).
+      description: |-
+        List resources available for sync in the external system. Pass parent_id to lazily load the direct children of a resource (used for large hierarchical sources such as Feishu wiki).
+        Requests with page_size, cursor or query return ResourcePage with resources and next_cursor.
       parameters:
       - description: Data source ID
         in: path
@@ -11796,6 +12043,20 @@ paths:
         name: parent_id
         type: string
         x-agent: true
+      - description: Page length, 1 to 100
+        in: query
+        maximum: 100
+        minimum: 1
+        name: page_size
+        type: integer
+      - description: Opaque continuation token
+        in: query
+        name: cursor
+        type: string
+      - description: Drive search keywords
+        in: query
+        name: query
+        type: string
       produces:
       - application/json
       responses:
@@ -11932,6 +12193,12 @@ paths:
           description: OK
           schema:
             $ref: '#/definitions/github_com_somnifex_wekbgo_internal_handler_dto.DataSourceResponse'
+        "409":
+          description: 数据源已更新
+          schema:
+            additionalProperties:
+              type: string
+            type: object
       security:
       - Bearer: []
       - ApiKeyAuth: []
@@ -17798,6 +18065,112 @@ paths:
         anyOf:
         - ingest
         scope: application
+  /knowledgebase/{kb_id}/wiki/documents:
+    get:
+      parameters:
+      - description: 知识库 ID
+        in: path
+        name: kb_id
+        required: true
+        type: string
+      - description: 处理状态
+        enum:
+        - failed
+        - partial
+        - completed
+        - running
+        - pending
+        - skipped
+        - not_started
+        in: query
+        name: status
+        type: string
+      - description: 页码
+        in: query
+        maximum: 10000
+        minimum: 1
+        name: page
+        type: integer
+      - description: 每页条数
+        in: query
+        maximum: 100
+        minimum: 1
+        name: page_size
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/internal_handler.SuccessResponse'
+            - properties:
+                data:
+                  $ref: '#/definitions/github_com_somnifex_wekbgo_internal_types.WikiDocuments'
+              type: object
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_handler.ErrorResponse'
+      security:
+      - Bearer: []
+      - ApiKeyAuth: []
+      summary: 查询 Wiki 文档处理进度
+      tags:
+      - Wiki
+      x-api-key:
+        anyOf:
+        - retrieve
+        scope: application
+  /knowledgebase/{kb_id}/wiki/documents/retry:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: 知识库 ID
+        in: path
+        name: kb_id
+        required: true
+        type: string
+      - description: 选择 1 至 100 份文档
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/internal_handler.wikiRetryRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/internal_handler.SuccessResponse'
+            - properties:
+                data:
+                  additionalProperties:
+                    type: integer
+                  type: object
+              type: object
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_handler.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/internal_handler.ErrorResponse'
+      security:
+      - Bearer: []
+      - ApiKeyAuth: []
+      summary: 重试指定 Wiki 文档
+      tags:
+      - Wiki
+      x-api-key:
+        anyOf:
+        - ingest
+        scope: application
   /knowledgebase/{kb_id}/wiki/folders:
     get:
       description: Retrieve the direct child folders of a parent folder (parent_id
@@ -19547,6 +19920,102 @@ paths:
         anyOf:
         - manage_models
         scope: platform
+  /model-governance/policy:
+    get:
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/internal_handler.DataResponse'
+            - properties:
+                data:
+                  $ref: '#/definitions/github_com_somnifex_wekbgo_internal_models_governance.Policy'
+              type: object
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/internal_handler.ErrorResponse'
+      security:
+      - Bearer: []
+      summary: 查询模型预算和备选模型
+      tags:
+      - 模型管理
+    put:
+      consumes:
+      - application/json
+      parameters:
+      - description: 模型策略
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/github_com_somnifex_wekbgo_internal_models_governance.Policy'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/internal_handler.DataResponse'
+            - properties:
+                data:
+                  $ref: '#/definitions/github_com_somnifex_wekbgo_internal_models_governance.Policy'
+              type: object
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/internal_handler.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/internal_handler.ErrorResponse'
+      security:
+      - Bearer: []
+      summary: 更新模型预算和备选模型
+      tags:
+      - 模型管理
+  /model-governance/usage:
+    get:
+      parameters:
+      - description: 起始日期 YYYY-MM-DD
+        in: query
+        name: start
+        type: string
+      - description: 结束日期 YYYY-MM-DD
+        in: query
+        name: end
+        type: string
+      - description: 最近调用条数
+        in: query
+        maximum: 100
+        minimum: 1
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/internal_handler.DataResponse'
+            - properties:
+                data:
+                  $ref: '#/definitions/github_com_somnifex_wekbgo_internal_models_governance.Report'
+              type: object
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/internal_handler.ErrorResponse'
+      security:
+      - Bearer: []
+      summary: 按 UTC 日期统计模型用量
+      tags:
+      - 模型管理
   /models:
     get:
       consumes:

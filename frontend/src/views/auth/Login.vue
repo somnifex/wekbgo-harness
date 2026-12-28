@@ -451,12 +451,12 @@ onMounted(async () => {
   try {
     const response = await autoSetup()
     if (response.success) {
-      authStore.setLiteMode(true)
+      authStore.setHarnessMode(true)
       await persistLoginResponse(response)
       return
     }
   } catch {
-    // Auto-setup may be unavailable outside the native Lite shell.
+    // Auto-setup may be unavailable outside the native Harness shell.
   }
 
   loadOIDCConfig()

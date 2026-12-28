@@ -1,4 +1,4 @@
-import hljs from 'highlight.js'
+import { highlightCode, fenceLanguage } from './codeHighlight.ts'
 import { Marked, Renderer } from 'marked'
 import markedKatex from 'marked-katex-extension'
 
@@ -8,27 +8,12 @@ import { stripDuplicateLeadingH1 } from './markdownTitleDedupe.ts'
 import { escapeHTML, safeMarkdownToHTML, sanitizeDocumentPreviewHTML } from './security.ts'
 
 const PREVIEW_IMAGE_ATTRIBUTES = 'loading="lazy" decoding="async" fetchpriority="low"'
-const HIGHLIGHT_AUTO_MAX_CHARS = 32_768
 
 export function isSafePreviewImageHref(href: unknown): href is string {
   if (typeof href !== 'string') return false
   const trimmed = href.trim()
   if (!trimmed || trimmed.startsWith('#')) return false
   return domPurifyAllowedUriRegexp.test(trimmed)
-}
-
-function highlightPreviewCode(source: string, lang?: string): string {
-  if (lang && hljs.getLanguage(lang)) {
-    try {
-      return hljs.highlight(source, { language: lang }).value
-    } catch {
-      // Fall through to auto-detect or plain text.
-    }
-  }
-  if (source.length > HIGHLIGHT_AUTO_MAX_CHARS) {
-    return escapeHTML(source)
-  }
-  return hljs.highlightAuto(source).value
 }
 
 function createPreviewMarkdownRenderer(renderMermaid = false): Renderer {
@@ -45,10 +30,10 @@ function createPreviewMarkdownRenderer(renderMermaid = false): Renderer {
   }
   renderer.code = ({ text, lang }) => {
     const source = typeof text === 'string' ? text : ''
-    if (renderMermaid && /^mermaid(?:\s|$)/i.test(lang?.trim() ?? '')) {
+    if (renderMermaid && fenceLanguage(lang) === 'mermaid') {
       return `<pre data-preview-mermaid><code class="hljs">${escapeHTML(source)}</code></pre>`
     }
-    return `<pre><code class="hljs">${highlightPreviewCode(source, lang)}</code></pre>`
+    return `<pre><code class="hljs">${highlightCode(source, lang).html}</code></pre>`
   }
   return renderer
 }

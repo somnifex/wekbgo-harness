@@ -3,11 +3,11 @@ package docparser
 import (
 	"context"
 	"fmt"
+	secutils "github.com/somnifex/wekbgo/internal/utils"
 	"io"
 	"os"
 	"strconv"
 	"sync"
-	"time"
 
 	docclient "github.com/somnifex/wekbgo/docreader/client"
 	"github.com/somnifex/wekbgo/docreader/proto"
@@ -37,27 +37,35 @@ func getMaxFileSize() int {
 
 // GRPCDocumentReader implements DocumentReader over gRPC.
 type GRPCDocumentReader struct {
-	mu     sync.RWMutex
-	conn   *grpc.ClientConn
-	client proto.DocReaderClient
-	addr   string
+	mu         sync.RWMutex
+	conn       *grpc.ClientConn
+	client     proto.DocReaderClient
+	addr       string
+	closed     bool
+	generation uint64
+	active     *sync.WaitGroup
 }
 
 func NewGRPCDocumentReader(addr string) (*GRPCDocumentReader, error) {
 	p := &GRPCDocumentReader{}
 	if addr != "" {
-		if err := p.connect(addr); err != nil {
+		conn, err := dialReader(addr)
+		if err != nil {
 			return nil, err
 		}
+		p.conn, p.client, p.addr = conn, proto.NewDocReaderClient(conn), addr
 	}
 	return p, nil
 }
 
-func (p *GRPCDocumentReader) connect(addr string) error {
-	authConfig := docclient.LoadAuthConfigFromEnv()
+func dialReader(addr string) (*grpc.ClientConn, error) {
+	authConfig, err := docclient.LoadAuthConfigForAddress(addr)
+	if err != nil {
+		return nil, err
+	}
 	opts, err := authConfig.BuildDialOptions(getMaxMessageSize())
 	if err != nil {
-		return fmt.Errorf("failed to build docreader dial options: %w", err)
+		return nil, fmt.Errorf("failed to build docreader dial options: %w", err)
 	}
 	if authConfig.TLSEnabled {
 		logger.Infof(context.Background(), "TLS enabled for docreader gRPC client")
@@ -69,44 +77,92 @@ func (p *GRPCDocumentReader) connect(addr string) error {
 		)
 	}
 
-	start := time.Now()
-	conn, err := grpc.Dial("dns:///"+addr, opts...)
+	conn, err := grpc.NewClient("dns:///"+addr, opts...)
 	if err != nil {
-		return fmt.Errorf("failed to connect to docreader: %w", err)
+		return nil, err
 	}
-	logger.Infof(context.Background(), "Connected to docreader in %v", time.Since(start))
+	conn.Connect()
+	return conn, nil
+}
 
-	p.conn = conn
-	p.client = proto.NewDocReaderClient(conn)
-	p.addr = addr
+// Retire a connection after its in-flight RPCs have released it. An exchange
+// detaches the wait group under mu so no Add can race the subsequent Wait.
+func retireReader(conn *grpc.ClientConn, active *sync.WaitGroup) error {
+	if conn == nil {
+		return nil
+	}
+	if active == nil {
+		return conn.Close()
+	}
+	go func() { active.Wait(); _ = conn.Close() }()
 	return nil
 }
-
-func (p *GRPCDocumentReader) Reconnect(addr string) error {
+func (p *GRPCDocumentReader) acquireClient() (proto.DocReaderClient, func()) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-
-	if p.conn != nil {
-		_ = p.conn.Close()
-		p.conn = nil
-		p.client = nil
-		p.addr = ""
+	if p.active == nil {
+		p.active = &sync.WaitGroup{}
 	}
-	return p.connect(addr)
+	p.active.Add(1)
+	return p.client, p.active.Done
 }
 
-func (p *GRPCDocumentReader) IsConnected() bool {
+func (p *GRPCDocumentReader) Reconnect(ctx context.Context, addr string) error {
+	addr, _, err := NormalizeReaderAddress(addr, "grpc")
+	if err != nil {
+		return err
+	}
+	if addr == "" {
+		return errNotConnected
+	}
+	if err := secutils.ValidateURLForSSRF(addr); err != nil {
+		return err
+	}
+	p.mu.RLock()
+	closed, generation := p.closed, p.generation
+	p.mu.RUnlock()
+	if closed {
+		return errReaderChanged
+	}
+	ctx, cancel := context.WithTimeout(ctx, reconnectTimeout)
+	defer cancel()
+	conn, err := dialReader(addr)
+	if err != nil {
+		return err
+	}
+	client := proto.NewDocReaderClient(conn)
+	if _, err := client.GetInfo(ctx, &proto.GetInfoRequest{}); err != nil && status.Code(err) != codes.Unimplemented {
+		_ = conn.Close()
+		return err
+	}
+	p.mu.Lock()
+	if p.closed || p.generation != generation || ctx.Err() != nil {
+		p.mu.Unlock()
+		_ = conn.Close()
+		return errReaderChanged
+	}
+	old, active := p.conn, p.active
+	p.conn, p.client, p.addr, p.active = conn, client, addr, nil
+	p.generation++
+	p.mu.Unlock()
+	_ = retireReader(old, active)
+	return nil
+}
+func (p *GRPCDocumentReader) ConnectionInfo() (string, string, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return p.conn != nil
+	return p.addr, "grpc", p.conn != nil
+}
+func (p *GRPCDocumentReader) IsConnected() bool {
+	_, _, connected := p.ConnectionInfo()
+	return connected
 }
 
 // GetVersionInfo queries the running docreader rather than assuming its image
 // matches the app build. Older docreaders return Unimplemented to the caller.
 func (p *GRPCDocumentReader) GetVersionInfo(ctx context.Context) (string, string, error) {
-	p.mu.RLock()
-	client := p.client
-	p.mu.RUnlock()
+	client, release := p.acquireClient()
+	defer release()
 	if client == nil {
 		return "", "", errNotConnected
 	}
@@ -119,19 +175,19 @@ func (p *GRPCDocumentReader) GetVersionInfo(ctx context.Context) (string, string
 
 func (p *GRPCDocumentReader) Close() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.conn != nil {
-		return p.conn.Close()
-	}
-	return nil
+	conn, active := p.conn, p.active
+	p.closed = true
+	p.generation++
+	p.conn, p.client, p.addr, p.active = nil, nil, "", nil
+	p.mu.Unlock()
+	return retireReader(conn, active)
 }
 
 var errNotConnected = status.Error(codes.Unavailable, "docreader service not connected")
 
 func (p *GRPCDocumentReader) Read(ctx context.Context, req *types.ReadRequest) (*types.ReadResult, error) {
-	p.mu.RLock()
-	client := p.client
-	p.mu.RUnlock()
+	client, release := p.acquireClient()
+	defer release()
 	if client == nil {
 		return nil, errNotConnected
 	}
@@ -258,9 +314,8 @@ func (p *GRPCDocumentReader) readUnary(
 }
 
 func (p *GRPCDocumentReader) ListEngines(ctx context.Context, overrides map[string]string) ([]types.ParserEngineInfo, error) {
-	p.mu.RLock()
-	client := p.client
-	p.mu.RUnlock()
+	client, release := p.acquireClient()
+	defer release()
 	if client == nil {
 		return nil, errNotConnected
 	}
@@ -287,9 +342,8 @@ func (p *GRPCDocumentReader) ListEngines(ctx context.Context, overrides map[stri
 // The docreader does the work; a page it declines to improve comes back as
 // fallback=true with no bytes, which the caller reads as "use the original".
 func (p *GRPCDocumentReader) PreprocessImage(ctx context.Context, image []byte) ([]byte, bool, error) {
-	p.mu.RLock()
-	client := p.client
-	p.mu.RUnlock()
+	client, release := p.acquireClient()
+	defer release()
 	if client == nil {
 		return nil, true, errNotConnected
 	}

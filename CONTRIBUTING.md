@@ -1,14 +1,39 @@
-# 参与 WeKBGo 开发
+# 参与 WeKBGo-Harness 开发
 
-[项目首页](README.md) · [文档中心](docs/README.md) · [权限架构](docs/design/permission-architecture.md) · [发布前检查](#发布前检查)
+[项目首页](README.md) · [文档中心](docs/README.md) · [插件开发](#插件开发) · [插件发布](docs/harness/release.md) · [服务端开发](#本地开发)
 
 ## 提交问题或改进建议
 
-说明使用场景、预期行为和最小复现步骤。附上版本、部署方式、数据库类型、浏览器及必要的脱敏日志。涉及权限时，请给出主体类型、目标知识库、库内角色和动作，不要提交真实文档、用户邮箱、访问令牌或完整环境文件。
+说明使用场景、预期行为和最小复现步骤。插件问题请附上操作系统与架构、DSH 和插件版本、检索方式、文档格式及必要的脱敏日志。服务端问题另附部署方式、数据库类型与浏览器版本。涉及权限时，请给出主体类型、目标知识库、库内角色和动作，不要提交真实文档、用户邮箱、访问令牌或完整环境文件。
 
 涉及权限、存储、数据库结构和接口契约的改动，应先说明现有约束、设计选择、受影响的数据与回滚方案，讨论确认后再拆分实现。一般修复建议先用失败用例复现，提交时说明修复后如何验证。
 
-## 本地开发
+## 插件开发
+
+插件与服务端共用部分 Go 代码。开发插件只需准备 Go 1.26 或更新版本、支持 CGO 的 C 编译器、npm 和 Node.js（`^24.22.3` 或 `>=26.13.1`）。在仓库根目录运行以下命令。
+
+~~~powershell
+go test -short -tags sqlite_fts5 ./cmd/wekbgo-harness ./internal/harness/... ./internal/infrastructure/docparser
+go vet -tags sqlite_fts5,wekbgo_harness ./cmd/wekbgo-harness ./internal/harness/... ./internal/infrastructure/docparser
+npm --prefix plugins/wekbgo-harness test
+~~~
+
+| 改动范围 | 代码与验证入口 |
+| --- | --- |
+| 会话工具、管理页、任务和凭据 | [宿主插件](plugins/wekbgo-harness/lib) · [Node 测试](plugins/wekbgo-harness/test) |
+| 文件与版本、混合检索、进程通信 | [原生入口](cmd/wekbgo-harness) · [核心与测试](internal/harness) |
+| 文档解析 | [本地解析器](internal/harness/parser) · [共享解析库](internal/infrastructure/docparser) |
+| 组件与模型 | [离线组件](plugins/wekbgo-harness/components/README.md) · [模型校验](plugins/wekbgo-harness/lib/model.js) |
+
+在插件目录运行 `npm pack` 构建主包。离线构建时将 `WEKBGO_BUILD_MODEL` 设为已校验的模型目录绝对路径，其中需包含 `model.onnx`、`tokenizer.json` 和 `LICENSE`。已有 `model` 目录时构建程序优先检查该目录。Go 模块需预先缓存。
+
+涉及文件写入、取消或关库时，覆盖中断后重试、旧版本冲突和资源释放。使用独立配置及合成样本，避免测试命令触碰个人知识库。详细命令见[专项回归](docs/harness/README.md#复现)和[发布指南](docs/harness/release.md)。
+
+## WeKBGo 服务端
+
+以下步骤适用于 [WeKBGo 服务端](SERVER.md) 及其前端。服务端使用根目录 `VERSION`，插件版本取自[插件清单](plugins/wekbgo-harness/package.json)。
+
+### 本地开发
 
 使用 Go 1.26 或更新版本、支持 CGO 的 C/C++ 工具链、SQLite 开发头文件和 Node.js 24。容器环境见 [Compose 部署](docs/deployment.md)。Windows 开发建议用 WSL，在 Linux 文件系统中执行构建与测试。Windows 与 Linux 之间不要共用 `node_modules`。
 
@@ -22,7 +47,7 @@
 | [frontend](frontend) | Vue 管理界面、集成示例、静态帮助和[品牌资源](docs/design/branding.md) |
 | [schema.sql](internal/database/schema.sql) · [docs](docs/README.md) | 空库初始化、接口契约与开发文档 |
 
-### 后端
+#### 后端
 
 从项目根目录执行。Go 装配和单元测试使用当前模块依赖，避免在测试环境中加载生产凭据。
 
@@ -35,7 +60,7 @@ go vet -mod=readonly -p 2 ./...
 
 若要在宿主机直接运行后端，需提供宿主机可达的数据库、Redis、DocReader 和存储地址。默认 Compose 不发布 PostgreSQL、Redis 和 DocReader 端口。仅开发前端时可以直接复用 Compose 后端。
 
-### 前端
+#### 前端
 
 ```bash
 cd frontend
@@ -54,7 +79,7 @@ npm test -- --test-concurrency=3
 npm run build
 ```
 
-### 接口和文档
+#### 接口和文档
 
 用户操作写入[使用指南](docs/getting-started.md)和[应用帮助](frontend/public/help.html)，部署配置写入[部署指南](docs/deployment.md)，接入示例写入[接口指南](docs/integrations.md)。新增长期维护的说明时，从[文档中心](docs/README.md)添加入口。保留帮助页已有章节 ID，应用会直接跳转到对应章节。
 
@@ -70,7 +95,7 @@ go test -mod=readonly -count=1 ./docs ./internal/router
 
 用 `node scripts/build-api-docs.mjs --check` 检查索引。安装前端依赖后，运行 `node scripts/build-api-docs.mjs --html /tmp/wekbgo-api.html` 生成离线手册。生成的 HTML 作为发布附件保存在仓库外。
 
-## 回归测试
+### 回归测试
 
 PostgreSQL 集成测试需要可丢弃的独立数据库。不要使用开发库或生产库。通过环境变量传入连接字符串，未设置时部分测试会跳过。先运行 `go test -mod=readonly -count=1 ./internal/database` 初始化临时库，再按上面的 `-p 1` 串行执行全量测试。关键词检索测试需单独准备空库。
 
@@ -93,7 +118,7 @@ PostgreSQL 集成测试需要可丢弃的独立数据库。不要使用开发库
 | 存储与任务 | 核对不同存储实例的同名文件、已有文件换绑限制、队列中断恢复、任务执行前撤权、跨库移动和删除后的资源清理 |
 | [外部接入](docs/integrations.md) | 验证未发布、角色撤销、只读和写入。对照 API Key 能力与 MCP 工具范围。启用受托身份或 OIDC 的环境另测真实映射、登录回调和登出 |
 
-## 提交前检查
+### 提交前检查
 
 - 一个改动说明一个目的。列出测试命令及未验证场景，区分单测、模拟接口和真实服务验证。
 - 新增资源入口时补齐授权动作、调用主体、父库解析、失败处理和拒绝测试。权限改动对照[知识库权限架构](docs/design/permission-architecture.md)。
@@ -101,7 +126,7 @@ PostgreSQL 集成测试需要可丢弃的独立数据库。不要使用开发库
 - 核对相对链接、章节锚点、示例命令和静态资源。只提交正式文档使用的脱敏图片。构建目录、临时截图、请求转储和运行日志无需提交。
 - 保留原项目来源、第三方声明和 [WeKBGo 许可证](LICENSE)。再分发时同时检查 [WeKnora 许可](LICENSE-WeKnora)。
 
-## 发布前检查
+### 发布前检查
 
 - [ ] 在[更新日志](CHANGELOG.md)说明影响、部署要求和回退方式。发布版本确定后，同步 [VERSION](VERSION)、[前端版本](frontend/package.json)和[锁文件](frontend/package-lock.json)的根包版本。产品版本和 API 契约版本分别维护。
 - [ ] 运行上面的构建、静态检查和测试。确认 `make docs` 生成结果与本次接口变更一致，记录跳过的测试和未验证的外部服务。

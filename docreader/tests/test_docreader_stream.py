@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
+import docreader.parser.opendataloader_parser as odl
 import docreader.parser.pdf_parser as pdf_parser
 from docreader.main import DocReaderServicer
 from docreader.proto.docreader_pb2 import ReadConfig, ReadRequest
@@ -37,6 +38,26 @@ class _NoopPreprocessRunner:
 
 
 class ReadStreamPDFTest(unittest.TestCase):
+    def test_scanned_fallback_limits_rendered_pages_only(self):
+        def empty_conversion(pdf_path, output_dir, image_dir, **kwargs):
+            with open(os.path.join(output_dir, "scan.md"), "w", encoding="utf-8") as out:
+                out.write("")
+
+        content = _scanned_pdf(600)
+        fallback = odl.OpenDataLoaderParser(file_name="scan.pdf", file_type="pdf")
+        direct = pdf_parser.PDFScannedParser(file_name="scan.pdf", file_type="pdf")
+        with (
+            patch.object(odl, "opendataloader_available", return_value=(True, "")),
+            patch.object(odl, "_run_convert", side_effect=empty_conversion),
+            patch.object(odl, "CONFIG", replace(odl.CONFIG, odl_max_images=500, odl_max_content_chars=0)),
+            patch.object(pdf_parser, "CONFIG", replace(pdf_parser.CONFIG, pdf_render_parallelism=1)),
+        ):
+            for parser, expected in [(fallback, 500), (direct, 600)]:
+                with parser.parse_stream(content) as stream:
+                    self.assertEqual(stream.document.metadata["page_count"], 600)
+                    self.assertEqual(stream.image_count, expected)
+                    self.assertEqual(sum(1 for _ in stream.images), expected)
+
     def test_metadata_precedes_lazy_scanned_page_rendering(self):
         config = ReadConfig()
         config.parser_engine_overrides["pdf_force_scanned"] = "true"

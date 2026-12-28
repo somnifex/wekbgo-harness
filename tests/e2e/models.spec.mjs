@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { channel, login, unique } from './client.mjs'
+import { channel, login, mockOrigin, unique } from './client.mjs'
 
 let api
 test.beforeAll(async () => { api = await login() })
@@ -32,14 +32,14 @@ test('同名并发写入与渠道更新串行化，删除不产生孤立模型',
   const a = await channel(api, 'concurrency')
   const add = () => api('POST', '/models', { ...model, channel_id: a.id }, [201, 400, 409])
   const results = await Promise.all([add(), add(), add(), api('PUT', a.path, { name: unique('updated') })])
-  expect(results.filter(r => r.status === 201)).toHaveLength(1)
+  expect(results.filter(r => r.httpStatus === 201)).toHaveLength(1)
   expect((await api('GET', a.path)).data.model_count).toBe(1)
   const b = await channel(api, 'race')
   const [create, remove] = await Promise.all([
     api('POST', '/models', { ...model, channel_id: b.id }, [201, 404]),
     api('DELETE', b.path, undefined, [200, 409]),
   ])
-  expect([[201, 409], [404, 200]]).toContainEqual([create.status, remove.status])
+  expect([[201, 409], [404, 200]]).toContainEqual([create.httpStatus, remove.httpStatus])
 })
 
 test('轮换凭据、保留未传字段、清除及已存模型复测', async () => {
@@ -47,7 +47,7 @@ test('轮换凭据、保留未传字段、清除及已存模型复测', async ()
   const saved = await api('POST', '/models', { ...model, channel_id: a.id }, 201)
   const check = async () => (await api('POST', '/initialization/remote/check', { modelId: saved.data.id })).data.available
   expect(await check()).toBe(true)
-  await api('PUT', a.path, { base_url: 'http://mock-model:8080/rotated' })
+  await api('PUT', a.path, { base_url: mockOrigin + '/rotated' })
   expect(await check()).toBe(false)
   await api('PUT', a.path + '/credentials', { api_key: 'fixture-b', custom_headers: { 'X-Fixture': 'verified' } })
   await api('PUT', a.path, { name: unique('renamed') })
@@ -67,6 +67,15 @@ test('连接测试不把上游错误和无效向量视为成功', async () => {
     expect((await probe('remote/check', name)).available, name).toBe(false)
   }
   expect((await probe('remote/check', 'compat')).available).toBe(true)
+  for (const mode of ['ok', 'reject', 'reasoning', 'blank', 'length', 'incomplete']) {
+    const vision = await probe('remote/check', 'probe-image-' + mode, { vision: true })
+    expect(vision.available, mode).toBe(mode === 'ok')
+  }
+  const { data: visionModel } = await api('POST', '/models', {
+    channel_id: a.id, name: 'probe-image-ok', type: 'VLLM',
+  }, 201)
+  const savedVision = await api('POST', '/initialization/remote/check', { modelId: visionModel.id, vision: true })
+  expect(savedVision.data.available).toBe(true)
   expect(await probe('embedding/test', 'native')).toMatchObject({ available: true, dimension: 768 })
   expect((await probe('embedding/test', 'empty')).available).toBe(false)
   expect((await probe('embedding/test', 'fixed', { dimension: 1024, supportsDimensionOverride: true })).available).toBe(false)
@@ -78,15 +87,17 @@ test('连接测试不把上游错误和无效向量视为成功', async () => {
   expect(retest.data.available).toBe(false)
   expect((await probe('rerank/check', 'rank')).available).toBe(true)
   const { data: aliyun } = await api('POST', '/model-channels', {
-    name: unique('aliyun'), provider: 'aliyun', api_key: 'fixture-a', base_url: 'http://mock-model:8080/compatible-mode/v1',
+    name: unique('aliyun'), provider: 'aliyun', api_key: 'fixture-a', base_url: mockOrigin + '/compatible-mode/v1',
   })
-  expect(await probe('embedding/test', 'tongyi-embedding-vision-plus', { channelId: aliyun.id }))
+  expect(await probe('embedding/test', 'tongyi-embedding-vision-plus', {
+    channelId: aliyun.id, spec: { compat: { api: 'dashscope-embeddings' }, input: ['text', 'image'] },
+  }))
     .toMatchObject({ available: true, dimension: 1024 })
   const { data: openai } = await api('POST', '/model-channels', {
-    name: unique('asr'), provider: 'openai', api_key: 'fixture-a', base_url: 'http://mock-model:8080/v1',
+    name: unique('asr'), provider: 'openai', api_key: 'fixture-a', base_url: mockOrigin + '/v1',
   })
   expect((await probe('asr/check', 'whisper-1', { channelId: openai.id })).available).toBe(true)
-  await api('PUT', '/model-channels/' + openai.id, { base_url: 'http://mock-model:8080/unavailable' })
+  await api('PUT', '/model-channels/' + openai.id, { base_url: mockOrigin + '/unavailable' })
   expect((await probe('asr/check', 'whisper-1', { channelId: openai.id })).available).toBe(false)
 })
 

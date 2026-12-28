@@ -159,14 +159,19 @@ func splitChunksIntoCitationBatches(chunks []*types.Chunk) []chunkBatch {
 		if c.ChunkType != types.ChunkTypeText && c.ChunkType != "" {
 			continue
 		}
-		filtered = append(filtered, c)
+		parts := splitWikiContentSegments(c.Content, maxRunesPerCitationBatch)
+		for _, part := range parts {
+			copy := *c
+			copy.Content = part
+			filtered = append(filtered, &copy)
+		}
 	}
 	if len(filtered) == 0 {
 		return nil
 	}
 
 	// Preserve document order for human-readable citation
-	sort.Slice(filtered, func(i, j int) bool {
+	sort.SliceStable(filtered, func(i, j int) bool {
 		if filtered[i].ChunkIndex == filtered[j].ChunkIndex {
 			return filtered[i].StartAt < filtered[j].StartAt
 		}

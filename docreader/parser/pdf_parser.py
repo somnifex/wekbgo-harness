@@ -2142,7 +2142,7 @@ class PDFScannedParser(BaseParser):
             logger.exception("PDFScannedParser failed to parse PDF: %s", e)
             raise e
 
-    def parse_stream(self, content: bytes) -> ParsedDocumentStream:
+    def parse_stream(self, content: bytes, max_pages: int | None = None) -> ParsedDocumentStream:
         """Return metadata first and lazily render each scanned page."""
         import pypdfium2 as pdfium
 
@@ -2154,10 +2154,11 @@ class PDFScannedParser(BaseParser):
             finally:
                 _close_pdfium_resource(pdf)
 
+        image_count = min(max_pages, page_count) if max_pages is not None else page_count
         markdown_lines = []
         source_blocks = []
         offset = 0
-        for index in range(page_count):
+        for index in range(image_count):
             page_filename = f"{base_name}_page_{index + 1}.jpg"
             ref_path = f"images/{page_filename}"
             line = f"![{page_filename}]({ref_path})"
@@ -2178,13 +2179,12 @@ class PDFScannedParser(BaseParser):
             metadata={"image_source_type": "scanned_pdf", "page_count": page_count},
             source_blocks=source_blocks,
         )
-        image_count = page_count
-        if page_count == 0:
+        if image_count == 0:
             return ParsedDocumentStream(document=document, image_count=0)
 
         scale = max(1, CONFIG.pdf_render_dpi) / 72
         quality = _normalize_image_quality(CONFIG.pdf_jpeg_quality)
-        indices = list(range(page_count))
+        indices = list(range(image_count))
 
         pdf_path = _write_pdf_temp_file(content)
         return ParsedDocumentStream(

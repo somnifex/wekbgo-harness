@@ -45,6 +45,7 @@ func NoAuth() AuthFunc { return func(*http.Request, []byte) {} }
 
 // Endpoint is everything a protocol client needs to reach one model.
 type Endpoint struct {
+	Billing Billing `json:"-"`
 	// BaseURL is the vendor root without a trailing slash.
 	BaseURL string
 	// URL, when set, is the complete request URL and overrides the protocol
@@ -143,9 +144,18 @@ func (e Endpoint) newPost(ctx context.Context, url string, data []byte, contentT
 // Do sends the request and returns the response. Non-2xx responses are
 // turned into an error carrying the body so callers surface vendor messages.
 func (e Endpoint) Do(req *http.Request) (*http.Response, error) {
+	b, err := e.reserve(req)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := e.httpClient().Do(req)
 	if err != nil {
+		b.finish(Settlement{Status: Unknown})
 		return nil, &TransportError{Op: "send request", Err: err}
+	}
+	if b != nil {
+		b.ReadCloser = resp.Body
+		resp.Body = b
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -195,11 +205,13 @@ func (e Endpoint) roundTrip(req *http.Request, out any) error {
 		return &TransportError{Op: "read response", Err: err}
 	}
 	if out == nil {
+		finishJSON(resp.Body, raw)
 		return nil
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
 		return fmt.Errorf("decode response: %w", err)
 	}
+	finishJSON(resp.Body, raw)
 	return nil
 }
 

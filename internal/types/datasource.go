@@ -1,9 +1,9 @@
 package types
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
-	"log"
 	"strings"
 	"time"
 
@@ -34,6 +34,7 @@ const (
 	ConnectorTypeGoogleDrive = "google_drive"
 	ConnectorTypeOneDrive    = "onedrive"
 	ConnectorTypeDingTalk    = "dingtalk"
+	ConnectorTypeWeComDrive  = "wecom_drive"
 	ConnectorTypeWebCrawler  = "web_crawler"
 	ConnectorTypeSlack       = "slack"
 	ConnectorTypeIMAP        = "imap"
@@ -270,6 +271,11 @@ func (d *DataSourceConfig) StripNonSecretCredentials(connectorType string) {
 }
 
 // Resource represents a syncable resource (document, folder, space) from external system
+type ResourcePage struct {
+	Resources  []Resource `json:"resources"`
+	NextCursor string     `json:"next_cursor,omitempty"`
+}
+
 type Resource struct {
 	// Unique identifier in the external system
 	ExternalID string `json:"external_id" extensions:"x-agent"`
@@ -525,45 +531,63 @@ type DataSourceSyncPayload struct {
 	MaxItems int `json:"max_items,omitempty"`
 }
 
-// ToJSON converts a DataSourceConfig to the JSON blob stored in
-// DataSource.Config.
-//
-// When SYSTEM_AES_KEY is configured, every string value inside
-// Credentials is AES-256-GCM encrypted before serialization. Non-string
-// values (numbers, bools, nested objects) pass through untouched. This is
-// the only write path through which credentials reach the DB (the GORM
-// JSON type itself is a byte passthrough), so encrypting here is
-// sufficient to keep DataSource.Config at rest fully encrypted.
-//
-// Encryption operates on a shallow copy of Credentials to avoid mutating
-// the caller's in-memory map (subsequent reads would otherwise see
-// ciphertext).
-func (d *DataSourceConfig) ToJSON() (JSON, error) {
+// Only call this on detached JSON values so the caller's credentials are unchanged.
+func transformCredentials(value any, transform func(string) (string, error)) (any, error) {
+	switch v := value.(type) {
+	case string:
+		return transform(v)
+	case map[string]any:
+		for k, child := range v {
+			item, err := transformCredentials(child, transform)
+			if err != nil {
+				return nil, err
+			}
+			v[k] = item
+		}
+	case []any:
+		for i, child := range v {
+			item, err := transformCredentials(child, transform)
+			if err != nil {
+				return nil, err
+			}
+			v[i] = item
+		}
+	}
+	return value, nil
+}
+
+// ToJSON is idempotent for stored values. Dedicated credential writes receive
+// plaintext and must not treat a user-supplied prefix as an existing envelope.
+func (d *DataSourceConfig) ToJSON() (JSON, error) { return d.encodeCredentials(utils.EncryptAESGCM) }
+func (d *DataSourceConfig) WithNewCredentials() (JSON, error) {
+	return d.encodeCredentials(utils.EncryptNewSecret)
+}
+
+func (d *DataSourceConfig) encodeCredentials(encrypt func(string, []byte) (string, error)) (JSON, error) {
 	if d == nil {
 		return nil, nil
 	}
 	out := *d
-	if key := utils.GetAESKey(); key != nil && len(out.Credentials) > 0 {
-		encCreds := make(map[string]interface{}, len(out.Credentials))
-		for k, v := range out.Credentials {
-			if s, ok := v.(string); ok && s != "" {
-				if enc, err := utils.EncryptAESGCM(s, key); err == nil {
-					encCreds[k] = enc
-					continue
-				}
-			}
-			encCreds[k] = v
+	if len(d.Credentials) != 0 {
+		key := utils.GetAESKey()
+		// Detach typed maps and slices as JSON containers while preserving integer precision.
+		data, err := json.Marshal(d.Credentials)
+		if err != nil {
+			return nil, err
 		}
-		out.Credentials = encCreds
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.UseNumber()
+		out.Credentials = nil
+		if err := decoder.Decode(&out.Credentials); err != nil {
+			return nil, err
+		}
+		if _, err := transformCredentials(out.Credentials, func(s string) (string, error) { return encrypt(s, key) }); err != nil {
+			return nil, err
+		}
 	}
-	bytes, err := json.Marshal(&out)
-	if err != nil {
-		return nil, err
-	}
-	return JSON(bytes), nil
+	return json.Marshal(out)
 }
 
-// ToJSON converts a value to JSON type
 func (r *SyncCursor) ToJSON() (JSON, error) {
 	if r == nil {
 		return nil, nil
@@ -587,48 +611,70 @@ func (r *SyncResult) ToJSON() (JSON, error) {
 	return JSON(bytes), nil
 }
 
-// ParseConfig deserializes DataSource.Config and decrypts any encrypted
-// Credentials entries.
-//
-// DecryptStoredSecret transparently handles three cases per credential:
-//   - empty string: untouched
-//   - legacy plaintext (no enc:v1: prefix): returned as-is, so historical
-//     rows continue to work without a migration step
-//   - enc:v1: encrypted: decrypted with SYSTEM_AES_KEY; missing/rotated
-//     key surfaces as an error so we fail loudly rather than handing
-//     ciphertext to the upstream connector as the credential
-func (d *DataSource) ParseConfig() (*DataSourceConfig, error) {
+// StoredConfig reads the envelope without interpreting credential values.
+func (d *DataSource) StoredConfig() (*DataSourceConfig, error) {
 	if len(d.Config) == 0 {
 		return nil, nil
 	}
-	var config DataSourceConfig
-	if err := json.Unmarshal(d.Config, &config); err != nil {
+	var cfg DataSourceConfig
+	if err := json.Unmarshal(d.Config, &cfg); err != nil {
 		return nil, err
 	}
-	for k, v := range config.Credentials {
-		s, ok := v.(string)
-		if !ok || s == "" {
-			continue
-		}
-		if plain, ok := utils.DecryptStoredSecretLenient(s); ok {
-			config.Credentials[k] = plain
-			continue
-		}
-		// Same rationale as the other Scan paths: don't fail the load —
-		// blank the field so the row stays visible. ParseConfig callers
-		// then see an empty credential string; HasCredentials() returns
-		// false; the UI surfaces "credential not configured" and the
-		// user can re-enter without losing the rest of the data source.
-		log.Printf(
-			"[crypto] datasource credential %q: decrypt failed (SYSTEM_AES_KEY missing/rotated?), treating as unconfigured",
-			k,
-		)
-		config.Credentials[k] = ""
-	}
-	return &config, nil
+	return &cfg, nil
 }
 
-// ParseSyncCursor parses the cursor JSON
+// PreserveCredentials copies the stored subtree without parsing its values.
+// Ordinary edits may only replace the non-secret connector settings.
+func PreserveDataSourceCredentials(old, next JSON) (JSON, error) {
+	if len(next) == 0 {
+		return old, nil
+	}
+	var existing, incoming map[string]json.RawMessage
+	if len(old) > 0 {
+		if err := json.Unmarshal(old, &existing); err != nil {
+			return nil, err
+		}
+	}
+	if err := json.Unmarshal(next, &incoming); err != nil {
+		return nil, err
+	}
+	if incoming == nil {
+		return nil, errors.New("invalid data source configuration")
+	}
+	for k := range incoming {
+		if strings.EqualFold(k, "credentials") {
+			delete(incoming, k)
+		}
+	}
+	if stored, ok := existing["credentials"]; ok {
+		incoming["credentials"] = stored
+	}
+	return json.Marshal(incoming)
+}
+
+// ParseConfig keeps the row visible in lists when an old key is unavailable.
+func (d *DataSource) ParseConfig() (*DataSourceConfig, error) { return d.readCredentials(false) }
+
+// ConnectorConfig fails closed when credentials cannot be read.
+func (d *DataSource) ConnectorConfig() (*DataSourceConfig, error) { return d.readCredentials(true) }
+func (d *DataSource) readCredentials(strict bool) (*DataSourceConfig, error) {
+	cfg, err := d.StoredConfig()
+	if err != nil || cfg == nil || cfg.Credentials == nil {
+		return cfg, err
+	}
+	_, err = transformCredentials(cfg.Credentials, func(s string) (string, error) {
+		plain, e := utils.DecryptStoredSecret(s)
+		if !strict && e != nil {
+			return "", nil
+		}
+		return plain, e
+	})
+	if err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
 func (d *DataSource) ParseSyncCursor() (*SyncCursor, error) {
 	if len(d.LastSyncCursor) == 0 {
 		return nil, nil

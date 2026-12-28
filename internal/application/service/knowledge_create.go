@@ -127,6 +127,9 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 
 	// The folder path is rendered as sidebar tree labels, so it goes through the
 	// same input validation as the file name before it is stored.
+	if err := validateKnowledgeNames(safeFilename); err != nil {
+		return nil, err
+	}
 	if folderPath != "" {
 		safeFolderPath, folderValid := secutils.ValidateInput(folderPath)
 		if !folderValid {
@@ -170,8 +173,14 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 		metadataJSON = types.JSON(metadataBytes)
 	}
 
+	if err := ValidateNewProcessSettings(processOverrides); err != nil {
+		return nil, err
+	}
 	eff, err := resolveFileImportProcessConfig(ctx, kb, getFileType(safeFilename), processOverrides, enableMultimodel)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.validateImageModel(ctx, kb, eff, getFileType(safeFilename)); err != nil {
 		return nil, err
 	}
 
@@ -270,6 +279,7 @@ func (s *knowledgeService) enqueueStoredFile(ctx context.Context, kb *types.Know
 
 	lang := types.LanguageFromContextOrDefault(ctx)
 	taskPayload := types.DocumentProcessPayload{
+		MultimodalFromDocument: true,
 
 		KnowledgeID:              knowledge.ID,
 		KnowledgeBaseID:          kbID,
@@ -283,10 +293,10 @@ func (s *knowledgeService) enqueueStoredFile(ctx context.Context, kb *types.Know
 	}
 
 	langfuse.InjectTracing(ctx, &taskPayload)
-	payloadBytes, err := json.Marshal(taskPayload)
+	payloadBytes, err := s.marshalDocumentTask(ctx, knowledge, &taskPayload)
 	if err != nil {
 		logger.Errorf(ctx, "Failed to marshal document process task payload: %v", err)
-		s.markKnowledgeEnqueueFailed(ctx, knowledge)
+		s.markKnowledgeEnqueueFailed(withAttempt(ctx, taskPayload.Attempt), knowledge)
 		recordKBActivity(ctx, s.audit, kbID, types.AuditActionKnowledgeCreated,
 			"knowledge", knowledge.ID, types.AuditOutcomeFailed, map[string]any{
 				"title": knowledge.Title, "source_type": "file", "file_type": knowledge.FileType,
@@ -304,7 +314,7 @@ func (s *knowledgeService) enqueueStoredFile(ctx context.Context, kb *types.Know
 	info, err := s.task.Enqueue(task)
 	if err != nil {
 		logger.Errorf(ctx, "Failed to enqueue document process task: %v", err)
-		s.markKnowledgeEnqueueFailed(ctx, knowledge)
+		s.markKnowledgeEnqueueFailed(withAttempt(ctx, taskPayload.Attempt), knowledge)
 		recordKBActivity(ctx, s.audit, kbID, types.AuditActionKnowledgeCreated,
 			"knowledge", knowledge.ID, types.AuditOutcomeFailed, map[string]any{
 				"title": knowledge.Title, "source_type": "file", "file_type": knowledge.FileType,
@@ -325,10 +335,6 @@ func (s *knowledgeService) enqueueStoredFile(ctx context.Context, kb *types.Know
 		info.Queue,
 		knowledge.ID,
 	)
-
-	if !knowledge.VersionStage {
-		enqueueDataTableSummaryIfNeeded(ctx, s.task, knowledge.ID, safeFilename, getFileType(safeFilename), kb.SummaryModelID, kb.EmbeddingModelID)
-	}
 
 	logger.Infof(ctx, "Knowledge from file created successfully, ID: %s", knowledge.ID)
 	return nil
@@ -405,6 +411,9 @@ func (s *knowledgeService) createKnowledgeFromURL(ctx context.Context,
 
 	// Check if URL already exists in the knowledge base
 
+	if err := validateKnowledgeNames(title); err != nil {
+		return nil, err
+	}
 	fileHash := calculateStr(url)
 	exists, existingKnowledge, err := s.checkKnowledgeForCreation(ctx, kbID, replacement,
 		&types.KnowledgeCheckParams{
@@ -475,6 +484,7 @@ func (s *knowledgeService) createKnowledgeFromURL(ctx context.Context,
 
 	lang := types.LanguageFromContextOrDefault(ctx)
 	taskPayload := types.DocumentProcessPayload{
+		MultimodalFromDocument: true,
 
 		KnowledgeID:              knowledge.ID,
 		KnowledgeBaseID:          kbID,
@@ -486,10 +496,10 @@ func (s *knowledgeService) createKnowledgeFromURL(ctx context.Context,
 	}
 
 	langfuse.InjectTracing(ctx, &taskPayload)
-	payloadBytes, err := json.Marshal(taskPayload)
+	payloadBytes, err := s.marshalDocumentTask(ctx, knowledge, &taskPayload)
 	if err != nil {
 		logger.Errorf(ctx, "Failed to marshal URL process task payload: %v", err)
-		s.markKnowledgeEnqueueFailed(ctx, knowledge)
+		s.markKnowledgeEnqueueFailed(withAttempt(ctx, taskPayload.Attempt), knowledge)
 		recordKBActivity(ctx, s.audit, kbID, types.AuditActionKnowledgeCreated,
 			"knowledge", knowledge.ID, types.AuditOutcomeFailed, map[string]any{
 				"title": knowledge.Title, "source_type": "url", "file_type": knowledge.FileType,
@@ -506,7 +516,7 @@ func (s *knowledgeService) createKnowledgeFromURL(ctx context.Context,
 	info, err := s.task.Enqueue(task)
 	if err != nil {
 		logger.Errorf(ctx, "Failed to enqueue URL process task: %v", err)
-		s.markKnowledgeEnqueueFailed(ctx, knowledge)
+		s.markKnowledgeEnqueueFailed(withAttempt(ctx, taskPayload.Attempt), knowledge)
 		recordKBActivity(ctx, s.audit, kbID, types.AuditActionKnowledgeCreated,
 			"knowledge", knowledge.ID, types.AuditOutcomeFailed, map[string]any{
 				"title": knowledge.Title, "source_type": "url", "file_type": knowledge.FileType,
@@ -635,6 +645,9 @@ func (s *knowledgeService) createKnowledgeFromFileURLWithReplacement(
 
 	// Check for duplicate (by URL hash)
 
+	if err := validateKnowledgeNames(title, displayName); err != nil {
+		return nil, err
+	}
 	fileHash := calculateStr(fileURL)
 	exists, existingKnowledge, err := s.checkKnowledgeForCreation(ctx, kbID, replacement,
 		&types.KnowledgeCheckParams{
@@ -679,10 +692,17 @@ func (s *knowledgeService) createKnowledgeFromFileURLWithReplacement(
 		knowledge.Title = displayName
 	}
 
+	if err := ValidateNewProcessSettings(processOverrides); err != nil {
+		return nil, err
+	}
 	eff, err := resolveFileImportProcessConfig(ctx, kb, fileType, processOverrides, enableMultimodel)
 	if err != nil {
 		return nil, err
 	}
+	if err := s.validateImageModel(ctx, kb, eff, fileType); err != nil {
+		return nil, err
+	}
+
 	if processOverrides != nil {
 		if err := knowledge.SetProcessOverrides(processOverrides); err != nil {
 			logger.Errorf(ctx, "Failed to set process overrides: %v", err)
@@ -710,6 +730,7 @@ func (s *knowledgeService) createKnowledgeFromFileURLWithReplacement(
 
 	lang := types.LanguageFromContextOrDefault(ctx)
 	taskPayload := types.DocumentProcessPayload{
+		MultimodalFromDocument: true,
 
 		KnowledgeID:              knowledge.ID,
 		KnowledgeBaseID:          kbID,
@@ -723,10 +744,10 @@ func (s *knowledgeService) createKnowledgeFromFileURLWithReplacement(
 	}
 
 	langfuse.InjectTracing(ctx, &taskPayload)
-	payloadBytes, err := json.Marshal(taskPayload)
+	payloadBytes, err := s.marshalDocumentTask(ctx, knowledge, &taskPayload)
 	if err != nil {
 		logger.Errorf(ctx, "Failed to marshal file URL process task payload: %v", err)
-		s.markKnowledgeEnqueueFailed(ctx, knowledge)
+		s.markKnowledgeEnqueueFailed(withAttempt(ctx, taskPayload.Attempt), knowledge)
 		recordKBActivity(ctx, s.audit, kbID, types.AuditActionKnowledgeCreated,
 			"knowledge", knowledge.ID, types.AuditOutcomeFailed, map[string]any{
 				"title": knowledge.Title, "source_type": "file_url", "file_type": knowledge.FileType,
@@ -743,7 +764,7 @@ func (s *knowledgeService) createKnowledgeFromFileURLWithReplacement(
 	info, err := s.task.Enqueue(task)
 	if err != nil {
 		logger.Errorf(ctx, "Failed to enqueue file URL process task: %v", err)
-		s.markKnowledgeEnqueueFailed(ctx, knowledge)
+		s.markKnowledgeEnqueueFailed(withAttempt(ctx, taskPayload.Attempt), knowledge)
 		recordKBActivity(ctx, s.audit, kbID, types.AuditActionKnowledgeCreated,
 			"knowledge", knowledge.ID, types.AuditOutcomeFailed, map[string]any{
 				"title": knowledge.Title, "source_type": "file_url", "file_type": knowledge.FileType,
@@ -757,8 +778,6 @@ func (s *knowledgeService) createKnowledgeFromFileURLWithReplacement(
 			"processing_status": "pending", "task_id": info.ID, "trigger": kbActivityTrigger(ctx),
 		})
 	logger.Infof(ctx, "Enqueued file URL process task: id=%s queue=%s knowledge_id=%s", info.ID, info.Queue, knowledge.ID)
-
-	enqueueDataTableSummaryIfNeeded(ctx, s.task, knowledge.ID, fileName, fileType, kb.SummaryModelID, kb.EmbeddingModelID)
 
 	logger.Infof(ctx, "Knowledge from file URL created successfully, ID: %s", knowledge.ID)
 	return knowledge, nil
@@ -826,6 +845,9 @@ func (s *knowledgeService) CreateKnowledgeFromManual(ctx context.Context,
 	}
 
 	fileName := ensureManualFileName(title)
+	if err := validateKnowledgeNames(title, fileName); err != nil {
+		return nil, err
+	}
 	meta := types.NewManualKnowledgeMetadata(cleanContent, status, 1)
 
 	knowledge := &types.Knowledge{
@@ -994,6 +1016,7 @@ func (s *knowledgeService) createKnowledgeFromPassageInternal(ctx context.Contex
 
 		lang := types.LanguageFromContextOrDefault(ctx)
 		taskPayload := types.DocumentProcessPayload{
+			MultimodalFromDocument: true,
 
 			KnowledgeID:              knowledge.ID,
 			KnowledgeBaseID:          kbID,
@@ -1005,10 +1028,10 @@ func (s *knowledgeService) createKnowledgeFromPassageInternal(ctx context.Contex
 		}
 
 		langfuse.InjectTracing(ctx, &taskPayload)
-		payloadBytes, err := json.Marshal(taskPayload)
+		payloadBytes, err := s.marshalDocumentTask(ctx, knowledge, &taskPayload)
 		if err != nil {
 			logger.Errorf(ctx, "Failed to marshal passage process task payload: %v", err)
-			s.markKnowledgeEnqueueFailed(ctx, knowledge)
+			s.markKnowledgeEnqueueFailed(withAttempt(ctx, taskPayload.Attempt), knowledge)
 			recordKBActivity(ctx, s.audit, kbID, types.AuditActionKnowledgeCreated,
 				"knowledge", knowledge.ID, types.AuditOutcomeFailed, map[string]any{
 					"title": knowledge.Title, "source_type": "passage",
@@ -1026,7 +1049,7 @@ func (s *knowledgeService) createKnowledgeFromPassageInternal(ctx context.Contex
 		info, err := s.task.Enqueue(task)
 		if err != nil {
 			logger.Errorf(ctx, "Failed to enqueue passage process task: %v", err)
-			s.markKnowledgeEnqueueFailed(ctx, knowledge)
+			s.markKnowledgeEnqueueFailed(withAttempt(ctx, taskPayload.Attempt), knowledge)
 			recordKBActivity(ctx, s.audit, kbID, types.AuditActionKnowledgeCreated,
 				"knowledge", knowledge.ID, types.AuditOutcomeFailed, map[string]any{
 					"title": knowledge.Title, "source_type": "passage",
@@ -1085,6 +1108,18 @@ func (s *knowledgeService) UpdateManualKnowledge(ctx context.Context,
 		return nil, werrors.NewBadRequestError("仅支持手工知识的在线编辑")
 	}
 
+	oldTitle, oldName := existing.Title, existing.FileName
+	if safeTitle != "" {
+		existing.Title = safeTitle
+	} else if existing.Title == "" {
+		existing.Title = fmt.Sprintf("手工知识-%s", time.Now().Format("20060102-150405"))
+	}
+	existing.FileName = ensureManualFileName(existing.Title)
+	if oldTitle != existing.Title || oldName != existing.FileName {
+		if err := validateKnowledgeNames(existing.Title, existing.FileName); err != nil {
+			return nil, err
+		}
+	}
 	var version int
 	if meta, err := existing.ManualMetadata(); err == nil && meta != nil {
 		version = meta.Version + 1
@@ -1098,12 +1133,6 @@ func (s *knowledgeService) UpdateManualKnowledge(ctx context.Context,
 		return nil, err
 	}
 
-	if safeTitle != "" {
-		existing.Title = safeTitle
-	} else if existing.Title == "" {
-		existing.Title = fmt.Sprintf("手工知识-%s", time.Now().Format("20060102-150405"))
-	}
-	existing.FileName = ensureManualFileName(existing.Title)
 	existing.FileType = types.KnowledgeTypeManual
 	existing.Type = types.KnowledgeTypeManual
 	existing.Source = types.KnowledgeTypeManual
@@ -1171,6 +1200,7 @@ func (s *knowledgeService) enqueueManualProcessing(ctx context.Context,
 ) (string, error) {
 	requestID, _ := types.RequestIDFromContext(ctx)
 	payload := types.ManualProcessPayload{
+		Attempt:   attemptFromCtx(ctx),
 		RequestId: requestID,
 
 		KnowledgeID:     knowledge.ID,
@@ -1180,6 +1210,13 @@ func (s *knowledgeService) enqueueManualProcessing(ctx context.Context,
 		Language:        types.LanguageFromContextOrDefault(ctx),
 	}
 	langfuse.InjectTracing(ctx, &payload)
+	if payload.Attempt == 0 {
+		n, e := s.prepareDocumentAttempt(ctx, knowledge, payload.LangfuseTraceID)
+		if e != nil {
+			return "", e
+		}
+		payload.Attempt = n
+	}
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal manual process payload: %w", err)
@@ -1202,8 +1239,28 @@ func (s *knowledgeService) markKnowledgeEnqueueFailed(ctx context.Context, knowl
 	if knowledge == nil {
 		return
 	}
-	knowledge.ParseStatus = "failed"
-	knowledge.ErrorMessage = "Failed to enqueue processing task"
+	const message = "Failed to enqueue processing task"
+	if s.db != nil {
+		db := s.db.WithContext(ctx)
+		q := db.Model(&types.Knowledge{}).Where("id=? AND knowledge_base_id=?", knowledge.ID, knowledge.KnowledgeBaseID)
+		if n := attemptFromCtx(ctx); n > 0 {
+			q = currentAttemptQuery(db, knowledge.ID, knowledge.KnowledgeBaseID, n)
+		}
+		result := q.Where("parse_status=? AND updated_at=?", knowledge.ParseStatus, knowledge.UpdatedAt).
+			Where("COALESCE(file_path,'')=? AND COALESCE(file_hash,'')=? AND COALESCE(source,'')=?", knowledge.FilePath, knowledge.FileHash, knowledge.Source).
+			Updates(map[string]any{"parse_status": types.ParseStatusFailed, "error_message": message})
+		if result.Error != nil {
+			logger.Errorf(ctx, "Failed to mark knowledge as failed after enqueue error: %v", result.Error)
+		}
+		if result.RowsAffected != 1 {
+			return
+		}
+	}
+	knowledge.ParseStatus = types.ParseStatusFailed
+	knowledge.ErrorMessage = message
+	if s.db != nil {
+		return
+	}
 	if err := s.repo.UpdateKnowledge(ctx, knowledge); err != nil {
 		logger.Errorf(ctx, "Failed to mark knowledge as failed after enqueue error: %v", err)
 	}
@@ -1211,7 +1268,7 @@ func (s *knowledgeService) markKnowledgeEnqueueFailed(ctx context.Context, knowl
 
 func usesSourceIdentityDuplicateCheck(channel string) bool {
 	switch channel {
-	case types.ConnectorTypeGitLab, types.ChannelConfluence, types.ChannelSeafile, types.ChannelNextcloud:
+	case types.ConnectorTypeGitLab, types.ChannelConfluence, types.ChannelSeafile, types.ChannelNextcloud, types.ChannelWeComDrive:
 		return true
 	default:
 		return false
@@ -1426,8 +1483,10 @@ func (s *knowledgeService) triggerManualProcessing(ctx context.Context,
 	// chunking preview endpoint.
 	clean = chunker.NormalizeLineEndings(clean)
 
-	processOverrides, _ := knowledge.ProcessOverrides()
-	eff := ResolveProcessConfig(kb, processOverrides)
+	eff, err := resolveStoredProcessConfig(kb, knowledge)
+	if err != nil {
+		return err
+	}
 
 	// Normalize inline HTML tables before chunking, for the same reason as the
 	// file-processing path: parser/OCR output may embed raw <table> blocks that

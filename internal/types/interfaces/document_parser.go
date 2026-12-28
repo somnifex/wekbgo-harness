@@ -16,7 +16,9 @@ type DocReader interface {
 // the Python docreader service.
 type DocumentReader interface {
 	DocReader
-	Reconnect(addr string) error
+	Reconnect(ctx context.Context, addr string) error
+	ConnectionInfo() (addr, transport string, connected bool)
+	Close() error
 	IsConnected() bool
 	// ListEngines queries the remote docreader for its registered parser engines.
 	// Returns engines the remote service supports, allowing auto-discovery of

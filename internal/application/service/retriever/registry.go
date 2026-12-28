@@ -103,10 +103,13 @@ func (r *RetrieveEngineRegistry) inFailureCooldown(storeID string) bool {
 }
 
 // markBuildFailed starts the cooldown for a store whose engine build failed.
-func (r *RetrieveEngineRegistry) markBuildFailed(storeID string) {
+func (r *RetrieveEngineRegistry) markBuildFailed(storeID string, gen uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.storeGen[storeID] != gen {
+		return
+	}
 	if r.failedUntil == nil {
 		r.failedUntil = make(map[string]time.Time)
 	}
@@ -185,14 +188,26 @@ func (r *RetrieveEngineRegistry) GetAllRetrieveEngineServices() []interfaces.Ret
 // with different StoreIDs (e.g., two Elasticsearch clusters).
 // Upsert semantics: existing entry is overwritten silently.
 func (r *RetrieveEngineRegistry) RegisterWithStoreID(storeID string, svc interfaces.RetrieveEngineService) {
+	if storeID == "" || types.IsEnvStoreID(storeID) || svc == nil {
+		return
+	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
+	old := r.byStoreID[storeID]
 	r.byStoreID[storeID] = svc
-	// Count this alongside unregistrations: an on-demand build that started
-	// earlier must not overwrite the entry published here, which would leave
-	// the engine this call installed orphaned with its connections open.
 	r.bumpGenerationLocked(storeID)
+	delete(r.failedUntil, storeID)
+	r.mu.Unlock()
+	if old != svc {
+		closeEngine(old)
+	}
+}
+
+func closeEngine(svc interfaces.RetrieveEngineService) {
+	if closer, ok := svc.(interface{ Close() error }); ok {
+		if err := closer.Close(); err != nil {
+			logger.Warnf(context.Background(), "Failed to close retired retrieval client: %v", err)
+		}
+	}
 }
 
 // bumpGenerationLocked invalidates any on-demand build already in flight for
@@ -202,6 +217,24 @@ func (r *RetrieveEngineRegistry) bumpGenerationLocked(storeID string) {
 		r.storeGen = make(map[string]uint64)
 	}
 	r.storeGen[storeID]++
+}
+
+// StoreCapabilities never dials a backend or substitutes a different instance.
+func StoreCapabilities(registry interfaces.RetrieveEngineRegistry, store *types.VectorStore) (result types.RetrievalCapabilities) {
+	if registry == nil {
+		return
+	}
+	var engine interfaces.RetrieveEngineService
+	var err error
+	if types.IsEnvStoreID(store.ID) {
+		engine, err = registry.GetRetrieveEngineService(store.EngineType)
+	} else {
+		engine, err = registry.GetByStoreID(store.ID)
+	}
+	if err == nil && engine != nil && engine.EngineType() == store.EngineType {
+		result.Add(engine.Support())
+	}
+	return
 }
 
 func (r *RetrieveEngineRegistry) GetByStoreID(storeID string) (interfaces.RetrieveEngineService, error) {
@@ -226,7 +259,7 @@ func (r *RetrieveEngineRegistry) GetOrLoadByStoreID(
 	if svc, err := r.GetByStoreID(storeID); err == nil {
 		return svc, nil
 	}
-	if r.repo == nil || r.factory == nil {
+	if storeID == "" || types.IsEnvStoreID(storeID) || r.repo == nil || r.factory == nil {
 		return nil, ErrVectorStoreNotFound
 	}
 	if r.inFailureCooldown(storeID) {
@@ -237,7 +270,7 @@ func (r *RetrieveEngineRegistry) GetOrLoadByStoreID(
 	// point must prevent the finished engine from being published.
 	gen := r.storeGeneration(storeID)
 
-	key := storeID
+	key := fmt.Sprintf("%s:%d", storeID, gen)
 
 	results := r.doChanJoin(key, func() (res interface{}, err error) {
 		// singleflight re-raises a panic from this function on a goroutine of
@@ -282,7 +315,7 @@ func (r *RetrieveEngineRegistry) GetOrLoadByStoreID(
 			logger.GetLogger(ctx).Errorf(
 				"[retriever.registry] rebuilding engine for store %s failed, "+
 					"retrying no sooner than %s: %v", storeID, rebuildCooldown, err)
-			r.markBuildFailed(storeID)
+			r.markBuildFailed(storeID, gen)
 			return nil, ErrVectorStoreUnavailable
 		}
 		if svc == nil {
@@ -292,6 +325,7 @@ func (r *RetrieveEngineRegistry) GetOrLoadByStoreID(
 			return nil, ErrVectorStoreUnavailable
 		}
 		if !r.registerIfGenUnchanged(storeID, gen, svc) {
+			closeEngine(svc)
 			// The entry changed while this engine was being built, so this one
 			// is stale before it is published. Whatever landed instead is
 			// authoritative; the caller retries and picks it up.
@@ -317,28 +351,22 @@ func (r *RetrieveEngineRegistry) GetOrLoadByStoreID(
 			return nil, result.Err
 		}
 		svc, ok := result.Val.(interfaces.RetrieveEngineService)
-		if !ok {
+		if !ok || r.storeGeneration(storeID) != gen {
 			return nil, ErrVectorStoreUnavailable
 		}
 		return svc, nil
 	}
 }
 
-// UnregisterByStoreID removes an engine service from the byStoreID map.
-// Idempotent: returns silently if the storeID is not found.
-//
-// NOTE: gRPC-based clients (Qdrant, Milvus) hold connections that are not closed here.
-// Known Phase 1 limitation — store deletion is rare, connections cleaned up on process exit.
-// Phase 2 should add Close() to RetrieveEngineService interface and call it here.
+// Retire the generation before closing the old client outside the lock.
 func (r *RetrieveEngineRegistry) UnregisterByStoreID(storeID string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
+	old := r.byStoreID[storeID]
 	delete(r.byStoreID, storeID)
 	r.bumpGenerationLocked(storeID)
-	// Let an operator retry immediately after removing a store rather than
-	// waiting out a cooldown left over from the previous configuration.
 	delete(r.failedUntil, storeID)
+	r.mu.Unlock()
+	closeEngine(old)
 }
 
 // Compile-time assertion: *RetrieveEngineRegistry satisfies the

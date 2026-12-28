@@ -104,12 +104,11 @@ func (r *dorisRepository) BatchSave(ctx context.Context,
 	}
 
 	groups := make(map[int][]*DorisVectorEmbedding)
-	for _, info := range indexInfoList {
-		emb := toDorisVectorEmbedding(info, additionalParams, compatMode)
-		if len(emb.Embedding) == 0 {
-			log.Warnf("[Doris] Skipping empty embedding for chunk %s", info.ChunkID)
-			continue
+	for i, info := range indexInfoList {
+		if info == nil {
+			return fmt.Errorf("missing index info at position %d", i)
 		}
+		emb := toDorisVectorEmbedding(info, additionalParams, compatMode)
 		if err := validateEmbedding(emb.Embedding); err != nil {
 			return fmt.Errorf("invalid embedding for chunk %s: %w", info.ChunkID, err)
 		}
@@ -170,8 +169,18 @@ func (r *dorisRepository) insertRows(ctx context.Context,
 		strings.Join(columns, ", "),
 		strings.Join(parts, ", "),
 	)
-	_, err := r.db.ExecContext(ctx, stmt, args...)
-	return err
+	result, err := r.db.ExecContext(ctx, stmt, args...)
+	if err != nil {
+		return err
+	}
+	written, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check Doris insert: %w", err)
+	}
+	if written != int64(len(rows)) {
+		return fmt.Errorf("Doris inserted %d of %d rows", written, len(rows))
+	}
+	return nil
 }
 
 // replaceRows 在 DUPLICATE KEY 表上显式模拟“按 id 覆盖”的语义。
@@ -384,6 +393,8 @@ func (r *dorisRepository) KeywordsRetrieve(ctx context.Context,
 	whereClause, whereArgs := wb.build()
 
 	var all []*types.IndexWithScore
+	var lastFailure error
+	succeeded := false
 	for _, table := range tables {
 		stmt := fmt.Sprintf(
 			"SELECT %s FROM `%s` WHERE %s AND %s MATCH_ANY ? LIMIT %d",
@@ -395,7 +406,8 @@ func (r *dorisRepository) KeywordsRetrieve(ctx context.Context,
 
 		rows, err := r.db.QueryContext(ctx, stmt, args...)
 		if err != nil {
-			log.Warnf("[Doris] Keyword retrieve in %s failed: %v", table, err)
+			lastFailure = fmt.Errorf("keyword retrieve in %s: %w", table, err)
+			log.Warnf("[Doris] %v", lastFailure)
 			continue
 		}
 		// score 在 KeywordsRetrieve 中固定 1.0，与 Qdrant 行为一致。
@@ -404,7 +416,11 @@ func (r *dorisRepository) KeywordsRetrieve(ctx context.Context,
 		if scanErr != nil {
 			return nil, scanErr
 		}
+		succeeded = true
 		all = append(all, batch...)
+	}
+	if !succeeded {
+		return nil, lastFailure
 	}
 	if len(all) > params.TopK {
 		all = all[:params.TopK]

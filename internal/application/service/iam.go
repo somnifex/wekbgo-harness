@@ -1609,7 +1609,7 @@ func detachCredentialRoles(tx *gorm.DB, users, services any) error {
 	var keys []types.APIKeyRole
 	var endpoints []types.MCPEndpointRole
 	if users != nil {
-		if err := tx.Clauses(clause.Returning{}).Where("user_role_id IN ?", users).Delete(&endpoints).Error; err != nil {
+		if err := tx.Clauses(clause.Returning{}).Where("user_role_id IN (?)", users).Delete(&endpoints).Error; err != nil {
 			return err
 		}
 		if len(endpoints) > 0 {
@@ -1624,10 +1624,10 @@ func detachCredentialRoles(tx *gorm.DB, users, services any) error {
 	}
 	q := tx.Clauses(clause.Returning{})
 	if users != nil {
-		q = q.Where("user_role_id IN ?", users)
+		q = q.Where("user_role_id IN (?)", users)
 	}
 	if services != nil {
-		q = q.Or("service_account_role_id IN ?", services)
+		q = q.Or("service_account_role_id IN (?)", services)
 	}
 	if err := q.Delete(&keys).Error; err != nil {
 		return err

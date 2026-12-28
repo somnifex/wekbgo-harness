@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"database/sql"
 	"encoding/gob"
 	"fmt"
 	"io"
@@ -11,7 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lib/pq"
+
 	"github.com/somnifex/wekbgo/internal/application/access"
 	"github.com/somnifex/wekbgo/internal/application/access/policy"
 	"github.com/somnifex/wekbgo/internal/application/service/retriever"
@@ -86,9 +87,29 @@ func historicalVersion(db *gorm.DB, k *types.Knowledge, n int, body bool) (types
 	return v, e
 }
 
+// Published versions remain readable while background enrichment is running.
+// Mutations still require a completed document through loadUpdateFile.
+func loadVersionFile(db *gorm.DB, kb, id string) (*types.Knowledge, error) {
+	var k types.Knowledge
+	err := db.Where("knowledge_base_id=? AND id=?", kb, id).Where(localFile).
+		Where(`parse_status=? OR (parse_status=? AND EXISTS (
+			SELECT 1 FROM knowledge_versions v WHERE v.knowledge_id=knowledges.id AND v.knowledge_base_id=knowledges.knowledge_base_id))`,
+			types.ParseStatusCompleted, types.ParseStatusProcessing).Take(&k).Error
+	return &k, err
+}
+
 func (s *knowledgeService) ListDocumentVersions(ctx context.Context, kb, id string, n, page int) (any, error) {
-	db := s.db.WithContext(ctx)
-	k, e := loadUpdateFile(db, kb, id)
+	var result any
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var err error
+		result, err = listDocumentVersions(ctx, tx, kb, id, n, page)
+		return err
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	return result, err
+}
+
+func listDocumentVersions(ctx context.Context, db *gorm.DB, kb, id string, n, page int) (any, error) {
+	k, e := loadVersionFile(db, kb, id)
 	if e != nil {
 		return nil, e
 	}
@@ -144,21 +165,24 @@ func (s *knowledgeService) ListDocumentVersions(ctx context.Context, kb, id stri
 }
 
 func (s *knowledgeService) DownloadDocumentVersion(ctx context.Context, kb, id string, n int) (io.ReadCloser, string, error) {
-	db := s.db.WithContext(ctx)
-	k, e := loadUpdateFile(db, kb, id)
-	if e != nil {
-		return nil, "", e
-	}
-	current, e := activeVersion(db, k)
-	if e != nil {
-		return nil, "", e
-	}
-	v := versionInfo(k, current)
-	if n != current {
-		v, e = historicalVersion(db, k, n, false)
+	var v types.DocumentVersion
+	e := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		k, e := loadVersionFile(tx, kb, id)
 		if e != nil {
-			return nil, "", e
+			return e
 		}
+		current, e := activeVersion(tx, k)
+		if e != nil {
+			return e
+		}
+		v = versionInfo(k, current)
+		if n != current {
+			v, e = historicalVersion(tx, k, n, false)
+		}
+		return e
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if e != nil {
+		return nil, "", e
 	}
 	base, e := s.kbService.GetKnowledgeBaseByID(ctx, kb)
 	if e != nil {
@@ -282,6 +306,15 @@ func (v versionSnapshot) storeChunks(tx *gorm.DB) error {
 		}
 		if c.Flags == 0 {
 			unflagged = append(unflagged, c.ID)
+		}
+	}
+	if tx.Dialector.Name() == "sqlite" {
+		chunks := make([]*types.Chunk, len(v.Chunks))
+		for i := range v.Chunks {
+			chunks[i] = &v.Chunks[i]
+		}
+		if err := types.AssignChunkSeqIDs(tx, chunks); err != nil {
+			return err
 		}
 	}
 	if err := tx.CreateInBatches(v.Chunks, 200).Error; err != nil {
@@ -410,18 +443,21 @@ func (s *knowledgeService) publishDocument(ctx context.Context, k *types.Knowled
 		if e != nil {
 			return 0, e
 		}
-		model, e := s.modelService.GetEmbeddingModel(ctx, kb.EmbeddingModelID)
-		if e != nil {
-			return 0, e
-		}
-		dim = model.GetDimensions()
-		if dim <= 0 {
-			return 0, fmt.Errorf("invalid embedding dimension")
+		var model embedding.Embedder
+		if engine.SupportRetriever(types.VectorRetrieverType) {
+			model, e = s.modelService.GetEmbeddingModel(ctx, kb.EmbeddingModelID)
+			if e != nil {
+				return 0, e
+			}
+			dim = model.GetDimensions()
+			if dim <= 0 {
+				return 0, fmt.Errorf("invalid embedding dimension")
+			}
 		}
 		var infos []*types.IndexInfo
 		infos, enabled = versionIndices(v, k, kb)
 		if err := db.Exec(`INSERT INTO knowledge_version_maintenance(id,knowledge_base_id,knowledge_id,vector_store_id,dimension,kb_type,chunk_ids,next_run_at)
- VALUES (?,?,?,?,?,?,?,now()+interval '20 minutes')`, maintenanceID, kb.ID, k.ID, kb.VectorStoreID, dim, kb.Type, pq.Array(fresh)).Error; err != nil {
+ VALUES (?,?,?,?,?,?,?,?)`, maintenanceID, kb.ID, k.ID, kb.VectorStoreID, dim, kb.Type, documentArray(db, fresh), time.Now().UTC().Add(20*time.Minute)).Error; err != nil {
 			return 0, err
 		}
 		defer s.finishVersionMaintenance(context.WithoutCancel(ctx), maintenanceID)
@@ -432,7 +468,7 @@ func (s *knowledgeService) publishDocument(ctx context.Context, k *types.Knowled
 			}
 			infos = infos[n:]
 		}
-		if kb.IsImageVectorEnabled() {
+		if model != nil && kb.IsImageVectorEnabled() {
 			if e = s.indexVersionImages(ctx, engine, model, v, enabled, k.EnableStatus == "enabled"); e != nil {
 				return 0, e
 			}
@@ -456,7 +492,7 @@ func (s *knowledgeService) publishDocument(ctx context.Context, k *types.Knowled
 		actions := []policy.Action{policy.AssetView, policy.ContentEdit}
 		if p.Job != nil {
 			var active bool
-			if err := tx.Raw("SELECT EXISTS(SELECT FROM users WHERE id=? AND is_active AND deleted_at IS NULL)", actor).Scan(&active).Error; err != nil {
+			if err := tx.Raw("SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND is_active AND deleted_at IS NULL)", actor).Scan(&active).Error; err != nil {
 				return err
 			}
 			if !active {
@@ -473,7 +509,7 @@ func (s *knowledgeService) publishDocument(ctx context.Context, k *types.Knowled
 		if err := requireDocumentActions(freshCtx, kb.ID, actions...); err != nil {
 			return err
 		}
-		if e := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?,0))", kb.ID).Error; e != nil {
+		if e := lockDocument(tx, kb.ID); e != nil {
 			return e
 		}
 		ids := []string{k.ID}
@@ -487,8 +523,10 @@ func (s *knowledgeService) publishDocument(ctx context.Context, k *types.Knowled
 		if len(locked) != len(ids) {
 			return app.NewConflictError("document unavailable")
 		}
-		if e := tx.Exec("SELECT id FROM chunks WHERE knowledge_id IN ? AND deleted_at IS NULL ORDER BY id FOR UPDATE", ids).Error; e != nil {
-			return e
+		if tx.Dialector.Name() == "postgres" {
+			if e := tx.Exec("SELECT id FROM chunks WHERE knowledge_id IN ? AND deleted_at IS NULL ORDER BY id FOR UPDATE", ids).Error; e != nil {
+				return e
+			}
 		}
 		for i := range locked {
 			doc := &locked[i]
@@ -531,23 +569,30 @@ func (s *knowledgeService) publishDocument(ctx context.Context, k *types.Knowled
 		next.KnowledgeID = k.ID
 		next.Note = p.Note
 		next.CreatedBy = actor
-		next.CreatedAt = time.Now()
+		next.CreatedAt = time.Now().UTC()
 		next.SourceID = p.SourceID
 		if e = tx.Create(&next).Error; e != nil {
 			return e
 		}
-		if e = tx.Where("knowledge_id IN ? AND knowledge_base_id=?", ids, kb.ID).Delete(&types.Chunk{}).Error; e != nil {
-			return e
-		}
-		if e = v.storeChunks(tx); e != nil {
+		if e = swapDocumentChunks(tx, kb.ID, ids, v); e != nil {
 			return e
 		}
 		if err := retainVersionResources(ctx, tx, k.ID, current, old.Chunks); err != nil {
 			return err
 		}
 		if p.SourceID != "" {
-			if e = tx.Exec(`INSERT INTO resource_bindings(id,resource_id,owner_type,owner_id,relation) SELECT uuid_generate_v4(),resource_id,'knowledge',?,relation FROM resource_bindings WHERE owner_type='knowledge' AND owner_id=? ON CONFLICT DO NOTHING`, k.ID, p.SourceID).Error; e != nil {
+			var bindings []types.ResourceBinding
+			if e = tx.Where("owner_type='knowledge' AND owner_id=?", p.SourceID).Find(&bindings).Error; e != nil {
 				return e
+			}
+			for i := range bindings {
+				bindings[i].ID = uuid.NewString()
+				bindings[i].OwnerID = k.ID
+			}
+			if len(bindings) > 0 {
+				if e = tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(bindings, 200).Error; e != nil {
+					return e
+				}
 			}
 			if e = tx.Exec("DELETE FROM resource_bindings WHERE owner_type='knowledge' AND owner_id=?", p.SourceID).Error; e != nil {
 				return e
@@ -563,24 +608,24 @@ func (s *knowledgeService) publishDocument(ctx context.Context, k *types.Knowled
 		if e = k.SetProcessOverrides(cfg); e != nil {
 			return e
 		}
-		if e = tx.Model(k).Updates(map[string]any{"file_name": v.File.FileName, "file_path": v.File.FilePath, "file_size": v.File.FileSize, "file_hash": v.File.FileHash, "source_file_hash": v.File.SourceFileHash, "file_type": v.File.FileType, "processed_at": time.Now(), "storage_size": v.File.StorageSize, "embedding_model_id": kb.EmbeddingModelID, "metadata": k.Metadata, "description": v.File.Description, "profile": v.File.Profile, "summary_status": v.File.SummaryStatus}).Error; e != nil {
+		if e = tx.Model(k).Updates(map[string]any{"file_name": v.File.FileName, "file_path": v.File.FilePath, "file_size": v.File.FileSize, "file_hash": v.File.FileHash, "source_file_hash": v.File.SourceFileHash, "file_type": v.File.FileType, "processed_at": time.Now().UTC(), "storage_size": v.File.StorageSize, "embedding_model_id": kb.EmbeddingModelID, "metadata": k.Metadata, "description": v.File.Description, "profile": v.File.Profile, "summary_status": v.File.SummaryStatus}).Error; e != nil {
 			return e
 		}
-		if e = tx.Exec("UPDATE knowledge_document_features SET revision='',content_hash='',signature='{}' WHERE knowledge_id=?", k.ID).Error; e != nil {
+		if e = tx.Exec("UPDATE knowledge_document_features SET revision='',content_hash='',signature=? WHERE knowledge_id=?", documentArray(tx, []int32{}), k.ID).Error; e != nil {
 			return e
 		}
-		if e = tx.Exec(`UPDATE knowledge_update_items SET status='superseded',revision=revision+1,processed_at=now() WHERE knowledge_base_id=? AND status='pending' AND (knowledge_id IN ? OR id IN (SELECT item_id FROM knowledge_update_candidates WHERE knowledge_id IN ?))`, kb.ID, ids, ids).Error; e != nil {
+		if e = tx.Exec(`UPDATE knowledge_update_items SET status='superseded',revision=revision+1,processed_at=CURRENT_TIMESTAMP WHERE knowledge_base_id=? AND status='pending' AND (knowledge_id IN ? OR id IN (SELECT item_id FROM knowledge_update_candidates WHERE knowledge_id IN ?))`, kb.ID, ids, ids).Error; e != nil {
 			return e
 		}
 		if p.Job != nil {
-			if e = tx.Model(&detectionTask{}).Where("id=?", p.Job.ID).Updates(map[string]any{"status": "completed", "updated_at": time.Now()}).Error; e != nil {
+			if e = tx.Model(&detectionTask{}).Where("id=?", p.Job.ID).Updates(map[string]any{"status": "completed", "updated_at": time.Now().UTC()}).Error; e != nil {
 				return e
 			}
 		}
 		if engine != nil {
-			return requireChanged(tx.Exec(`UPDATE knowledge_version_maintenance SET chunk_ids=?,version_number=?,source_id=?,enrich=?,next_run_at=now()+interval '2 minutes' WHERE id=? AND version_number=0`, pq.Array(stale), n, p.SourceID, p.Job != nil, maintenanceID))
+			return requireChanged(tx.Exec(`UPDATE knowledge_version_maintenance SET chunk_ids=?,version_number=?,source_id=?,enrich=?,next_run_at=? WHERE id=? AND version_number=0`, documentArray(tx, stale), n, p.SourceID, p.Job != nil, time.Now().UTC().Add(2*time.Minute), maintenanceID))
 		}
-		return tx.Exec(`INSERT INTO knowledge_version_maintenance(id,knowledge_base_id,knowledge_id,dimension,kb_type,chunk_ids,version_number,source_id,enrich,next_run_at) VALUES(?,?,?,0,?,?,?,?,?,now()+interval '2 minutes')`, maintenanceID, kb.ID, k.ID, kb.Type, pq.Array(stale), n, p.SourceID, p.Job != nil).Error
+		return tx.Exec(`INSERT INTO knowledge_version_maintenance(id,knowledge_base_id,knowledge_id,dimension,kb_type,chunk_ids,version_number,source_id,enrich,next_run_at) VALUES(?,?,?,0,?,?,?,?,?,?)`, maintenanceID, kb.ID, k.ID, kb.Type, documentArray(tx, []string{}), n, p.SourceID, p.Job != nil, time.Now().UTC().Add(2*time.Minute)).Error
 	})
 	if e != nil {
 		return 0, e

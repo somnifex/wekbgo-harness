@@ -2,6 +2,7 @@ package asr
 
 import (
 	"context"
+	"github.com/somnifex/wekbgo/internal/models/api"
 	"strings"
 
 	"github.com/somnifex/wekbgo/internal/types"
@@ -52,6 +53,7 @@ type ASR interface {
 
 // Config holds the configuration needed to create an ASR instance.
 type Config struct {
+	Billing   api.Billing `json:"-"`
 	Source    types.ModelSource
 	BaseURL   string
 	ModelName string
@@ -74,6 +76,7 @@ func ConfigFromModel(m *types.Model) *Config {
 	}
 	return &Config{
 		ModelID:       m.ID,
+		Billing:       api.Billing{ChannelID: m.ChannelID},
 		APIKey:        m.Parameters.APIKey,
 		BaseURL:       m.Parameters.BaseURL,
 		ModelName:     m.Name,

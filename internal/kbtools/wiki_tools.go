@@ -948,6 +948,11 @@ func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*
 			body:     page.Content,
 		}
 
+		for _, c := range page.Contributions {
+			if c.Content != "" {
+				resolved.body += "\n\n" + c.Content
+			}
+		}
 		for _, ref := range page.SourceRefs {
 			kid, title := types.ParseWikiSourceRef(ref)
 			if kid == "" {
@@ -1043,6 +1048,26 @@ func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*
 					continue
 				}
 
+				// Scope each contribution independently before rendering or collecting references.
+				copyPage := *page
+				copyPage.Contributions = nil
+				copyPage.SourceRefs = nil
+				allowed := map[string]bool{}
+				for _, ref := range page.SourceRefs {
+					id, _ := types.ParseWikiSourceRef(ref)
+					one := *page
+					one.SourceRefs = types.StringArray{ref}
+					if ok, err := WikiPageInScope(ctx, &one, sc, t.knowledgeService); err == nil && ok && id != "" {
+						allowed[id] = true
+						copyPage.SourceRefs = append(copyPage.SourceRefs, ref)
+					}
+				}
+				for _, c := range page.Contributions {
+					if allowed[c.KnowledgeID] && c.KnowledgeBaseID == actualKBID {
+						copyPage.Contributions = append(copyPage.Contributions, c)
+					}
+				}
+				page = &copyPage
 				hits = append(hits, struct {
 					page *types.WikiPage
 					kbID string
@@ -1449,19 +1474,6 @@ func wikiSearchPattern(query string, regex *bool) (string, bool, error) {
 }
 
 // --- Helper ---
-
-func truncateForSummary(content string, maxLen int) string {
-	// Take first paragraph or first maxLen chars
-	lines := strings.SplitN(content, "\n\n", 2)
-	summary := strings.TrimSpace(lines[0])
-	summary = strings.TrimPrefix(summary, "# ")
-	summary = strings.TrimPrefix(summary, "## ")
-	runes := []rune(summary)
-	if len(runes) > maxLen {
-		return string(runes[:maxLen]) + "..."
-	}
-	return summary
-}
 
 func parseStringOrArray(val any) []string {
 	if val == nil {

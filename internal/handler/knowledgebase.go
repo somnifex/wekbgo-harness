@@ -828,6 +828,17 @@ func (r *UpdateKnowledgeBaseRequest) mergeChunking(current types.ChunkingConfig)
 	if r.Config == nil || r.Config.ChunkingConfig == nil || len(r.chunkingPatch) == 0 {
 		return nil
 	}
+	var patch struct {
+		Size *int `json:"chunk_size"`
+	}
+	if err := json.Unmarshal(r.chunkingPatch, &patch); err != nil {
+		return err
+	}
+	if patch.Size != nil {
+		if err := service.ValidateChunkSize(*patch.Size); err != nil {
+			return err
+		}
+	}
 	if err := json.Unmarshal(r.chunkingPatch, &current); err != nil {
 		return err
 	}

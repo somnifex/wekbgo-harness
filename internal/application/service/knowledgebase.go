@@ -128,6 +128,9 @@ func (s *knowledgeBaseService) CreateKnowledgeBase(ctx context.Context,
 	kb *types.KnowledgeBase,
 ) (*types.KnowledgeBase, error) {
 	// Generate UUID and set creation timestamps
+	if err := validateKnowledgeNames(kb.Name); err != nil {
+		return nil, err
+	}
 	if kb.ID == "" {
 		kb.ID = uuid.New().String()
 	}
@@ -138,6 +141,7 @@ func (s *knowledgeBaseService) CreateKnowledgeBase(ctx context.Context,
 	if uid, ok := types.UserIDFromContext(ctx); ok && !types.IsSyntheticUserID(uid) {
 		kb.CreatorID = uid
 	}
+	useDefaultIndexing := kb.IndexingStrategy.IsZero()
 	kb.EnsureDefaults()
 	if err := validateUpdateThreshold(kb.Type, kb.UpdateThreshold); err != nil {
 		return nil, err
@@ -173,10 +177,16 @@ func (s *knowledgeBaseService) CreateKnowledgeBase(ctx context.Context,
 		}
 	}
 
+	if err := s.validateIndexCapabilities(kb, useDefaultIndexing); err != nil {
+		return nil, err
+	}
 	// The image settings have to survive the same check the settings panel
 	// makes: a pipeline whose every action switch is off would process images
 	// by ignoring them.
 	if err := s.validateImagePipelineConfig(ctx, kb); err != nil {
+		return nil, err
+	}
+	if err := ValidateChunkSize(kb.ChunkingConfig.ChunkSize); err != nil {
 		return nil, err
 	}
 	if err := docparser.ValidateParserEngineRules(kb.ChunkingConfig.ParserEngineRules); err != nil {
@@ -225,6 +235,35 @@ func (s *knowledgeBaseService) applyAndValidateStorageBackend(ctx context.Contex
 	}
 	kb.StorageBackendID = &backend.ID
 	kb.SetStorageProvider(backend.Provider)
+	return nil
+}
+
+func (s *knowledgeBaseService) validateIndexCapabilities(kb *types.KnowledgeBase, defaults bool) error {
+	if s.retrieveEngine == nil || !kb.IndexingStrategy.NeedsEmbedding() {
+		return nil
+	}
+	var caps types.RetrievalCapabilities
+	if kb.HasVectorStore() {
+		svc, err := s.retrieveEngine.GetByStoreID(*kb.VectorStoreID)
+		if err != nil || svc == nil {
+			return apperrors.NewVectorStoreBindingInvalidError("retrieval instance unavailable")
+		}
+		caps.Add(svc.Support())
+	} else {
+		for _, svc := range s.retrieveEngine.GetAllRetrieveEngineServices() {
+			caps.Add(svc.Support())
+		}
+	}
+	if defaults && (caps.Vector || caps.Keyword) {
+		kb.IndexingStrategy.VectorEnabled = caps.Vector
+		kb.IndexingStrategy.KeywordEnabled = caps.Keyword
+	}
+	if kb.IsVectorEnabled() && !caps.Vector {
+		return apperrors.NewVectorStoreBindingInvalidError("retrieval instance does not support vector search")
+	}
+	if kb.IsKeywordEnabled() && !caps.Keyword {
+		return apperrors.NewVectorStoreBindingInvalidError("retrieval instance does not support keyword search")
+	}
 	return nil
 }
 
@@ -462,6 +501,11 @@ func (s *knowledgeBaseService) UpdateKnowledgeBase(ctx context.Context,
 		return nil, err
 	}
 
+	if kb.Name != name {
+		if err := validateKnowledgeNames(name); err != nil {
+			return nil, err
+		}
+	}
 	bindings := KBModelBindings{Vision: vlmConfig}
 	if config != nil {
 		bindings.Summary = config.SummaryModelID
@@ -489,6 +533,11 @@ func (s *knowledgeBaseService) UpdateKnowledgeBase(ctx context.Context,
 	kb.Description = description
 	if config != nil {
 		if config.ChunkingConfig != nil {
+			if kb.ChunkingConfig.ChunkSize != config.ChunkingConfig.ChunkSize {
+				if err := ValidateChunkSize(config.ChunkingConfig.ChunkSize); err != nil {
+					return nil, err
+				}
+			}
 			kb.ChunkingConfig = *config.ChunkingConfig
 			if err := docparser.ValidateParserEngineRules(kb.ChunkingConfig.ParserEngineRules); err != nil {
 				return nil, apperrors.NewBadRequestError(err.Error())

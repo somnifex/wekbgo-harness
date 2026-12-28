@@ -86,3 +86,17 @@ test('preserves an explicit zero chunk overlap when loading saved settings', () 
   assert.doesNotMatch(dialog, /chunk_overlap \|\| 80/)
   assert.doesNotMatch(editor, /chunk_overlap \|\| 80/)
 })
+
+import { editedOverrides } from '../../../utils/editedOverrides.ts'
+
+test('reparse preserves untouched fields, explicit zero and false, and restores inheritance only on request', () => {
+  const defaults = { summary_enabled: true, chunking_config: { chunk_overlap: 80, separators: ['.'] } }
+  const original = { parser_engine_overrides: { mineru_language: 'zh', endpoint: 'private' }, asr_config: { language: 'en' } }
+  assert.equal(editedOverrides(original, defaults, defaults, defaults), undefined)
+  assert.deepEqual(editedOverrides(original, defaults, defaults, defaults, true), {})
+  const changes = { summary_enabled: false, chunking_config: { chunk_overlap: 0, separators: [] } }
+  assert.deepEqual(editedOverrides(original, defaults, defaults, changes), {
+    ...changes, parser_engine_overrides: { mineru_language: 'zh' }, asr_config: { language: 'en' },
+  })
+  assert.deepEqual(editedOverrides(changes, defaults, changes, defaults), {})
+})

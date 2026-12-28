@@ -88,7 +88,7 @@ const (
 func getJwtSecret() string {
 	jwtSecretOnce.Do(func() {
 		envSecret := strings.TrimSpace(os.Getenv("JWT_SECRET"))
-		if envSecret != "" && envSecret != "weknora-jwt-secret" && envSecret != "CHANGE-ME-jwt-secret" {
+		if !secutils.UsesRandomJWTSecret(envSecret) {
 			jwtSecret = envSecret
 			return
 		}

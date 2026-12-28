@@ -11,6 +11,7 @@ set -e
 # Directories that may be bind-mounted and need appuser access
 MOUNT_DIRS=(
     /data/files
+    /data/db
 )
 
 # ─── Docker socket access for the sandbox backend ───

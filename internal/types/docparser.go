@@ -37,11 +37,14 @@ type ReadResult struct {
 
 // ImageRef represents an image reference extracted from the document.
 type ImageRef struct {
-	Filename    string
-	OriginalRef string
-	MimeType    string
-	StorageKey  string
-	ImageData   []byte // inline image bytes (universal fallback for cross-machine deployments)
+	ParserCaption string `json:"-"`
+	// 已完成图像分析或需保留原表人工复核时，避免重复生成描述。
+	SkipMultimodal bool `json:"-"`
+	Filename       string
+	OriginalRef    string
+	MimeType       string
+	StorageKey     string
+	ImageData      []byte // inline image bytes (universal fallback for cross-machine deployments)
 	// SourceLocators preserve positions known by the parser independently of
 	// searchable text, including drawings on pages with no text blocks.
 	SourceLocators SourceLocators

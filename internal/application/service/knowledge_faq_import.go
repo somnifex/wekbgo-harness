@@ -1,12 +1,14 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"io"
 	"runtime"
 	"slices"
@@ -60,16 +62,6 @@ func (s *knowledgeService) UpsertFAQEntries(ctx context.Context,
 	taskID := secutils.GenerateTaskID()
 	var knowledgeID string
 
-	// 检查是否有正在进行的导入任务（通过Redis）
-	runningTaskID, err := s.getRunningFAQImportTaskID(ctx, kbID)
-	if err != nil {
-		logger.Errorf(ctx, "Failed to check running import task: %v", err)
-		// 检查失败不影响导入，继续执行
-	} else if runningTaskID != "" {
-		logger.Warnf(ctx, "Import task already running for KB %s: %s", kbID, runningTaskID)
-		return "", werrors.NewBadRequestError(fmt.Sprintf("该知识库已有导入任务正在进行中（任务ID: %s），请等待完成后再试", runningTaskID))
-	}
-
 	// 确保 FAQ knowledge 存在
 	faqKnowledge, err := s.ensureFAQKnowledge(ctx, kb)
 	if err != nil {
@@ -80,7 +72,8 @@ func (s *knowledgeService) UpsertFAQEntries(ctx context.Context,
 	// 记录任务入队时间
 	enqueuedAt := time.Now().Unix()
 	instanceID := uuid.NewString()
-	runningInfoSet := false
+
+	var taskPayload types.FAQImportPayload
 	enqueueSucceeded := false
 
 	// 设置 KB 的运行中任务信息
@@ -89,22 +82,20 @@ func (s *knowledgeService) UpsertFAQEntries(ctx context.Context,
 		EnqueuedAt: enqueuedAt,
 		InstanceID: instanceID,
 	}); err != nil {
-		logger.Errorf(ctx, "Failed to set running FAQ import task info: %v", err)
-		// 不影响任务执行，继续
-	} else {
-		runningInfoSet = true
+		return "", err
 	}
 	defer func() {
-		if !runningInfoSet || enqueueSucceeded {
+		if enqueueSucceeded {
 			return
 		}
+		s.cleanupFAQEntriesFile(ctx, taskPayload.EntriesURL)
 		if clearErr := s.clearRunningFAQImportInfoIfMatches(ctx, kbID, taskID, instanceID, enqueuedAt); clearErr != nil {
 			logger.Warnf(ctx, "Failed to clear FAQ import running info after setup failure: %v", clearErr)
 		}
 	}()
 
 	// 初始化导入任务状态到Redis
-	progress := &types.FAQImportProgress{
+	progress := &types.FAQImportProgress{InstanceID: instanceID, EnqueuedAt: enqueuedAt,
 		TaskID:        taskID,
 		KBID:          kbID,
 		KnowledgeID:   knowledgeID,
@@ -132,7 +123,7 @@ func (s *knowledgeService) UpsertFAQEntries(ctx context.Context,
 	logger.Info(ctx, "Enqueuing FAQ import task to Asynq")
 
 	// 构建任务 payload
-	taskPayload := types.FAQImportPayload{
+	taskPayload = types.FAQImportPayload{
 
 		TaskID:      taskID,
 		KBID:        kbID,
@@ -162,7 +153,7 @@ func (s *knowledgeService) UpsertFAQEntries(ctx context.Context,
 		logger.Infof(ctx, "FAQ entries size: %d bytes, uploading to object storage", len(entriesData))
 
 		// 上传到私有桶（主桶），任务处理完成后清理
-		fileName, err := faqImportEntriesFileName(taskID, enqueuedAt)
+		fileName, err := faqImportEntriesFileName(instanceID, enqueuedAt)
 		if err != nil {
 			return "", fmt.Errorf("invalid task id for object name: %w", err)
 		}
@@ -192,7 +183,7 @@ func (s *knowledgeService) UpsertFAQEntries(ctx context.Context,
 	if len(payloadBytes) > payloadSizeThreshold && taskPayload.EntriesURL == "" {
 		// payload 太大但还没上传，现在上传
 		entriesData, _ := json.Marshal(payload.Entries)
-		fileName, nameErr := faqImportEntriesFileName(taskID, enqueuedAt)
+		fileName, nameErr := faqImportEntriesFileName(instanceID, enqueuedAt)
 		if nameErr != nil {
 			return "", fmt.Errorf("invalid task id for object name: %w", nameErr)
 		}
@@ -335,12 +326,12 @@ func csvEscape(s string) string {
 }
 
 // saveFAQImportResultToDatabase 保存FAQ导入结果统计到数据库
-func (s *knowledgeService) saveFAQImportResultToDatabase(ctx context.Context,
+func (s *knowledgeService) saveFAQImportResultToDatabase(ctx context.Context, tx *gorm.DB,
 	payload *types.FAQImportPayload, progress *types.FAQImportProgress, originalTotalEntries int,
 ) error {
 	// 获取FAQ知识库实例
 
-	knowledge, err := s.repo.GetKnowledgeByID(ctx, payload.KnowledgeID)
+	knowledge, err := repository.NewKnowledgeRepository(tx).GetKnowledgeByID(ctx, payload.KnowledgeID)
 	if err != nil {
 		return fmt.Errorf("failed to get FAQ knowledge: %w", err)
 	}
@@ -352,7 +343,7 @@ func (s *knowledgeService) saveFAQImportResultToDatabase(ctx context.Context,
 	}
 
 	// 创建导入结果统计
-	importResult := &types.FAQImportResult{
+	importResult := &types.FAQImportResult{InstanceID: payload.InstanceID, EnqueuedAt: payload.EnqueuedAt,
 		TotalEntries:       originalTotalEntries,
 		SuccessCount:       progress.SuccessCount,
 		FailedCount:        progress.FailedCount,
@@ -378,9 +369,15 @@ func (s *knowledgeService) saveFAQImportResultToDatabase(ctx context.Context,
 	}
 
 	// 更新数据库
-	if err := s.repo.UpdateKnowledge(ctx, knowledge); err != nil {
+	if err := requireChanged(tx.Model(knowledge).Where("knowledge_base_id=? AND parse_status<>?", payload.KBID, types.ParseStatusDeleting).Update("metadata", knowledge.Metadata)); err != nil {
 		return fmt.Errorf("failed to update knowledge with import result: %w", err)
 	}
+
+	// Keep the original completion details when a later import replaces the latest result.
+	progress.ImportMode = importResult.ImportMode
+	progress.ImportedAt = importResult.ImportedAt
+	progress.ProcessingTime = importResult.ProcessingTime
+	progress.DisplayStatus = importResult.DisplayStatus
 
 	logger.Infof(ctx, "Saved FAQ import result to database: knowledge_id=%s, task_id=%s, total=%d, success=%d, added=%d, merged=%d, failed=%d, partial_failed=%d, skipped=%d",
 		payload.KnowledgeID, payload.TaskID, originalTotalEntries, progress.SuccessCount, progress.AddedCount, progress.MergedCount, progress.FailedCount, progress.PartialFailedCount, skippedCount)
@@ -477,8 +474,6 @@ func (s *knowledgeService) executeFAQDryRunValidation(ctx context.Context,
 	return validEntryIndices
 }
 
-// validateEntriesForAppendModeWithProgress 验证 Append 模式下的条目（带进度更新）
-// 注意：验证阶段不更新 Processed，只有实际导入时才更新
 // validateEntriesForAppendModeWithProgress 验证 Append 模式下的条目（带进度更新）
 // 注意：验证阶段不更新 Processed，只有实际导入时才更新
 //
@@ -1376,7 +1371,7 @@ func (s *knowledgeService) calculateReplaceOperations(ctx context.Context,
 }
 
 // executeFAQImport 执行实际的FAQ导入逻辑
-func (s *knowledgeService) executeFAQImport(ctx context.Context, taskID string, kbID string,
+func (s *knowledgeService) executeFAQImport(ctx context.Context, taskID string, kbID string, faqKnowledge *types.Knowledge,
 	payload *types.FAQBatchUpsertPayload, processedCount int,
 	progress *types.FAQImportProgress, recheck func(*gorm.DB) error,
 ) (err error) {
@@ -1412,9 +1407,8 @@ func (s *knowledgeService) executeFAQImport(ctx context.Context, taskID string, 
 	if err != nil {
 		return fmt.Errorf("failed to get embedding model: %w", err)
 	}
-	faqKnowledge, err := s.ensureFAQKnowledge(ctx, kb)
-	if err != nil {
-		return err
+	if faqKnowledge == nil || faqKnowledge.KnowledgeBaseID != kb.ID || faqKnowledge.ParseStatus == types.ParseStatusDeleting {
+		return asynq.SkipRetry
 	}
 
 	// 获取索引模式
@@ -1461,7 +1455,7 @@ func (s *knowledgeService) executeFAQImport(ctx context.Context, taskID string, 
 				return fmt.Errorf("failed to execute merge operations: %w", mergeErr)
 			}
 			logger.Infof(ctx, "FAQ import task %s: merged %d entries", taskID, mergedCount)
-			progress.MergedCount = mergedCount
+			progress.MergedCount += mergedCount
 			for _, op := range mergeOps {
 				progress.MergeDetails = append(progress.MergeDetails, op.Detail)
 			}
@@ -1477,6 +1471,7 @@ func (s *knowledgeService) executeFAQImport(ctx context.Context, taskID string, 
 		progress.MergedCount,
 	)
 
+	progress.SkippedCount += skippedCount
 	if len(entriesToProcess) == 0 && len(chunksToDelete) == 0 {
 		return nil
 	}
@@ -1484,7 +1479,7 @@ func (s *knowledgeService) executeFAQImport(ctx context.Context, taskID string, 
 	// 分批处理需要创建的条目
 	remainingEntries := len(entriesToProcess)
 	totalStartTime := time.Now()
-	actualProcessed := skippedCount + processedCount + progress.MergedCount
+	actualProcessed := progress.FailedCount + progress.SkippedCount + len(progress.SuccessEntries)
 
 	logger.Infof(
 		ctx,
@@ -1536,18 +1531,17 @@ func (s *knowledgeService) executeFAQImport(ctx context.Context, taskID string, 
 			if entry.IsEnabled != nil {
 				isEnabled = *entry.IsEnabled
 			}
-			// ChunkIndex计算：startChunkIndex + (i+idx) + initialProcessed
 			chunk := &types.Chunk{
 				ID: uuid.New().String(),
 
 				KnowledgeID:     faqKnowledge.ID,
 				KnowledgeBaseID: kb.ID,
 				Content:         buildFAQChunkContent(meta, indexMode),
-				// ChunkIndex:      0,
-				IsEnabled: isEnabled,
-				ChunkType: types.ChunkTypeFAQ,
-				TagID:     tagID,                        // 使用解析后的 TagID
-				Status:    int(types.ChunkStatusStored), // store but not indexed
+				Flags:           faqInitialFlags(entry.IsRecommended),
+				IsEnabled:       isEnabled,
+				ChunkType:       types.ChunkTypeFAQ,
+				TagID:           tagID,                        // 使用解析后的 TagID
+				Status:          int(types.ChunkStatusStored), // store but not indexed
 			}
 			// 如果指定了 ID（用于数据迁移），设置 SeqID
 			if entry.ID != nil && *entry.ID > 0 {
@@ -1573,8 +1567,10 @@ func (s *knowledgeService) executeFAQImport(ctx context.Context, taskID string, 
 		s.appendFAQSuccess(ctx, chunks, i+processedCount, progress)
 		actualProcessed += len(batch)
 		// 更新任务进度
-		progress := int(float64(actualProcessed) / float64(totalEntries) * 100)
-		if err := s.updateFAQImportProgressStatus(ctx, taskID, "", 0, types.FAQImportStatusProcessing, progress, totalEntries, actualProcessed, fmt.Sprintf("正在处理第 %d/%d 条", actualProcessed, totalEntries), ""); err != nil {
+		progress.Processed = actualProcessed
+		progress.Progress = min(99, int(float64(actualProcessed)/float64(totalEntries)*100))
+		progress.Message = fmt.Sprintf("正在处理第 %d/%d 条", actualProcessed, totalEntries)
+		if err := s.saveFAQImportProgress(ctx, progress); err != nil {
 			logger.Errorf(ctx, "Failed to update task progress: %v", err)
 		}
 
@@ -1589,7 +1585,7 @@ func (s *knowledgeService) executeFAQImport(ctx context.Context, taskID string, 
 			buildDuration,
 			actualProcessed,
 			totalEntries,
-			progress,
+			progress.Progress,
 		)
 	}
 
@@ -1618,7 +1614,6 @@ func (s *knowledgeService) executeFAQImport(ctx context.Context, taskID string, 
 	return nil
 }
 
-// updateFAQImportProgressStatus updates the FAQ import progress in Redis
 func (s *knowledgeService) appendFAQSuccess(ctx context.Context, chunks []*types.Chunk, offset int, progress *types.FAQImportProgress) {
 	// 收集成功条目信息（tag 信息按批一次查出，避免每条一次查询）
 	tagsByID := s.loadFAQTagsForChunks(ctx, chunks)
@@ -1641,54 +1636,45 @@ func (s *knowledgeService) appendFAQSuccess(ctx context.Context, chunks []*types
 
 }
 
-func (s *knowledgeService) updateFAQImportProgressStatus(
-	ctx context.Context,
-	taskID string,
-	instanceID string,
-	enqueuedAt int64,
-	status types.FAQImportTaskStatus,
-	progress, total, processed int,
-	message, errorMsg string,
-) error {
-	// Get existing progress from Redis
-	existingProgress, err := s.GetFAQImportProgress(ctx, taskID)
-	if err != nil {
-		// If not found, create a new progress entry
-		existingProgress = &types.FAQImportProgress{
-			TaskID:    taskID,
-			CreatedAt: time.Now().Unix(),
-		}
+// Only the current import may publish a terminal result or retire its input.
+func (s *knowledgeService) finishFAQProgress(ctx context.Context, payload *types.FAQImportPayload, p *types.FAQImportProgress) error {
+	if !faqProgressMatches(p, payload) {
+		return fmt.Errorf("%w: FAQ task changed", asynq.SkipRetry)
 	}
-
-	// Update progress fields
-	existingProgress.Status = status
-	existingProgress.Progress = progress
-	existingProgress.Total = total
-	existingProgress.Processed = processed
-	if message != "" {
-		existingProgress.Message = message
+	if err := s.saveFAQImportProgress(ctx, p); err != nil {
+		return err
 	}
-	existingProgress.Error = errorMsg
-	if status == types.FAQImportStatusCompleted {
-		existingProgress.Error = ""
-	}
-
-	// 任务完成或失败时，清除 running key
-	if status == types.FAQImportStatusCompleted || status == types.FAQImportStatusFailed {
-		if existingProgress.KBID != "" {
-			if clearErr := s.clearRunningFAQImportInfoIfMatches(ctx, existingProgress.KBID, taskID, instanceID, enqueuedAt); clearErr != nil {
-				logger.Errorf(ctx, "Failed to clear running FAQ import task ID: %v", clearErr)
-			}
-		}
-	}
-
-	return s.saveFAQImportProgress(ctx, existingProgress)
+	s.cleanupFAQEntriesFile(ctx, payload.EntriesURL)
+	return s.clearRunningFAQImportInfoIfMatches(ctx, p.KBID, p.TaskID, p.InstanceID, p.EnqueuedAt)
 }
 
-// cleanupFAQEntriesFileOnFinalFailure 在任务最终失败时清理对象存储中的 entries 文件
-// 只有当 retryCount >= maxRetry 时才执行清理，否则重试时还需要使用这个文件
-func (s *knowledgeService) cleanupFAQEntriesFileOnFinalFailure(ctx context.Context, entriesURL string, retryCount, maxRetry int) {
-	if entriesURL == "" || retryCount < maxRetry {
+func (s *knowledgeService) failFAQProgress(ctx context.Context, payload *types.FAQImportPayload, cause error, message string) error {
+	p, err := s.GetFAQImportProgress(ctx, payload.TaskID)
+	if err != nil {
+		if app, ok := werrors.IsAppError(err); !ok || app.Code != werrors.ErrNotFound {
+			return err
+		}
+		p = &types.FAQImportProgress{TaskID: payload.TaskID, KBID: payload.KBID, KnowledgeID: payload.KnowledgeID, InstanceID: payload.InstanceID, EnqueuedAt: payload.EnqueuedAt, DryRun: payload.DryRun, Total: max(len(payload.Entries), payload.EntryCount), CreatedAt: time.Now().Unix()}
+	}
+	if !faqProgressMatches(p, payload) {
+		return nil
+	}
+	if p.Status == types.FAQImportStatusCompleted || p.Status == types.FAQImportStatusFailed {
+		return s.clearRunningFAQImportInfoIfMatches(ctx, p.KBID, p.TaskID, p.InstanceID, p.EnqueuedAt)
+	}
+	p.Status, p.Message, p.Error = types.FAQImportStatusFailed, message, cause.Error()
+	p.Processed = min(p.Total, max(p.Processed, p.FailedCount+len(p.SuccessEntries)+p.SkippedCount))
+	p.SuccessCount = max(0, len(p.SuccessEntries)-p.PartialFailedCount)
+	p.AddedCount = max(0, p.SuccessCount-p.MergedCount)
+	if err := s.finishFAQProgress(ctx, payload, p); err != nil {
+		return err
+	}
+	s.recordFAQImportKBActivity(ctx, payload, p, p.Total, types.AuditActionFAQImportFailed, types.AuditOutcomeFailed)
+	return nil
+}
+
+func (s *knowledgeService) cleanupFAQEntriesFile(ctx context.Context, entriesURL string) {
+	if entriesURL == "" {
 		return
 	}
 	if err := s.fileSvc.DeleteFile(ctx, entriesURL); err != nil {
@@ -1732,23 +1718,14 @@ func (s *knowledgeService) getRunningFAQImportInfo(ctx context.Context, kbID str
 	return &info, nil
 }
 
-// getRunningFAQImportTaskID checks if there's a running FAQ import task for the given KB
-// Returns the task ID if found, empty string otherwise (for backward compatibility)
-func (s *knowledgeService) getRunningFAQImportTaskID(ctx context.Context, kbID string) (string, error) {
-	info, err := s.getRunningFAQImportInfo(ctx, kbID)
-	if err != nil {
-		return "", err
-	}
-	if info == nil {
-		return "", nil
-	}
-	return info.TaskID, nil
-}
-
 // setRunningFAQImportInfo sets the running task info for a KB
 func (s *knowledgeService) setRunningFAQImportInfo(ctx context.Context, kbID string, info *runningFAQImportInfo) error {
 	if s.redisClient == nil {
-		s.memFAQRunningImport.Store(kbID, info)
+		s.faqImportMu.Lock()
+		defer s.faqImportMu.Unlock()
+		if _, owned := s.memFAQRunningImport.LoadOrStore(kbID, info); owned {
+			return werrors.NewBadRequestError("该知识库已有导入任务正在进行中")
+		}
 		return nil
 	}
 	key := getFAQImportRunningKey(kbID)
@@ -1756,40 +1733,38 @@ func (s *knowledgeService) setRunningFAQImportInfo(ctx context.Context, kbID str
 	if err != nil {
 		return fmt.Errorf("failed to marshal running info: %w", err)
 	}
-	return s.redisClient.Set(ctx, key, data, faqImportProgressTTL).Err()
-}
-
-// clearRunningFAQImportTaskID clears the running task ID for a KB
-func (s *knowledgeService) clearRunningFAQImportTaskID(ctx context.Context, kbID string) error {
-	if s.redisClient == nil {
-		s.memFAQRunningImport.Delete(kbID)
-		return nil
+	ok, err := s.redisClient.SetNX(ctx, key, data, faqImportProgressTTL).Result()
+	if err != nil {
+		return err
 	}
-	key := getFAQImportRunningKey(kbID)
-	return s.redisClient.Del(ctx, key).Err()
+	if !ok {
+		return werrors.NewBadRequestError("该知识库已有导入任务正在进行中")
+	}
+	return nil
 }
 
 func (s *knowledgeService) clearRunningFAQImportInfoIfMatches(ctx context.Context, kbID, taskID, instanceID string, enqueuedAt int64) error {
 	if s.redisClient == nil {
-		if v, ok := s.memFAQRunningImport.Load(kbID); ok {
-			info, _ := v.(*runningFAQImportInfo)
-			if runningFAQImportInfoMatches(info, taskID, instanceID, enqueuedAt) {
-				s.memFAQRunningImport.Delete(kbID)
-			}
+		s.faqImportMu.Lock()
+		defer s.faqImportMu.Unlock()
+		if v, ok := s.memFAQRunningImport.Load(kbID); ok && runningFAQImportInfoMatches(v.(*runningFAQImportInfo), taskID, instanceID, enqueuedAt) {
+			s.memFAQRunningImport.CompareAndDelete(kbID, v)
 		}
 		return nil
 	}
-
-	info, err := s.getRunningFAQImportInfo(ctx, kbID)
+	key := getFAQImportRunningKey(kbID)
+	raw, err := s.redisClient.Get(ctx, key).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if !runningFAQImportInfoMatches(info, taskID, instanceID, enqueuedAt) {
+	var info runningFAQImportInfo
+	if json.Unmarshal(raw, &info) != nil || !runningFAQImportInfoMatches(&info, taskID, instanceID, enqueuedAt) {
 		return nil
 	}
-
-	key := getFAQImportRunningKey(kbID)
-	return s.redisClient.Del(ctx, key).Err()
+	return s.redisClient.Eval(ctx, `if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0`, []string{key}, raw).Err()
 }
 
 func runningFAQImportInfoMatches(info *runningFAQImportInfo, taskID, instanceID string, enqueuedAt int64) bool {
@@ -1797,9 +1772,9 @@ func runningFAQImportInfoMatches(info *runningFAQImportInfo, taskID, instanceID 
 		return false
 	}
 	if info.InstanceID != "" && instanceID != "" {
-		return info.InstanceID == instanceID
+		return info.InstanceID == instanceID && info.EnqueuedAt == enqueuedAt
 	}
-	return enqueuedAt == 0 || info.EnqueuedAt == 0 || info.EnqueuedAt == enqueuedAt
+	return info.InstanceID == instanceID && enqueuedAt > 0 && info.EnqueuedAt == enqueuedAt
 }
 
 // incrementalIndexFAQEntry 增量更新FAQ条目的索引
@@ -2172,7 +2147,7 @@ func faqImportActivityDetails(payload *types.FAQImportPayload, progress *types.F
 	}
 	skipped := progress.SkippedCount
 	if skipped <= 0 && total > 0 {
-		skipped = total - progress.SuccessCount - progress.FailedCount
+		skipped = total - progress.SuccessCount - progress.FailedCount - progress.PartialFailedCount
 		if skipped < 0 {
 			skipped = 0
 		}
@@ -2199,7 +2174,7 @@ func (s *knowledgeService) recordFAQImportKBActivity(
 }
 
 // ProcessFAQImport handles Asynq FAQ import tasks (including dry run mode)
-func (s *knowledgeService) ProcessFAQImport(ctx context.Context, t *asynq.Task) error {
+func (s *knowledgeService) ProcessFAQImport(ctx context.Context, t *asynq.Task) (taskErr error) {
 	var payload types.FAQImportPayload
 	if err := json.Unmarshal(t.Payload(), &payload); err != nil {
 		logger.Errorf(ctx, "failed to unmarshal FAQ import task payload: %v", err)
@@ -2212,21 +2187,28 @@ func (s *knowledgeService) ProcessFAQImport(ctx context.Context, t *asynq.Task) 
 		if errors.Is(err, access.ErrForbidden) || errors.Is(err, gorm.ErrRecordNotFound) {
 			return fmt.Errorf("%w: FAQ authorization expired", asynq.SkipRetry)
 		}
+		if err != nil {
+			return err
+		}
+		owner, err := s.getRunningFAQImportInfo(workerCtx, payload.KBID)
+		if err != nil {
+			return err
+		}
+		if !runningFAQImportInfoMatches(owner, payload.TaskID, payload.InstanceID, payload.EnqueuedAt) {
+			return fmt.Errorf("%w: FAQ instance changed", asynq.SkipRetry)
+		}
+		var doc types.Knowledge
+		err = db.WithContext(workerCtx).Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Where("id=? AND knowledge_base_id=? AND type=? AND parse_status<>?", payload.KnowledgeID, payload.KBID, types.KnowledgeTypeFAQ, types.ParseStatusDeleting).Take(&doc).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("%w: FAQ document gone", asynq.SkipRetry)
+		}
 		return err
 	}
 	ctx, resumeErr := access.ResumeTask(ctx, s.db, scope, t.Payload())
 	if resumeErr != nil {
 		if errors.Is(resumeErr, access.ErrForbidden) || errors.Is(resumeErr, gorm.ErrRecordNotFound) {
 			if access.IsRecordedTask(workerCtx, s.db, scope, t.Payload()) {
-				if p, err := s.GetFAQImportProgress(workerCtx, payload.TaskID); err == nil && p.KBID == payload.KBID && p.Status != types.FAQImportStatusCompleted {
-					p.Status = types.FAQImportStatusFailed
-					p.Message = "导入权限已失效"
-					p.Error = "authorization expired"
-					if err := s.saveFAQImportProgress(workerCtx, p); err != nil {
-						return err
-					}
-				}
-				if err := s.clearRunningFAQImportInfoIfMatches(workerCtx, payload.KBID, payload.TaskID, payload.InstanceID, payload.EnqueuedAt); err != nil {
+				if err := s.failFAQProgress(workerCtx, &payload, resumeErr, "导入权限已失效"); err != nil && !errors.Is(err, asynq.SkipRetry) {
 					return err
 				}
 			}
@@ -2235,6 +2217,18 @@ func (s *knowledgeService) ProcessFAQImport(ctx context.Context, t *asynq.Task) 
 		return fmt.Errorf("restore task scope: %w", resumeErr)
 	}
 	ctx = withKBActivityTask(ctx, payload.TaskID, kbActivityTrigger(ctx))
+	failureMessage := "导入失败"
+	retryCount, maxRetry := taskRetryState(ctx)
+	defer func() {
+		if taskErr == nil || (retryCount < maxRetry && !errors.Is(taskErr, asynq.SkipRetry)) {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := s.failFAQProgress(cleanup, &payload, taskErr, failureMessage); err != nil && !errors.Is(err, asynq.SkipRetry) {
+			logger.Errorf(cleanup, "Finalize failed FAQ import: %v", err)
+		}
+	}()
 
 	ctx = logger.WithRequestID(ctx, uuid.New().String())
 	ctx = logger.WithField(ctx, "faq_import", payload.TaskID)
@@ -2258,18 +2252,39 @@ func (s *knowledgeService) ProcessFAQImport(ctx context.Context, t *asynq.Task) 
 		return err
 	}
 	if knowledge == nil || knowledge.KnowledgeBaseID != payload.KBID ||
-		knowledge.Type != types.KnowledgeTypeFAQ {
+		knowledge.Type != types.KnowledgeTypeFAQ || knowledge.ParseStatus == types.ParseStatusDeleting {
 		return fmt.Errorf("%w: FAQ task document does not belong to its KB", asynq.SkipRetry)
 	}
 
 	// A replay must not start writing progress for another accepted import.
+	existingProgress, readErr := s.GetFAQImportProgress(ctx, payload.TaskID)
+	if readErr != nil {
+		if app, ok := werrors.IsAppError(readErr); !ok || app.Code != werrors.ErrNotFound {
+			return readErr
+		}
+	}
+	if existingProgress != nil {
+		if !faqProgressMatches(existingProgress, &payload) {
+			return fmt.Errorf("%w: FAQ task changed", asynq.SkipRetry)
+		}
+		if existingProgress.Status == types.FAQImportStatusCompleted || existingProgress.Status == types.FAQImportStatusFailed {
+			return s.clearRunningFAQImportInfoIfMatches(ctx, payload.KBID, payload.TaskID, payload.InstanceID, payload.EnqueuedAt)
+		}
+	}
 	// Missing markers can expire before a manual retry; retain that recovery
 	// path and the existing timestamp fallback for legacy task instances.
 	running, err := s.getRunningFAQImportInfo(ctx, payload.KBID)
 	if err != nil {
 		return fmt.Errorf("failed to check FAQ import instance: %w", err)
 	}
-	if running != nil {
+	if running == nil && payload.InstanceID == "" {
+		return fmt.Errorf("%w: FAQ instance missing", asynq.SkipRetry)
+	}
+	if running == nil {
+		if err := s.setRunningFAQImportInfo(ctx, payload.KBID, &runningFAQImportInfo{TaskID: payload.TaskID, InstanceID: payload.InstanceID, EnqueuedAt: payload.EnqueuedAt}); err != nil {
+			return err
+		}
+	} else {
 		if err := secutils.ValidateTaskID(running.TaskID); err != nil {
 			return fmt.Errorf("invalid running FAQ import task ID: %w", err)
 		}
@@ -2278,52 +2293,21 @@ func (s *knowledgeService) ProcessFAQImport(ctx context.Context, t *asynq.Task) 
 		}
 	}
 
-	// 获取任务重试信息，用于判断是否是最后一次重试
-	retryCount, _ := asynq.GetRetryCount(ctx)
-	maxRetry, _ := asynq.GetMaxRetry(ctx)
-	isLastRetry := retryCount >= maxRetry
-
-	// 如果 entries 存储在对象存储中，先下载
 	if payload.EntriesURL != "" && len(payload.Entries) == 0 {
-		logger.Infof(ctx, "Downloading FAQ entries from object storage: %s", payload.EntriesURL)
 		entries, err := s.loadFAQImportEntries(ctx, payload.EntriesURL, payload.EntriesDigest)
 		if err != nil {
-			if isLastRetry || errors.Is(err, asynq.SkipRetry) {
-				// A timed-out load must still publish its terminal state and release the KB.
-				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
-				running, lookupErr := s.getRunningFAQImportInfo(cleanupCtx, payload.KBID)
-				if lookupErr != nil {
-					logger.Errorf(cleanupCtx, "Failed to check FAQ import instance before cleanup: %v", lookupErr)
-					return err
-				}
-				// A reused task ID may now belong to a newer import, including its progress and file.
-				if running != nil && !runningFAQImportInfoMatches(
-					running, payload.TaskID, payload.InstanceID, payload.EnqueuedAt) {
-					return err
-				}
-				progress, progressErr := s.GetFAQImportProgress(cleanupCtx, payload.TaskID)
-				if progressErr != nil {
-					progress = &types.FAQImportProgress{Total: payload.EntryCount}
-				}
-				if updateErr := s.updateFAQImportProgressStatus(cleanupCtx, payload.TaskID, payload.InstanceID,
-					payload.EnqueuedAt, types.FAQImportStatusFailed, progress.Progress, progress.Total,
-					progress.Processed, "读取导入数据失败", err.Error()); updateErr != nil {
-					logger.Errorf(cleanupCtx, "Failed to update task status to failed: %v", updateErr)
-				}
-				s.recordFAQImportKBActivity(cleanupCtx, &payload, progress, progress.Total,
-					types.AuditActionFAQImportFailed, types.AuditOutcomeFailed)
-				s.cleanupFAQEntriesFileOnFinalFailure(cleanupCtx, payload.EntriesURL, retryCount, maxRetry)
-			}
+			failureMessage = "读取导入数据失败"
 			return err
 		}
-
 		payload.Entries = entries
 		logger.Infof(ctx, "Downloaded %d FAQ entries from object storage", len(entries))
 	}
 
 	logger.Infof(ctx, "Processing FAQ import task: task_id=%s, kb_id=%s, total_entries=%d, dry_run=%v, retry=%d/%d",
 		payload.TaskID, payload.KBID, len(payload.Entries), payload.DryRun, retryCount, maxRetry)
+	if err := recheck(s.db); err != nil {
+		return err
+	}
 	if err := s.validateFAQImportTags(ctx, kb, payload.Entries); err != nil {
 		return err
 	}
@@ -2331,19 +2315,7 @@ func (s *knowledgeService) ProcessFAQImport(ctx context.Context, t *asynq.Task) 
 	// 保存原始总数量
 	originalTotalEntries := len(payload.Entries)
 
-	// 初始化进度
-	// 检查是否已有验证结果（用于重试时跳过验证）
-	// 注意：必须在保存新 progress 之前查询，否则会被覆盖
-	existingProgress, _ := s.GetFAQImportProgress(ctx, payload.TaskID)
-	if existingProgress != nil && existingProgress.Status == types.FAQImportStatusCompleted {
-		logger.Infof(ctx, "FAQ import already completed, skipping: %s", payload.TaskID)
-		if clearErr := s.clearRunningFAQImportInfoIfMatches(ctx, payload.KBID, payload.TaskID, payload.InstanceID, payload.EnqueuedAt); clearErr != nil {
-			logger.Warnf(ctx, "Failed to clear running FAQ import info for completed task: %v", clearErr)
-		}
-		return nil // 幂等：已完成的任务直接返回
-	}
-
-	progress := &types.FAQImportProgress{
+	progress := &types.FAQImportProgress{InstanceID: payload.InstanceID, EnqueuedAt: payload.EnqueuedAt,
 		TaskID:         payload.TaskID,
 		KBID:           payload.KBID,
 		KnowledgeID:    payload.KnowledgeID,
@@ -2360,14 +2332,18 @@ func (s *knowledgeService) ProcessFAQImport(ctx context.Context, t *asynq.Task) 
 		UpdatedAt:      time.Now().Unix(),
 		DryRun:         payload.DryRun,
 	}
-	if err := s.saveFAQImportProgress(ctx, progress); err != nil {
-		logger.Warnf(ctx, "Failed to save initial FAQ import progress: %v", err)
-	}
 
 	var validEntryIndices []int
 	if payload.Mode == types.FAQBatchModeAppend && existingProgress != nil && len(existingProgress.ValidEntryIndices) > 0 {
 		// 重试时直接使用之前的验证结果
 		validEntryIndices = existingProgress.ValidEntryIndices
+		progress.ValidEntryIndices = validEntryIndices
+		progress.PartialFailedCount = existingProgress.PartialFailedCount
+		progress.MergedCount = existingProgress.MergedCount
+		progress.MergeDetails = existingProgress.MergeDetails
+		progress.SuccessEntries = existingProgress.SuccessEntries
+		progress.SkippedCount = existingProgress.SkippedCount
+		progress.Processed = existingProgress.Processed
 		progress.FailedCount = existingProgress.FailedCount
 		progress.FailedEntries = existingProgress.FailedEntries
 		logger.Infof(ctx, "Reusing previous validation result: valid=%d, failed=%d",
@@ -2386,18 +2362,17 @@ func (s *knowledgeService) ProcessFAQImport(ctx context.Context, t *asynq.Task) 
 
 	// Dry run 模式：验证完成后直接返回结果
 	if payload.DryRun {
-		return s.finalizeFAQValidation(ctx, &payload, progress, originalTotalEntries)
+		return s.finalizeFAQValidation(ctx, &payload, progress, originalTotalEntries, recheck)
 	}
 
 	if payload.Mode == types.FAQBatchModeReplace && (len(validEntryIndices) == 0 || len(validEntryIndices) != originalTotalEntries || progress.PartialFailedCount > 0) {
-		_ = s.updateFAQImportProgressStatus(ctx, payload.TaskID, payload.InstanceID, payload.EnqueuedAt, types.FAQImportStatusFailed, 0, originalTotalEntries, 0, "替换失败，原问答已保留", "条目校验失败")
-		s.recordFAQImportKBActivity(ctx, &payload, progress, originalTotalEntries, types.AuditActionFAQImportFailed, types.AuditOutcomeFailed)
+		failureMessage = "替换失败，原问答已保留"
 		return fmt.Errorf("%w: invalid replacement entries", asynq.SkipRetry)
 	}
 	// Import 模式：检查是否有有效条目需要导入
 	if len(validEntryIndices) == 0 {
 		// 没有有效条目，直接完成
-		return s.finalizeFAQValidation(ctx, &payload, progress, originalTotalEntries)
+		return s.finalizeFAQValidation(ctx, &payload, progress, originalTotalEntries, recheck)
 	}
 
 	// 提取有效的条目
@@ -2429,7 +2404,13 @@ func (s *knowledgeService) ProcessFAQImport(ctx context.Context, t *asynq.Task) 
 		processedCount = 0
 	}
 	entriesToImport := validEntries
-	if processedCount > 0 && processedCount < len(validEntries) {
+	if processedCount > len(validEntries) {
+		return fmt.Errorf("%w: invalid FAQ progress", asynq.SkipRetry)
+	}
+	if processedCount == len(validEntries) {
+		return s.finalizeFAQValidation(ctx, &payload, progress, originalTotalEntries, recheck)
+	}
+	if processedCount > 0 {
 		entriesToImport = validEntries[processedCount:]
 	}
 	// 构建FAQBatchUpsertPayload（使用验证通过的有效条目）
@@ -2439,16 +2420,14 @@ func (s *knowledgeService) ProcessFAQImport(ctx context.Context, t *asynq.Task) 
 	}
 
 	// 执行FAQ导入（传入已处理的偏移量，用于进度计算）
-	if err := s.executeFAQImport(ctx, payload.TaskID, payload.KBID, faqPayload, progress.FailedCount+processedCount, progress, recheck); err != nil {
-		logger.Errorf(ctx, "FAQ import task failed: %s, error: %v", payload.TaskID, err)
-		// 如果是最后一次重试，更新状态为失败
-		if isLastRetry || errors.Is(err, asynq.SkipRetry) {
-			if updateErr := s.updateFAQImportProgressStatus(ctx, payload.TaskID, payload.InstanceID, payload.EnqueuedAt, types.FAQImportStatusFailed, 0, originalTotalEntries, len(validEntries), "导入失败", err.Error()); updateErr != nil {
-				logger.Errorf(ctx, "Failed to update task status to failed: %v", updateErr)
-			}
-			s.recordFAQImportKBActivity(ctx, &payload, progress, originalTotalEntries, types.AuditActionFAQImportFailed, types.AuditOutcomeFailed)
+	if err := s.executeFAQImport(ctx, payload.TaskID, payload.KBID, knowledge, faqPayload, progress.FailedCount+processedCount, progress, recheck); err != nil {
+		// Replaying the entire import would treat concurrent edits as original input.
+		if errors.Is(err, errFAQSnapshotChanged) {
+			failureMessage = "问答已更改，导入已停止"
+			return fmt.Errorf("%w: %w", asynq.SkipRetry, err)
 		}
-		s.cleanupFAQEntriesFileOnFinalFailure(ctx, payload.EntriesURL, retryCount, maxRetry)
+		err = embeddingTaskError(err)
+		logger.Errorf(ctx, "FAQ import task failed: %s, error: %v", payload.TaskID, err)
 		return fmt.Errorf("FAQ import failed: %w", err)
 	}
 
@@ -2457,7 +2436,7 @@ func (s *knowledgeService) ProcessFAQImport(ctx context.Context, t *asynq.Task) 
 		payload.TaskID, len(progress.SuccessEntries), progress.FailedCount)
 
 	// 最终完成处理（生成失败条目 CSV 等）
-	return s.finalizeFAQValidation(ctx, &payload, progress, originalTotalEntries)
+	return s.finalizeFAQValidation(ctx, &payload, progress, originalTotalEntries, recheck)
 }
 
 func (s *knowledgeService) loadFAQImportEntries(
@@ -2487,23 +2466,29 @@ func (s *knowledgeService) loadFAQImportEntries(
 	return entries, nil
 }
 
+func summarizeFAQImport(p *types.FAQImportProgress, total int) {
+	// 预检统计通过验证的条目，写入只统计已提交的回执，合并已包含在回执中。
+	count := len(p.SuccessEntries)
+	if p.DryRun {
+		count = len(p.ValidEntryIndices)
+	}
+	p.SuccessCount = max(0, count-p.PartialFailedCount)
+	p.AddedCount = max(0, p.SuccessCount-p.MergedCount)
+	p.SkippedCount = max(0, total-p.FailedCount-p.PartialFailedCount-p.SuccessCount)
+}
+
 // finalizeFAQValidation 完成 FAQ 验证/导入任务，生成失败条目 CSV（如果有）
 func (s *knowledgeService) finalizeFAQValidation(ctx context.Context, payload *types.FAQImportPayload,
-	progress *types.FAQImportProgress, originalTotalEntries int,
+	progress *types.FAQImportProgress, originalTotalEntries int, recheck func(*gorm.DB) error,
 ) error {
-	// 清理对象存储中的 entries 文件（如果有）
-	if payload.EntriesURL != "" {
-		if err := s.fileSvc.DeleteFile(ctx, payload.EntriesURL); err != nil {
-			logger.Warnf(ctx, "Failed to delete FAQ entries file from object storage: %v", err)
-		} else {
-			logger.Infof(ctx, "Deleted FAQ entries file from object storage: %s", payload.EntriesURL)
-		}
+	if err := recheck(s.db); err != nil {
+		return err
 	}
 	progress.UpdatedAt = time.Now().Unix()
 
 	// 如果有失败条目，生成 CSV 文件
 	if len(progress.FailedEntries) > 0 {
-		csvURL, err := s.generateFailedEntriesCSV(ctx, payload.TaskID, progress.FailedEntries)
+		csvURL, err := s.generateFailedEntriesCSV(ctx, cmp.Or(payload.InstanceID, payload.TaskID), progress.FailedEntries)
 		if err != nil {
 			logger.Warnf(ctx, "Failed to generate failed entries CSV: %v", err)
 		} else {
@@ -2518,31 +2503,7 @@ func (s *knowledgeService) finalizeFAQValidation(ctx context.Context, payload *t
 	progress.Progress = 100
 	progress.Processed = originalTotalEntries
 
-	if len(progress.ValidEntryIndices) > 0 {
-		progress.SuccessCount = len(progress.ValidEntryIndices) - progress.PartialFailedCount
-	} else if len(progress.SuccessEntries) > 0 {
-		progress.SuccessCount = len(progress.SuccessEntries) - progress.PartialFailedCount
-	} else {
-		progress.SuccessCount = originalTotalEntries - progress.FailedCount - progress.PartialFailedCount
-	}
-	if progress.SuccessCount < 0 {
-		progress.SuccessCount = 0
-	}
-
-	if progress.AddedCount == 0 && progress.MergedCount > 0 {
-		progress.AddedCount = progress.SuccessCount - progress.MergedCount
-		if progress.AddedCount < 0 {
-			progress.AddedCount = 0
-		}
-	} else if progress.AddedCount == 0 {
-		progress.AddedCount = progress.SuccessCount
-	}
-
-	skippedCount := originalTotalEntries - progress.SuccessCount - progress.PartialFailedCount - progress.FailedCount
-	if skippedCount < 0 {
-		skippedCount = 0
-	}
-	progress.SkippedCount = skippedCount
+	summarizeFAQImport(progress, originalTotalEntries)
 
 	if payload.DryRun {
 		progress.Message = s.buildFAQImportResultMessage("验证完成", progress)
@@ -2552,29 +2513,24 @@ func (s *knowledgeService) finalizeFAQValidation(ctx context.Context, payload *t
 
 	// 如果不是 dry run 模式，保存导入结果统计到数据库
 	if !payload.DryRun {
-		if err := s.saveFAQImportResultToDatabase(ctx, payload, progress, originalTotalEntries); err != nil {
-			logger.Warnf(ctx, "Failed to save FAQ import result to database: %v", err)
+		if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := recheck(tx); err != nil {
+				return err
+			}
+			return s.saveFAQImportResultToDatabase(ctx, tx, payload, progress, originalTotalEntries)
+		}); err != nil {
+			return err
 		}
-
 		// User-created empty tags are independent resources and are preserved.
 	}
-	// 使用 updateFAQImportProgressStatus 来确保正确清理 running key
-	// 但是需要先保存其他字段，因为 updateFAQImportProgressStatus 不会保存所有字段
-	if err := s.saveFAQImportProgress(ctx, progress); err != nil {
-		logger.Warnf(ctx, "Failed to save final FAQ import progress: %v", err)
+	if err := s.finishFAQProgress(ctx, payload, progress); err != nil {
+		return err
 	}
-
-	// 然后调用状态更新来清理 running key
-	if err := s.updateFAQImportProgressStatus(ctx, payload.TaskID, payload.InstanceID, payload.EnqueuedAt, types.FAQImportStatusCompleted,
-		100, originalTotalEntries, originalTotalEntries, progress.Message, ""); err != nil {
-		logger.Warnf(ctx, "Failed to update final FAQ import status: %v", err)
-	}
-
 	logger.Infof(ctx, "FAQ task completed: %s, dry_run=%v, success: %d, added: %d, merged: %d, failed: %d, partial_failed: %d",
 		payload.TaskID, payload.DryRun, progress.SuccessCount, progress.AddedCount, progress.MergedCount, progress.FailedCount, progress.PartialFailedCount)
 
 	if !payload.DryRun {
-		outcome := faqImportCompletedOutcome(progress.SuccessCount, progress.FailedCount, progress.SkippedCount)
+		outcome := faqImportCompletedOutcome(progress.SuccessCount, progress.FailedCount+progress.PartialFailedCount, progress.SkippedCount)
 		s.recordFAQImportKBActivity(ctx, payload, progress, originalTotalEntries,
 			types.AuditActionFAQImportCompleted, outcome)
 	}
@@ -2582,14 +2538,8 @@ func (s *knowledgeService) finalizeFAQValidation(ctx context.Context, payload *t
 	return nil
 }
 
-// executeFAQMergeOperations 批量执行 append-mode 合并操作：更新已有 chunk
-// 的 metadata / content / 索引。使用 ListChunksByID 批量加载 + SaveChunks 事
-// 务批量保存，减少 DB 往返。任一批次失败立即返回，由 executeFAQImport
-// 的 defer recovery 决定是否回滚整次导入。
-//
-// 必要时这里逐条 fan-out 索引（EFPutDocument），而不是合并 chunks 批量
-// 重建：因为索引底层是按 SourceID 覆盖写入，按合并后的最终内容直接 put
-// 即可。
+// executeFAQMergeOperations 分批保存合并后的条目并重建索引。
+// 仅在本批索引成功后累计成功数，失败时已保存的批次仍然保留。
 func (s *knowledgeService) executeFAQMergeOperations(
 	ctx context.Context,
 	taskID string,
@@ -2787,37 +2737,67 @@ func getFAQImportRunningKey(kbID string) string {
 	return faqImportRunningKeyPrefix + kbID
 }
 
-// saveFAQImportProgress saves the FAQ import progress to Redis
-func (s *knowledgeService) saveFAQImportProgress(ctx context.Context, progress *types.FAQImportProgress) error {
+func faqProgressMatches(p *types.FAQImportProgress, payload *types.FAQImportPayload) bool {
+	return p.TaskID == payload.TaskID && p.InstanceID == payload.InstanceID && p.EnqueuedAt == payload.EnqueuedAt && p.KBID == payload.KBID && p.KnowledgeID == payload.KnowledgeID && p.DryRun == payload.DryRun
+}
+
+func (s *knowledgeService) saveFAQImportProgress(ctx context.Context, p *types.FAQImportProgress) error {
+	if p.InstanceID == "" && p.EnqueuedAt <= 0 {
+		return fmt.Errorf("%w: FAQ instance missing", asynq.SkipRetry)
+	}
+	p.UpdatedAt = time.Now().Unix()
+	data, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
 	if s.redisClient == nil {
-		progress.UpdatedAt = time.Now().Unix()
-		s.memFAQProgress.Store(progress.TaskID, progress)
+		s.faqImportMu.Lock()
+		defer s.faqImportMu.Unlock()
+		owner, err := s.getRunningFAQImportInfo(ctx, p.KBID)
+		if err != nil {
+			return err
+		}
+		if !runningFAQImportInfoMatches(owner, p.TaskID, p.InstanceID, p.EnqueuedAt) {
+			return fmt.Errorf("%w: FAQ task changed", asynq.SkipRetry)
+		}
+		s.memFAQProgress.Store(p.TaskID, data)
 		return nil
 	}
-	key := getFAQImportProgressKey(progress.TaskID)
-	progress.UpdatedAt = time.Now().Unix()
-	data, err := json.Marshal(progress)
+	// Compare and write atomically. No stale delivery can overwrite a newer task.
+	script := `local raw=redis.call('GET',KEYS[1])
+ if not raw then return 0 end
+ local owner=cjson.decode(raw)
+ if owner.task_id~=ARGV[1] or (owner.instance_id or '')~=ARGV[2] or owner.enqueued_at~=tonumber(ARGV[3]) then return 0 end
+ redis.call('PSETEX',KEYS[2],ARGV[4],ARGV[5])
+ return 1`
+	ok, err := s.redisClient.Eval(ctx, script, []string{getFAQImportRunningKey(p.KBID), getFAQImportProgressKey(p.TaskID)}, p.TaskID, p.InstanceID, p.EnqueuedAt, faqImportProgressTTL.Milliseconds(), data).Int()
 	if err != nil {
-		return fmt.Errorf("failed to marshal FAQ import progress: %w", err)
+		return err
 	}
-	return s.redisClient.Set(ctx, key, data, faqImportProgressTTL).Err()
+	if ok != 1 {
+		return fmt.Errorf("%w: FAQ task changed", asynq.SkipRetry)
+	}
+	return nil
 }
 
 // GetFAQImportProgress retrieves the progress of an FAQ import task
 func (s *knowledgeService) GetFAQImportProgress(ctx context.Context, taskID string) (*types.FAQImportProgress, error) {
+	var data []byte
 	if s.redisClient == nil {
-		if v, ok := s.memFAQProgress.Load(taskID); ok {
-			return v.(*types.FAQImportProgress), nil
+		v, ok := s.memFAQProgress.Load(taskID)
+		if !ok {
+			return nil, werrors.NewNotFoundError("FAQ import task not found")
 		}
-		return nil, werrors.NewNotFoundError("FAQ import task not found")
-	}
-	key := getFAQImportProgressKey(taskID)
-	data, err := s.redisClient.Get(ctx, key).Bytes()
-	if err != nil {
+		data = v.([]byte)
+	} else {
+		var err error
+		data, err = s.redisClient.Get(ctx, getFAQImportProgressKey(taskID)).Bytes()
 		if errors.Is(err, redis.Nil) {
 			return nil, werrors.NewNotFoundError("FAQ import task not found")
 		}
-		return nil, fmt.Errorf("failed to get FAQ import progress from Redis: %w", err)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get FAQ import progress from Redis: %w", err)
+		}
 	}
 
 	var progress types.FAQImportProgress
@@ -2826,11 +2806,11 @@ func (s *knowledgeService) GetFAQImportProgress(ctx context.Context, taskID stri
 	}
 
 	// If task is completed, enrich with persisted result fields from database
-	if progress.Status == types.FAQImportStatusCompleted && progress.KnowledgeID != "" {
+	if !progress.DryRun && progress.TaskID == taskID && progress.Status == types.FAQImportStatusCompleted && progress.KnowledgeID != "" {
 
 		knowledge, err := s.repo.GetKnowledgeByID(ctx, progress.KnowledgeID)
-		if err == nil && knowledge != nil && knowledge.KnowledgeBaseID == progress.KBID {
-			if result, err := knowledge.GetLastFAQImportResult(); err == nil && result != nil && result.TaskID == taskID {
+		if err == nil && knowledge != nil && knowledge.ID == progress.KnowledgeID && knowledge.Type == types.KnowledgeTypeFAQ && knowledge.KnowledgeBaseID == progress.KBID {
+			if result, err := knowledge.GetLastFAQImportResult(); err == nil && result != nil && result.TaskID == taskID && result.InstanceID == progress.InstanceID && result.EnqueuedAt == progress.EnqueuedAt {
 				progress.SuccessCount = result.SuccessCount
 				progress.FailedCount = result.FailedCount
 				progress.PartialFailedCount = result.PartialFailedCount

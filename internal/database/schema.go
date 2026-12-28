@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"strings"
 
 	_ "github.com/lib/pq"
 )
@@ -53,7 +54,7 @@ func inspectSchema(tx *sql.Tx) (bool, error) {
          AND to_regclass('knowledge_bases') IS NOT NULL AND to_regclass('api_keys') IS NOT NULL
          AND to_regclass('storage_usage') IS NOT NULL AND to_regclass('task_scopes') IS NOT NULL
          AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='task_scopes' AND column_name='faq_cleanup' AND data_type='jsonb')
-         AND (current_setting('app.skip_embedding',true)='true' OR to_regclass('embeddings') IS NOT NULL)),
+         ),
         (to_regclass('model_channels') IS NOT NULL
          AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='models' AND column_name='channel_id' AND is_nullable='NO')),
         (to_regclass('role_management_scopes') IS NOT NULL AND to_regclass('roles') IS NOT NULL AND to_regclass('role_permissions') IS NOT NULL
@@ -132,6 +133,21 @@ func PrepareSchema(dsn string, initialize bool) error {
 			return err
 		}
 	}
+	if err := prepareWiki(tx, "postgres", initialize); err != nil {
+		return err
+	}
+	if err := preparePostgresSearch(tx, initialize); err != nil {
+		return err
+	}
+	if err := prepareModels(tx, "postgres", initialize); err != nil {
+		return err
+	}
+	if err := preparePublish(tx, "postgres", initialize); err != nil {
+		return err
+	}
+	if err := prepareRetiredFiles(tx, "postgres", initialize); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -161,6 +177,51 @@ func verifyDocumentSchema(tx *sql.Tx) error {
 	}
 	if !valid {
 		return errors.New("document schema incomplete: check constraints, triggers and index validity")
+	}
+	return nil
+}
+
+func preparePostgresSearch(tx *sql.Tx, initialize bool) error {
+	var skip, installed bool
+	if err := tx.QueryRow(`SELECT coalesce(current_setting('app.skip_embedding',true),'false')='true', to_regclass('embeddings') IS NOT NULL`).Scan(&skip, &installed); err != nil {
+		return err
+	}
+	if skip {
+		return nil
+	}
+	if !installed && initialize {
+		// Reuse the standalone installation script when enabling local search later.
+		_, script, ok := strings.Cut(schemaSQL, "DO $search$")
+		script, _, end := strings.Cut(script, "END $search$;")
+		if !ok || !end {
+			return errors.New("missing PostgreSQL search installation script")
+		}
+		if _, err := tx.Exec("DO $search$" + script + "END $search$;"); err != nil {
+			return fmt.Errorf("install postgres search: %w", err)
+		}
+	}
+	var ready bool
+	// Check the usable index definitions, including installations with custom
+	// names. HNSW is optional and created per dimension on first use.
+	if err := tx.QueryRow(`WITH columns AS (
+		SELECT attname, attnum, atttypid, atttypmod FROM pg_attribute
+		WHERE attrelid=to_regclass('embeddings') AND NOT attisdropped
+	), indexes AS (
+		SELECT i.*, am.amname FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+		JOIN pg_am am ON am.oid=c.relam
+		WHERE i.indrelid=to_regclass('embeddings') AND i.indisvalid AND i.indisready AND i.indpred IS NULL
+	)
+	SELECT (SELECT count(*) FROM pg_extension WHERE extname IN ('vector','pg_search'))=2
+		AND EXISTS (SELECT FROM columns WHERE attname='embedding' AND atttypid=to_regtype('halfvec') AND atttypmod=-1)
+		AND EXISTS (SELECT FROM columns WHERE attname='dimension' AND atttypid='integer'::regtype)
+		AND EXISTS (SELECT FROM indexes WHERE amname='bm25' AND
+			(SELECT count(*) FROM columns WHERE attname IN ('id','content') AND attnum=ANY(indkey))=2)
+		AND EXISTS (SELECT FROM indexes WHERE indisunique AND indimmediate AND indnkeyatts=2 AND
+			(SELECT count(*) FROM columns WHERE attname IN ('source_id','source_type') AND attnum IN (indkey[0], indkey[1]))=2)`).Scan(&ready); err != nil {
+		return err
+	}
+	if !ready {
+		return errors.New("PostgreSQL search requires vector, pg_search, embeddings with halfvec and dimension, a BM25 index and a unique (source_id, source_type) key")
 	}
 	return nil
 }

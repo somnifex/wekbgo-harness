@@ -1,15 +1,19 @@
 package docparser
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/types"
 )
@@ -83,14 +87,18 @@ func splitCloudPDF(ctx context.Context, content []byte) ([]pdfPart, error) {
 }
 
 func (c *MinerUCloudReader) readCloudPart(ctx context.Context, req *types.ReadRequest) (*types.ReadResult, error) {
-	batch, url, err := c.applyUploadURLs(ctx, req.FileName, filepath.Ext(req.FileName))
+	if len(req.FileContent) > 10<<20 {
+		return nil, fmt.Errorf("MinerU Cloud part exceeds limit of 10 MiB")
+	}
+	id := uuid.NewString()
+	batch, url, err := c.applyUploadURLs(ctx, req.FileName, filepath.Ext(req.FileName), id)
 	if err != nil {
 		return nil, fmt.Errorf("MinerU Cloud apply upload URLs: %w", err)
 	}
 	if err = c.uploadFile(ctx, url, req.FileContent); err != nil {
 		return nil, fmt.Errorf("MinerU Cloud file upload: %w", err)
 	}
-	md, refs, contentList, err := c.pollBatchResult(ctx, batch)
+	md, refs, contentList, err := c.pollBatchResult(ctx, batch, id, req.FileName)
 	if err != nil {
 		return nil, fmt.Errorf("MinerU Cloud poll: %w", err)
 	}
@@ -102,9 +110,14 @@ func (c *MinerUCloudReader) readCloudPart(ctx context.Context, req *types.ReadRe
 }
 
 func (c *MinerUCloudReader) readSplitPDF(ctx context.Context, req *types.ReadRequest) (*types.ReadResult, error) {
-	// Standalone/desktop deployments can still parse small PDFs without qpdf.
-	// Docker includes qpdf; other deployments need it for automatic splitting.
+	// 未安装 qpdf 时，直接调用 Read 的服务端按单个文件提交。
+	// 插件会先用 PyMuPDF 拆分，再通过 ReadPDFParts 提交。
 	if _, err := exec.LookPath("qpdf"); err != nil {
+		if c.BeforeUpload != nil {
+			if err := c.BeforeUpload(1, 0); err != nil {
+				return nil, err
+			}
+		}
 		result, readErr := c.readCloudPart(ctx, req)
 		if readErr != nil && strings.Contains(strings.ToLower(readErr.Error()), "exceeds limit") {
 			return nil, fmt.Errorf("install qpdf to automatically split this large PDF: %w", readErr)
@@ -115,12 +128,44 @@ func (c *MinerUCloudReader) readSplitPDF(ctx context.Context, req *types.ReadReq
 	if err != nil {
 		return nil, err
 	}
-	logger.Infof(ctx, "[MinerUCloud] PDF split into %d parts: %s", len(parts), req.FileName)
+	return c.mergePDFParts(ctx, req, parts)
+}
+
+// ReadPDFParts checks the local splitter's complete manifest before applying for any URLs.
+func (c *MinerUCloudReader) ReadPDFParts(ctx context.Context, req *types.ReadRequest, pages int, chunks map[int][]byte) (*types.ReadResult, error) {
+	if c.apiKey == "" || pages < 1 || pages > 2000 || len(chunks) == 0 || chunks[1] == nil {
+		return nil, fmt.Errorf("invalid cloud PDF manifest")
+	}
+	starts := slices.Sorted(maps.Keys(chunks))
+	parts := make([]pdfPart, 0, len(starts))
+	for i, first := range starts {
+		last := pages
+		if i+1 < len(starts) {
+			last = starts[i+1] - 1
+		}
+		b := chunks[first]
+		if first < 1 || last < first || last > pages || last-first >= 100 || len(b) > 10<<20 || !bytes.HasPrefix(b, []byte("%PDF-")) {
+			return nil, fmt.Errorf("invalid cloud PDF part")
+		}
+		parts = append(parts, pdfPart{b, first, last})
+	}
+	return c.mergePDFParts(ctx, req, parts)
+}
+
+func (c *MinerUCloudReader) mergePDFParts(ctx context.Context, req *types.ReadRequest, parts []pdfPart) (*types.ReadResult, error) {
 	merged := &types.ReadResult{Metadata: map[string]string{
 		"pages": strconv.Itoa(parts[len(parts)-1].last), "ocr_parts": strconv.Itoa(len(parts)),
 	}}
 	var markdown strings.Builder
 	for i, part := range parts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if c.BeforeUpload != nil {
+			if err := c.BeforeUpload(part.first, part.last); err != nil {
+				return nil, err
+			}
+		}
 		sub := *req
 		sub.FileContent = part.content
 		sub.FileName = fmt.Sprintf("%s-pages-%d-%d.pdf",
@@ -130,11 +175,22 @@ func (c *MinerUCloudReader) readSplitPDF(ctx context.Context, req *types.ReadReq
 			return nil, fmt.Errorf("OCR part %d/%d (pages %d-%d): %w", i+1, len(parts), part.first, part.last, e)
 		}
 		md := result.MarkdownContent
+		if strings.TrimSpace(md) == "" {
+			return nil, fmt.Errorf("empty PDF part %d", i+1)
+		}
+		for _, block := range result.SourceBlocks {
+			if block.Locator.Page < 1 || block.Locator.Page > part.last-part.first+1 {
+				return nil, fmt.Errorf("page outside PDF part %d", i+1)
+			}
+		}
 		blocks := append([]types.SourceBlock(nil), result.SourceBlocks...)
 		// MinerU parts can reuse image filenames. Namespace references before merging.
 		for _, ref := range result.ImageRefs {
 			ref.SourceLocators = append(types.SourceLocators(nil), ref.SourceLocators...)
 			for j := range ref.SourceLocators {
+				if ref.SourceLocators[j].Page < 1 || ref.SourceLocators[j].Page > part.last-part.first+1 {
+					return nil, fmt.Errorf("image outside PDF part %d", i+1)
+				}
 				ref.SourceLocators[j].Page += part.first - 1
 				ref.SourceLocators[j].SourceID = fmt.Sprintf("part-%d/%s", i+1, ref.SourceLocators[j].SourceID)
 			}

@@ -10,9 +10,11 @@ import (
 
 	apperrors "github.com/somnifex/wekbgo/internal/errors"
 	"github.com/somnifex/wekbgo/internal/logger"
+	"github.com/somnifex/wekbgo/internal/models/api"
 	"github.com/somnifex/wekbgo/internal/models/asr"
 	"github.com/somnifex/wekbgo/internal/models/chat"
 	"github.com/somnifex/wekbgo/internal/models/embedding"
+	"github.com/somnifex/wekbgo/internal/models/governance"
 	"github.com/somnifex/wekbgo/internal/models/rerank"
 	"github.com/somnifex/wekbgo/internal/models/vlm"
 	"github.com/somnifex/wekbgo/internal/types"
@@ -27,11 +29,12 @@ var errModelInactive = errors.New("model is not active")
 
 // modelService implements the model service interface
 type modelService struct {
-	settings interfaces.SystemSettingRepository
-	repo     interfaces.ModelRepository
-	channels interfaces.ModelChannelRepository
-	kbRepo   interfaces.KnowledgeBaseRepository
-	pooler   embedding.EmbedderPooler
+	governance *governance.Service
+	settings   interfaces.SystemSettingRepository
+	repo       interfaces.ModelRepository
+	channels   interfaces.ModelChannelRepository
+	kbRepo     interfaces.KnowledgeBaseRepository
+	pooler     embedding.EmbedderPooler
 }
 
 // NewModelService creates a new model service instance
@@ -48,6 +51,16 @@ func NewModelService(settings interfaces.SystemSettingRepository,
 	}
 }
 
+func NewGovernedModelService(settings interfaces.SystemSettingRepository, repo interfaces.ModelRepository, channels interfaces.ModelChannelRepository, kb interfaces.KnowledgeBaseRepository, pool embedding.EmbedderPooler, ledger *governance.Service) interfaces.ModelService {
+	return &modelService{settings: settings, repo: repo, channels: channels, kbRepo: kb, pooler: pool, governance: ledger}
+}
+func (s *modelService) Governance() *governance.Service { return s.governance }
+func (s *modelService) meter() api.Meter {
+	if s.governance == nil {
+		return nil
+	}
+	return s.governance
+}
 func (s *modelService) CreateModel(ctx context.Context, m *types.Model) error {
 	results, err := s.AddChannelModels(ctx, m.ChannelID, []*types.Model{m})
 	if err != nil {
@@ -420,7 +433,9 @@ func (s *modelService) GetEmbeddingModel(ctx context.Context, modelId string) (e
 
 	logger.Infof(ctx, "Getting embedding model: %s, source: %s", model.Name, model.Source)
 
-	embedder, err := embedding.NewEmbedder(embedding.ConfigFromModel(model), s.pooler)
+	cfg := embedding.ConfigFromModel(model)
+	cfg.Billing.Meter = s.meter()
+	embedder, err := embedding.NewEmbedder(cfg, s.pooler)
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{
 			"model_id":   model.ID,
@@ -446,7 +461,9 @@ func (s *modelService) GetRerankModel(ctx context.Context, modelId string) (rera
 
 	logger.Infof(ctx, "Getting rerank model: %s, source: %s", model.Name, model.Source)
 
-	reranker, err := rerank.NewReranker(rerank.ConfigFromModel(model, model.Parameters.AppSecret))
+	cfg := rerank.ConfigFromModel(model, model.Parameters.AppSecret)
+	cfg.Billing.Meter = s.meter()
+	reranker, err := rerank.NewReranker(cfg)
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{
 			"model_id":   model.ID,
@@ -466,7 +483,9 @@ func (s *modelService) GetChatModel(ctx context.Context, modelId string) (chat.C
 	if err != nil {
 		return nil, err
 	}
-	chatModel, err := chat.NewChat(chat.ConfigFromModel(model))
+	cfg := chat.ConfigFromModel(model)
+	cfg.Billing.Meter = s.meter()
+	chatModel, err := chat.NewChat(cfg)
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{
 			"model_id":   model.ID,
@@ -475,6 +494,9 @@ func (s *modelService) GetChatModel(ctx context.Context, modelId string) (chat.C
 		return nil, err
 	}
 
+	if s.governance != nil && model.Type == types.ModelTypeKnowledgeQA {
+		return &governedChat{primary: chatModel, service: s}, nil
+	}
 	return chatModel, nil
 }
 
@@ -484,7 +506,9 @@ func (s *modelService) GetVLMModel(ctx context.Context, modelId string) (vlm.VLM
 	if err != nil {
 		return nil, err
 	}
-	vlmModel, err := vlm.NewVLM(vlm.ConfigFromModel(model))
+	cfg := vlm.ConfigFromModel(model)
+	cfg.Billing.Meter = s.meter()
+	vlmModel, err := vlm.NewVLM(cfg)
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{
 			"model_id":   model.ID,
@@ -502,7 +526,9 @@ func (s *modelService) GetASRModel(ctx context.Context, modelId string) (asr.ASR
 	if err != nil {
 		return nil, err
 	}
-	sttModel, err := asr.NewASR(asr.ConfigFromModel(model))
+	cfg := asr.ConfigFromModel(model)
+	cfg.Billing.Meter = s.meter()
+	sttModel, err := asr.NewASR(cfg)
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{
 			"model_id":   model.ID,

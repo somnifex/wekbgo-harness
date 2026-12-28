@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -51,19 +52,22 @@ type knowledgeIDProbe struct {
 }
 
 type runtimeTaskPayloadProbe struct {
-	KnowledgeBaseID string   `json:"knowledge_base_id,omitempty"`
-	KBID            string   `json:"kb_id,omitempty"`
-	KnowledgeID     string   `json:"knowledge_id,omitempty"`
-	TaskID          string   `json:"task_id,omitempty"`
-	SourceID        string   `json:"source_id,omitempty"`
-	TargetID        string   `json:"target_id,omitempty"`
-	SourceKBID      string   `json:"source_kb_id,omitempty"`
-	TargetKBID      string   `json:"target_kb_id,omitempty"`
-	DataSourceID    string   `json:"data_source_id,omitempty"`
-	SyncLogID       string   `json:"sync_log_id,omitempty"`
-	KnowledgeIDs    []string `json:"knowledge_ids,omitempty"`
-	EnqueuedAt      int64    `json:"enqueued_at,omitempty"`
-	CreatedAt       int64    `json:"created_at,omitempty"`
+	Attempt               int      `json:"attempt"`
+	Refresh               bool     `json:"refresh"`
+	RefreshReferencesOnly bool     `json:"refresh_references_only"`
+	KnowledgeBaseID       string   `json:"knowledge_base_id,omitempty"`
+	KBID                  string   `json:"kb_id,omitempty"`
+	KnowledgeID           string   `json:"knowledge_id,omitempty"`
+	TaskID                string   `json:"task_id,omitempty"`
+	SourceID              string   `json:"source_id,omitempty"`
+	TargetID              string   `json:"target_id,omitempty"`
+	SourceKBID            string   `json:"source_kb_id,omitempty"`
+	TargetKBID            string   `json:"target_kb_id,omitempty"`
+	DataSourceID          string   `json:"data_source_id,omitempty"`
+	SyncLogID             string   `json:"sync_log_id,omitempty"`
+	KnowledgeIDs          []string `json:"knowledge_ids,omitempty"`
+	EnqueuedAt            int64    `json:"enqueued_at,omitempty"`
+	CreatedAt             int64    `json:"created_at,omitempty"`
 }
 
 // queuesScanned is the fixed set of queue names this codebase enqueues
@@ -88,6 +92,7 @@ var taskTypesForKnowledgeCancel = map[string]struct{}{
 	types.TypeManualProcess:        {},
 	types.TypeImageMultimodal:      {},
 	types.TypeKnowledgePostProcess: {},
+	types.TypeKnowledgeAutoTag:     {},
 	types.TypeQuestionGeneration:   {},
 	types.TypeSummaryGeneration:    {},
 	types.TypeChunkExtract:         {},
@@ -96,8 +101,8 @@ var taskTypesForKnowledgeCancel = map[string]struct{}{
 // listPageSize caps each Redis LIST call. Asynq pages tasks, so we
 // loop until a short page comes back. 100 matches asynq's default.
 const (
-	listPageSize                    = 100
-	maxQueueMutationPasses          = 1000
+	listPageSize = 100
+
 	activeCancellationSettleTimeout = time.Second
 	activeCancellationPollInterval  = 25 * time.Millisecond
 )
@@ -197,8 +202,8 @@ func (a *asynqTaskInspector) HasQueuedTasksForKnowledge(
 	}
 	for _, queue := range queuesScanned {
 		for _, state := range a.cancellableTaskStates() {
-			if a.queueStateHasMatch(ctx, queue, state.name, state.list, matcher) {
-				return true, nil
+			if found, err := a.queueStateHasMatch(ctx, queue, state.name, state.list, matcher); found || err != nil {
+				return found, err
 			}
 		}
 	}
@@ -207,7 +212,7 @@ func (a *asynqTaskInspector) HasQueuedTasksForKnowledge(
 
 // QueuedKnowledgeIDs scans every cancellable state of every queue once and
 // collects the knowledge IDs its tasks reference.
-func (a *asynqTaskInspector) QueuedKnowledgeIDs(_ context.Context) (map[string]struct{}, error) {
+func (a *asynqTaskInspector) QueuedKnowledgeIDs(ctx context.Context) (map[string]struct{}, error) {
 	out := make(map[string]struct{})
 	if a == nil || a.inspector == nil {
 		return out, nil
@@ -215,6 +220,9 @@ func (a *asynqTaskInspector) QueuedKnowledgeIDs(_ context.Context) (map[string]s
 	for _, queue := range queuesScanned {
 		for _, state := range a.cancellableTaskStates() {
 			for page := 1; ; page++ {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				tasks, err := state.list(queue, asynq.PageSize(listPageSize), asynq.Page(page))
 				if err != nil {
 					if isAsynqQueueNotFound(err) {
@@ -255,8 +263,8 @@ func (a *asynqTaskInspector) HasQueuedDeleteTasksForKnowledge(
 	}
 	for _, queue := range queuesScanned {
 		for _, state := range a.cancellableTaskStates() {
-			if a.queueStateHasMatch(ctx, queue, state.name, state.list, matcher) {
-				return true, nil
+			if found, err := a.queueStateHasMatch(ctx, queue, state.name, state.list, matcher); found || err != nil {
+				return found, err
 			}
 		}
 	}
@@ -397,6 +405,7 @@ func projectRuntimeTask(task *asynq.TaskInfo, worker runtimeWorkerMetadata) (typ
 		enqueuedAt = probe.CreatedAt
 	}
 	info := types.RuntimeTaskInfo{
+		PayloadDigest: sha256.Sum256(task.Payload), Attempt: probe.Attempt,
 		ID:            task.ID,
 		Queue:         task.Queue,
 		Type:          task.Type,
@@ -722,6 +731,9 @@ func (a *asynqTaskInspector) GetRuntimeTask(
 	if err != nil {
 		return nil, true, err
 	}
+	if expected, ok := types.SelectedRuntimeTask(ctx); ok && !expected.SameTask(&info) {
+		return nil, true, fmt.Errorf("task changed")
+	}
 	return &info, true, nil
 }
 
@@ -758,6 +770,21 @@ func (a *asynqTaskInspector) DeleteRuntimeTask(ctx context.Context, queue, taskI
 func (a *asynqTaskInspector) ForceDeleteRuntimeTask(ctx context.Context, queue, taskID string) (bool, error) {
 	if a == nil || a.inspector == nil {
 		return false, nil
+	}
+	task, _, err := a.GetRuntimeTask(ctx, queue, taskID)
+	if err != nil {
+		return true, err
+	}
+	if task.State == types.RuntimeTaskActive {
+		if err = a.inspector.CancelProcessing(taskID); err != nil {
+			return true, err
+		}
+		ref := queueTask{queue, taskID, task.Type, task.PayloadDigest}
+		a.deleteCancelledTransitions(ctx, []queueTask{ref})
+		if _, _, err = a.GetRuntimeTask(ctx, queue, taskID); err != nil {
+			return true, err
+		}
+		return true, fmt.Errorf("task still exists")
 	}
 	return true, a.inspector.DeleteTask(queue, taskID)
 }
@@ -828,21 +855,6 @@ func (a *asynqTaskInspector) cancelMatchingTasks(ctx context.Context, matcher ta
 	deleted := 0
 	cancelled := 0
 
-	// Drain queued states first. Active cancellation is asynchronous: when a
-	// handler returns context.Canceled, asynq normally moves it to retry, so a
-	// later settle phase must remove that transitioned record as well.
-	for _, queue := range queuesScanned {
-		for _, state := range a.cancellableTaskStates() {
-			if state.active {
-				continue
-			}
-			deleted += a.processQueueStateMatches(
-				ctx, queue, state, true, matcher, "delete",
-				func(task *asynq.TaskInfo) error { return a.inspector.DeleteTask(queue, task.ID) },
-			)
-		}
-	}
-
 	// Snapshot all matching active IDs before publishing cancellation. If we
 	// mutate the active set while paging, exited workers shift later pages and
 	// can make us skip an entire page.
@@ -853,37 +865,75 @@ func (a *asynqTaskInspector) cancelMatchingTasks(ctx context.Context, matcher ta
 				continue
 			}
 			for _, task := range a.snapshotQueueStateMatches(ctx, queue, state, matcher) {
+				ref := newQueueTask(queue, task)
+				current, err := a.inspector.GetTaskInfo(queue, task.ID)
+				if err != nil || !ref.matches(current) || current.State != asynq.TaskStateActive {
+					continue
+				}
 				if err := a.inspector.CancelProcessing(task.ID); err != nil {
 					logger.Warnf(ctx, "[TaskInspector] cancel active type=%s id=%s: %v", task.Type, task.ID, err)
 					continue
 				}
 				cancelled++
-				activeTasks = append(activeTasks, queueTask{queue: queue, id: task.ID})
+				activeTasks = append(activeTasks, ref)
 			}
 		}
 	}
-	deleted += a.deleteCancelledTransitions(ctx, activeTasks)
-
-	// Catch tasks that entered pending/scheduled/retry while cancellation was
-	// settling, plus downstream work emitted immediately before a handler saw
-	// its cancellation.
+	// Snapshot and walk backwards so removing a page never shifts unseen IDs.
 	for _, queue := range queuesScanned {
 		for _, state := range a.cancellableTaskStates() {
 			if state.active {
 				continue
 			}
-			deleted += a.processQueueStateMatches(
-				ctx, queue, state, true, matcher, "delete",
-				func(task *asynq.TaskInfo) error { return a.inspector.DeleteTask(queue, task.ID) },
-			)
+			tasks := a.snapshotQueueStateMatches(ctx, queue, state, matcher)
+			for i := len(tasks) - 1; i >= 0 && ctx.Err() == nil; i-- {
+				ref := newQueueTask(queue, tasks[i])
+				current, err := a.inspector.GetTaskInfo(queue, ref.id)
+				if err != nil || !ref.matches(current) {
+					continue
+				}
+				switch current.State {
+				case asynq.TaskStatePending, asynq.TaskStateScheduled, asynq.TaskStateRetry:
+					if err := a.inspector.DeleteTask(queue, ref.id); err == nil {
+						deleted++
+					}
+				}
+			}
 		}
 	}
+	deleted += a.deleteCancelledTransitions(ctx, activeTasks)
 	return deleted, cancelled
 }
 
 type queueTask struct {
-	queue string
-	id    string
+	queue, id, kind string
+	digest          [32]byte
+}
+
+func newQueueTask(queue string, t *asynq.TaskInfo) queueTask {
+	return queueTask{queue, t.ID, t.Type, sha256.Sum256(t.Payload)}
+}
+func (r queueTask) matches(t *asynq.TaskInfo) bool {
+	return t != nil && r.queue == t.Queue && r.id == t.ID && r.kind == t.Type && r.digest == sha256.Sum256(t.Payload)
+}
+
+func matchesAttemptLimit(kind string, payload []byte, limits map[string]types.DocumentTaskLimit) bool {
+	if _, ok := taskTypesForKnowledgeCancel[kind]; !ok {
+		return false
+	}
+	var p runtimeTaskPayloadProbe
+	if json.Unmarshal(payload, &p) != nil || p.Attempt <= 0 || p.Refresh || p.RefreshReferencesOnly {
+		return false
+	}
+	limit, ok := limits[p.KnowledgeID]
+	return ok && p.Attempt < limit.Before && p.KnowledgeBaseID != "" && p.KnowledgeBaseID == limit.KnowledgeBaseID
+}
+func (a *asynqTaskInspector) CancelTasksBeforeAttempts(ctx context.Context, limits map[string]types.DocumentTaskLimit) (int, int, error) {
+	if a == nil || a.inspector == nil || len(limits) == 0 {
+		return 0, 0, nil
+	}
+	deleted, cancelled := a.cancelMatchingTasks(ctx, func(kind string, data []byte) bool { return matchesAttemptLimit(kind, data, limits) })
+	return deleted, cancelled, ctx.Err()
 }
 
 // snapshotQueueStateMatches returns a read-only snapshot before its caller
@@ -895,6 +945,7 @@ func (a *asynqTaskInspector) snapshotQueueStateMatches(
 	matcher taskMatcher,
 ) []*asynq.TaskInfo {
 	var matches []*asynq.TaskInfo
+	seen := make(map[string]bool)
 	for page := 1; ; page++ {
 		if ctx.Err() != nil {
 			return matches
@@ -907,7 +958,8 @@ func (a *asynqTaskInspector) snapshotQueueStateMatches(
 			return matches
 		}
 		for _, task := range tasks {
-			if matcher(task.Type, task.Payload) {
+			if !seen[task.ID] && matcher(task.Type, task.Payload) {
+				seen[task.ID] = true
 				matches = append(matches, task)
 			}
 		}
@@ -941,6 +993,9 @@ func (a *asynqTaskInspector) deleteCancelledTransitions(ctx context.Context, tas
 			if err != nil {
 				logger.Warnf(ctx, "[TaskInspector] inspect cancelled task queue=%s id=%s: %v", ref.queue, ref.id, err)
 				next = append(next, ref)
+				continue
+			}
+			if !ref.matches(info) {
 				continue
 			}
 			switch info.State {
@@ -981,95 +1036,33 @@ func (a *asynqTaskInspector) deleteCancelledTransitions(ctx context.Context, tas
 	return deleted
 }
 
-// processQueueStateMatches pages through one queue state and applies action to
-// matching tasks. Deleting a task shifts later entries toward the current
-// page, so delete states rescan that page after any successful mutation.
-func (a *asynqTaskInspector) processQueueStateMatches(
-	ctx context.Context,
-	queue string,
-	state cancellableTaskState,
-	rescanAfterSuccess bool,
-	matcher taskMatcher,
-	actionName string,
-	action func(*asynq.TaskInfo) error,
-) int {
-	processed := 0
-	page := 1
-	passes := 0
-	for passes < maxQueueMutationPasses {
-		passes++
-		if ctx.Err() != nil {
-			return processed
-		}
-		tasks, err := state.list(queue, asynq.PageSize(listPageSize), asynq.Page(page))
-		if err != nil {
-			if !errors.Is(err, asynq.ErrQueueNotFound) {
-				logger.Warnf(ctx, "[TaskInspector] list %s queue=%s page=%d: %v", state.name, queue, page, err)
-			}
-			return processed
-		}
-		if len(tasks) == 0 {
-			return processed
-		}
-
-		processedOnPage := 0
-		for _, task := range tasks {
-			if !matcher(task.Type, task.Payload) {
-				continue
-			}
-			if err := action(task); err != nil {
-				logger.Warnf(ctx, "[TaskInspector] %s %s type=%s id=%s: %v", actionName, state.name, task.Type, task.ID, err)
-				continue
-			}
-			processed++
-			processedOnPage++
-		}
-		if rescanAfterSuccess && processedOnPage > 0 {
-			continue
-		}
-		if len(tasks) < listPageSize {
-			return processed
-		}
-		page++
-	}
-	logger.Warnf(ctx,
-		"[TaskInspector] stopped %s queue=%s after %d mutation passes",
-		state.name, queue, maxQueueMutationPasses,
-	)
-	return processed
-}
-
-// queueStateHasMatch pages through one (queue, state) list looking for a
-// matching task. It is strictly read-only and returns on the first hit. A
-// backend error is logged and treated as "no match" (false).
+// A failed read must not mark a backlogged document as orphaned.
 func (a *asynqTaskInspector) queueStateHasMatch(
 	ctx context.Context,
 	queue string,
 	state string,
 	list func(string, ...asynq.ListOption) ([]*asynq.TaskInfo, error),
 	matcher taskMatcher,
-) bool {
-	page := 1
-	for {
-		tasks, err := list(queue, asynq.PageSize(listPageSize), asynq.Page(page))
-		if err != nil {
-			if !errors.Is(err, asynq.ErrQueueNotFound) {
-				logger.Warnf(ctx, "[TaskInspector] probe %s queue=%s page=%d: %v", state, queue, page, err)
-			}
-			return false
+) (bool, error) {
+	for page := 1; ; page++ {
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
-		if len(tasks) == 0 {
-			return false
+		tasks, err := list(queue, asynq.PageSize(listPageSize), asynq.Page(page))
+		if isAsynqQueueNotFound(err) {
+			return false, ctx.Err()
+		}
+		if err != nil {
+			return false, fmt.Errorf("list %s tasks in queue %s page %d: %w", state, queue, page, err)
 		}
 		for _, task := range tasks {
 			if matcher(task.Type, task.Payload) {
-				return true
+				return true, nil
 			}
 		}
 		if len(tasks) < listPageSize {
-			return false
+			return false, ctx.Err()
 		}
-		page++
 	}
 }
 

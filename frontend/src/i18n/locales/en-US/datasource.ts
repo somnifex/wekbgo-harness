@@ -437,6 +437,7 @@ export default {
     createAndSync: 'Create & Sync Now',
     createAndSyncSuccess: 'Data source created and sync task submitted',
     createButSyncFailed: 'Data source created, but failed to trigger sync',
+    settingsChanged: 'Data source changed. Refresh and try again.',
     updateSuccessSyncHint: 'Data source updated. Editing does not start a sync automatically; click Sync to import changes.',
     saveFailed: 'Failed to save',
     step: {
@@ -475,7 +476,15 @@ export default {
       failedItemsMore: '{n} more failed documents not shown',
       docsFailedSummary: '{n} document(s) failed to sync'
     },
+    wecom: {
+      botId: 'Bot ID',
+      botSecret: 'Bot secret',
+      spaces: 'Spaces',
+      selectionRequired: 'Select resources to sync',
+      unavailable: 'Resource unavailable',
+    },
     connector: {
+      wecom_drive: 'WeCom Drive',
       feishu: 'Feishu',
       lark: 'Lark',
       feishu_drive: 'Feishu Drive',
@@ -643,6 +652,7 @@ export default {
     hoursAgo: '{n}h ago',
     daysAgo: '{n}d ago',
     syncError: {
+      wecom_drive_file_too_large: 'Drive file exceeds upload limit',
       dingtalk_document_failed: 'DingTalk document could not be read; check access and retry the sync.',
       dingtalk_document_too_large: 'DingTalk file exceeds the 64 MiB download limit; skipped for this sync. Compress or split the file.',
       dingtalk_resource_failed: 'DingTalk resource is unavailable; check access and the saved selection, then retry.',

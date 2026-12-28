@@ -73,8 +73,10 @@ func (s *StorageBackendService) Create(ctx context.Context, backend *types.Stora
 	if err := s.Test(ctx, backend); err != nil {
 		return apperrors.NewBadRequestError("storage connection test failed").WithDetails(secutils.SanitizeStorageConnectivityError(err))
 	}
+	backend.Config = backend.Config.NewSecrets()
 	backend.Source, backend.IsDefault = types.StorageBackendSourceUser, false
-	backend.CreatedAt, backend.UpdatedAt = time.Now(), time.Now()
+	backend.CreatedAt = time.Now().UTC()
+	backend.UpdatedAt = backend.CreatedAt
 	if err := s.repo.Create(ctx, backend); err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return apperrors.NewConflictError("a storage backend with this name already exists")
@@ -84,10 +86,13 @@ func (s *StorageBackendService) Create(ctx context.Context, backend *types.Stora
 	return nil
 }
 
-func (s *StorageBackendService) Update(ctx context.Context, incoming *types.StorageBackend) error {
+func (s *StorageBackendService) Update(ctx context.Context, request *types.StorageBackend) error {
 	if err := requireStorageManager(ctx); err != nil {
 		return err
 	}
+	// Keep resolved credentials out of the caller's redacted request, even
+	// when validation or persistence fails.
+	incoming := *request
 	existing, err := s.repo.GetByID(ctx, incoming.ID)
 	if err != nil {
 		return err
@@ -99,7 +104,7 @@ func (s *StorageBackendService) Update(ctx context.Context, incoming *types.Stor
 		return apperrors.NewBadRequestError("environment storage backend is read-only")
 	}
 	incoming.Provider = existing.Provider
-	incoming.Config = incoming.Config.MergeSecrets(existing.Config)
+	incoming.Config = incoming.Config.NewSecrets().MergeSecrets(existing.Config)
 	if incoming.Config.LocationKey(existing.Provider) != existing.Config.LocationKey(existing.Provider) {
 		return apperrors.NewBadRequestError("endpoint, region, bucket and path prefix are immutable; use storage migration instead")
 	}
@@ -135,14 +140,14 @@ func (s *StorageBackendService) Update(ctx context.Context, incoming *types.Stor
 	if err := incoming.Validate(); err != nil {
 		return err
 	}
-	if err := validateStorageBackendEndpoint(incoming); err != nil {
+	if err := validateStorageBackendEndpoint(&incoming); err != nil {
 		return err
 	}
-	if err := s.Test(ctx, incoming); err != nil {
+	if err := s.Test(ctx, &incoming); err != nil {
 		return apperrors.NewBadRequestError("storage connection test failed").WithDetails(secutils.SanitizeStorageConnectivityError(err))
 	}
-	incoming.UpdatedAt = time.Now()
-	return s.repo.Update(ctx, incoming)
+	incoming.UpdatedAt = time.Now().UTC()
+	return s.repo.Update(ctx, &incoming)
 }
 
 func (s *StorageBackendService) Delete(ctx context.Context, id string) error {

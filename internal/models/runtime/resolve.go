@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/somnifex/wekbgo/internal/models"
 	"github.com/somnifex/wekbgo/internal/models/api"
@@ -165,7 +166,7 @@ func resolveWithVendor(ref Ref, vendor *Provider) (*Resolved, error) {
 	completions := api.DefaultOpenAICompletions()
 	ApplyCompat(&completions, &vendor.Compat.OpenAICompletions)
 	if err := applyRawCompat(
-		&completions, &api.OpenAICompletionsCompat{}, spec.Compat, catalogAPI, api.APIOpenAICompletions,
+		&completions, &api.OpenAICompletionsCompat{}, protocolCompat(spec, catalogAPI, api.APIOpenAICompletions), api.APIOpenAICompletions, api.APIOpenAICompletions,
 	); err != nil {
 		return nil, err
 	}
@@ -182,7 +183,7 @@ func resolveWithVendor(ref Ref, vendor *Provider) (*Resolved, error) {
 	responses := api.DefaultOpenAIResponses()
 	ApplyCompat(&responses, &vendor.Compat.OpenAIResponses)
 	if err := applyRawCompat(
-		&responses, &api.OpenAIResponsesCompat{}, spec.Compat, catalogAPI, api.APIOpenAIResponses,
+		&responses, &api.OpenAIResponsesCompat{}, protocolCompat(spec, catalogAPI, api.APIOpenAIResponses), api.APIOpenAIResponses, api.APIOpenAIResponses,
 	); err != nil {
 		return nil, err
 	}
@@ -196,7 +197,7 @@ func resolveWithVendor(ref Ref, vendor *Provider) (*Resolved, error) {
 	anthropic := api.DefaultAnthropicMessages()
 	ApplyCompat(&anthropic, &vendor.Compat.AnthropicMessages)
 	if err := applyRawCompat(
-		&anthropic, &api.AnthropicMessagesCompat{}, spec.Compat, catalogAPI, api.APIAnthropicMessages,
+		&anthropic, &api.AnthropicMessagesCompat{}, protocolCompat(spec, catalogAPI, api.APIAnthropicMessages), api.APIAnthropicMessages, api.APIAnthropicMessages,
 	); err != nil {
 		return nil, err
 	}
@@ -210,7 +211,7 @@ func resolveWithVendor(ref Ref, vendor *Provider) (*Resolved, error) {
 	google := api.DefaultGoogleGenerativeAI()
 	ApplyCompat(&google, &vendor.Compat.GoogleGenerativeAI)
 	if err := applyRawCompat(
-		&google, &api.GoogleGenerativeAICompat{}, spec.Compat, catalogAPI, api.APIGoogleGenerativeAI,
+		&google, &api.GoogleGenerativeAICompat{}, protocolCompat(spec, catalogAPI, api.APIGoogleGenerativeAI), api.APIGoogleGenerativeAI, api.APIGoogleGenerativeAI,
 	); err != nil {
 		return nil, err
 	}
@@ -252,6 +253,20 @@ func (r *Resolved) silenceThinkingForNonReasoningModel() {
 		r.ThinkingLevels[level] = nil
 	}
 	r.ThinkingLevels[api.ReasoningAuto] = nil
+}
+
+func protocolCompat(spec models.ModelSpec, primary, target api.API) json.RawMessage {
+	if primary == target {
+		return spec.Compat
+	}
+	return spec.AlternateCompat[target]
+}
+
+func validateProtocolPath(path string) error {
+	if path != "" && (!strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.IndexFunc(path, unicode.IsSpace) >= 0 || strings.ContainsAny(path, "\\#?")) {
+		return fmt.Errorf("compat.path must be a relative endpoint beginning with one slash")
+	}
+	return nil
 }
 
 // applyRawCompat decodes raw into the overlay type and applies it when the
@@ -429,7 +444,7 @@ func resolveRerank(
 	if override := strings.TrimSpace(ref.Extra[models.ExtraRemoteModelName]); override != "" {
 		out.RemoteModel = override
 	}
-	return out, nil
+	return out, validateProtocolPath(settings.Path)
 }
 
 // resolveEmbeddings merges the embedding layers, in the same order as
@@ -518,7 +533,7 @@ func resolveEmbeddings(
 	if override := strings.TrimSpace(ref.Extra[models.ExtraRemoteModelName]); override != "" {
 		out.RemoteModel = override
 	}
-	return out, nil
+	return out, validateProtocolPath(settings.Path)
 }
 
 // resolveTranscriptions merges the speech-to-text layers, in the same order
@@ -574,5 +589,5 @@ func resolveTranscriptions(
 	if override := strings.TrimSpace(ref.Extra[models.ExtraRemoteModelName]); override != "" {
 		out.RemoteModel = override
 	}
-	return out, nil
+	return out, validateProtocolPath(settings.Path)
 }

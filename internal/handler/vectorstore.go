@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/gin-gonic/gin"
+	"github.com/somnifex/wekbgo/internal/application/service/retriever"
 	"github.com/somnifex/wekbgo/internal/errors"
 	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/types"
@@ -14,16 +15,25 @@ import (
 
 // VectorStoreHandler handles HTTP requests for vector store CRUD
 type VectorStoreHandler struct {
-	repo    interfaces.VectorStoreRepository
-	service interfaces.VectorStoreService
+	retrieval interfaces.RetrieveEngineRegistry
+	repo      interfaces.VectorStoreRepository
+	service   interfaces.VectorStoreService
 }
 
 // NewVectorStoreHandler creates a new handler
 func NewVectorStoreHandler(
 	repo interfaces.VectorStoreRepository,
 	service interfaces.VectorStoreService,
+	retrieval interfaces.RetrieveEngineRegistry,
 ) *VectorStoreHandler {
-	return &VectorStoreHandler{repo: repo, service: service}
+	return &VectorStoreHandler{repo: repo, service: service, retrieval: retrieval}
+}
+
+func (h *VectorStoreHandler) response(store *types.VectorStore, source string, readonly bool) types.VectorStoreResponse {
+	response := types.NewVectorStoreResponse(store, source, readonly)
+	response.Capabilities = retriever.StoreCapabilities(h.retrieval, store)
+	response.Available = response.Capabilities.Vector || response.Capabilities.Keyword
+	return response
 }
 
 // --- request DTOs ---
@@ -111,7 +121,7 @@ func (h *VectorStoreHandler) CreateStore(c *gin.Context) {
 
 	c.JSON(http.StatusCreated, gin.H{
 		"success": true,
-		"data":    types.NewVectorStoreResponse(store, "user", false),
+		"data":    h.response(store, "user", false),
 	})
 }
 
@@ -139,14 +149,14 @@ func (h *VectorStoreHandler) ListStores(c *gin.Context) {
 	// DB stores → VectorStoreResponse (masked)
 	maskedDBStores := make([]types.VectorStoreResponse, len(dbStores))
 	for i, s := range dbStores {
-		maskedDBStores[i] = types.NewVectorStoreResponse(s, "user", false)
+		maskedDBStores[i] = h.response(s, "user", false)
 	}
 
 	// env stores → VectorStore → VectorStoreResponse (masked)
 	envStores := types.BuildEnvVectorStores(os.Getenv("RETRIEVE_DRIVER"), os.Getenv)
 	maskedEnvStores := make([]types.VectorStoreResponse, len(envStores))
 	for i := range envStores {
-		maskedEnvStores[i] = types.NewVectorStoreResponse(&envStores[i], "env", true)
+		maskedEnvStores[i] = h.response(&envStores[i], "env", true)
 	}
 
 	// Merge: env stores first, then DB stores
@@ -182,7 +192,7 @@ func (h *VectorStoreHandler) GetStore(c *gin.Context) {
 		}
 		c.JSON(http.StatusOK, gin.H{
 			"success": true,
-			"data":    types.NewVectorStoreResponse(envStore, "env", true),
+			"data":    h.response(envStore, "env", true),
 		})
 		return
 	}
@@ -196,7 +206,7 @@ func (h *VectorStoreHandler) GetStore(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
-		"data":    types.NewVectorStoreResponse(store, "user", false),
+		"data":    h.response(store, "user", false),
 	})
 }
 
@@ -259,7 +269,7 @@ func (h *VectorStoreHandler) UpdateStore(c *gin.Context) {
 	if result != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": true,
-			"data":    types.NewVectorStoreResponse(result, "user", false),
+			"data":    h.response(result, "user", false),
 		})
 	} else {
 		c.JSON(http.StatusOK, gin.H{"success": true, "data": nil})

@@ -236,6 +236,8 @@ func (c ConnectionConfig) MaskSensitiveFields() ConnectionConfig {
 // IndexConfig holds optional index/collection configuration for the vector store.
 // If empty, engine-specific defaults are used.
 type IndexConfig struct {
+	MetricType   string `yaml:"metric_type" json:"metric_type,omitempty"`
+	AnalyzerMode string `yaml:"analyzer_mode" json:"analyzer_mode,omitempty"`
 	// --- Existing fields ---
 	IndexName        string `yaml:"index_name" json:"index_name,omitempty"`                 // ES, OpenSearch
 	NumberOfShards   int    `yaml:"number_of_shards" json:"number_of_shards,omitempty"`     // ES, OpenSearch
@@ -467,6 +469,16 @@ var validIndexNamePattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]{0,127}$`)
 // ValidateIndexConfig checks IndexConfig fields for safe values.
 // Call this from the service layer before persisting a VectorStore.
 func ValidateIndexConfig(ic IndexConfig) error {
+	switch ic.MetricType {
+	case "", "IP", "COSINE", "L2":
+	default:
+		return errors.NewValidationError("invalid Milvus metric")
+	}
+	switch ic.AnalyzerMode {
+	case "", "auto", "legacy", "multi":
+	default:
+		return errors.NewValidationError("invalid Milvus analyzer mode")
+	}
 	// Validate string fields (index/collection names)
 	if ic.IndexName != "" && !validIndexNamePattern.MatchString(ic.IndexName) {
 		return errors.NewValidationError(
@@ -574,6 +586,8 @@ func SharedStoreDisplay() StoreDisplay {
 // VectorStoreResponse is the API response DTO for vector store.
 // Wraps VectorStore with additional metadata (source, readonly).
 type VectorStoreResponse struct {
+	Available    bool                  `json:"available"`
+	Capabilities RetrievalCapabilities `json:"capabilities"`
 	VectorStore
 	Source   string `json:"source"`   // "env" or "user"
 	ReadOnly bool   `json:"readonly"` // env stores are read-only
@@ -581,6 +595,22 @@ type VectorStoreResponse struct {
 
 // NewVectorStoreResponse creates a response DTO from a VectorStore
 // with sensitive fields masked.
+type RetrievalCapabilities struct {
+	Vector  bool `json:"vector"`
+	Keyword bool `json:"keyword"`
+}
+
+func (c *RetrievalCapabilities) Add(supported []RetrieverType) {
+	for _, kind := range supported {
+		switch kind {
+		case VectorRetrieverType:
+			c.Vector = true
+		case KeywordsRetrieverType:
+			c.Keyword = true
+		}
+	}
+}
+
 func NewVectorStoreResponse(store *VectorStore, source string, readonly bool) VectorStoreResponse {
 	masked := *store
 	masked.ConnectionConfig = store.ConnectionConfig.MaskSensitiveFields()
@@ -698,6 +728,8 @@ func GetVectorStoreTypes() []VectorStoreTypeInfo {
 			},
 			IndexFields: []VectorStoreFieldInfo{
 				{Name: "collection_name", Type: "string", Required: false, Description: "Collection Name", Default: "wekbgo_embeddings"},
+				{Name: "metric_type", Type: "string", Default: "IP", Enum: []string{"IP", "COSINE", "L2"}, Immutable: true},
+				{Name: "analyzer_mode", Type: "string", Default: "auto", Enum: []string{"auto", "legacy", "multi"}, Immutable: true},
 				{Name: "shards_num", Type: "number", Required: false, Description: "Shards (write parallelism)", Default: 1},
 				{Name: "replica_number", Type: "number", Required: false, Description: "In-memory Replicas (read HA)", Default: 1},
 			},
@@ -918,6 +950,12 @@ func buildEnvStoreForDriver(driver string, envLookup EnvLookupFunc) *VectorStore
 				Addr:     envLookup("MILVUS_ADDRESS"),
 				Username: envLookup("MILVUS_USERNAME"),
 				Password: envLookup("MILVUS_PASSWORD"),
+				Database: envLookup("MILVUS_DB_NAME"),
+			},
+			IndexConfig: IndexConfig{
+				CollectionName: envLookup("MILVUS_COLLECTION"),
+				MetricType:     strings.ToUpper(strings.TrimSpace(envLookup("MILVUS_METRIC_TYPE"))),
+				AnalyzerMode:   strings.ToLower(strings.TrimSpace(envLookup("MILVUS_ANALYZER_MODE"))),
 			},
 		}
 	case "tencent_vectordb":
@@ -933,6 +971,7 @@ func buildEnvStoreForDriver(driver string, envLookup EnvLookupFunc) *VectorStore
 			},
 			IndexConfig: IndexConfig{
 				CollectionName: envLookup("TENCENT_VECTORDB_COLLECTION"),
+				ReplicaNumber:  resolveTencentVectorDBReplicaNumber(envLookup),
 			},
 		}
 	case "weaviate":
@@ -945,7 +984,7 @@ func buildEnvStoreForDriver(driver string, envLookup EnvLookupFunc) *VectorStore
 				GrpcAddress: envLookup("WEAVIATE_GRPC_ADDRESS"),
 				Scheme:      envLookup("WEAVIATE_SCHEME"),
 				APIKey:      envLookup("WEAVIATE_API_KEY"),
-			},
+			}, IndexConfig: IndexConfig{CollectionPrefix: envLookup("WEAVIATE_COLLECTION")},
 		}
 	case "doris":
 		httpPort := 0

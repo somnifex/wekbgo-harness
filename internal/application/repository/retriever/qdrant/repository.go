@@ -157,7 +157,12 @@ func (q *qdrantRepository) ensureCollection(ctx context.Context, dimension int) 
 
 	log := logger.GetLogger(ctx)
 
-	// Cached dimensions and existing collections need no creation work.
+	if dimension <= 0 {
+		return fmt.Errorf("invalid Qdrant dimension %d", dimension)
+	}
+	if _, ok := q.initializedCollections.Load(dimension); ok {
+		return nil
+	}
 	exists, err := q.collectionExists(ctx, dimension)
 	if err != nil {
 		log.Errorf("[Qdrant] Failed to check collection existence: %v", err)
@@ -235,8 +240,21 @@ func (q *qdrantRepository) ensureCollection(ctx context.Context, dimension int) 
 		log.Infof("[Qdrant] Collection %s is ready", collectionName)
 	}
 
-	// Mark as initialized
+	info, err := q.client.GetCollectionInfo(ctx, collectionName)
+	if err != nil {
+		return fmt.Errorf("describe Qdrant collection %s: %w", collectionName, err)
+	}
+	if err := validateVectorParams(info.GetConfig().GetParams().GetVectorsConfig().GetParams(), dimension); err != nil {
+		return err
+	}
 	q.initializedCollections.Store(dimension, true)
+	return nil
+}
+
+func validateVectorParams(params *qdrant.VectorParams, dimension int) error {
+	if params == nil || params.GetSize() != uint64(dimension) || params.GetDistance() != qdrant.Distance_Cosine {
+		return fmt.Errorf("Qdrant requires a cosine vector of dimension %d", dimension)
+	}
 	return nil
 }
 

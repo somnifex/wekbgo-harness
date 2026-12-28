@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -16,11 +18,14 @@ import (
 	"github.com/somnifex/wekbgo/internal/tracing/langfuse"
 	"github.com/somnifex/wekbgo/internal/types"
 	"github.com/somnifex/wekbgo/internal/types/interfaces"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // KnowledgePostProcessService acts as an orchestrator for all post-processing tasks
 // after a document has been parsed and split into chunks (including multimodal OCR/Caption).
 type KnowledgePostProcessService struct {
+	db            *gorm.DB
 	knowledgeRepo interfaces.KnowledgeRepository
 	kbService     interfaces.KnowledgeBaseService
 	chunkService  interfaces.ChunkService
@@ -32,6 +37,7 @@ type KnowledgePostProcessService struct {
 }
 
 func NewKnowledgePostProcessService(
+	db *gorm.DB,
 	knowledgeRepo interfaces.KnowledgeRepository,
 	kbService interfaces.KnowledgeBaseService,
 	chunkService interfaces.ChunkService,
@@ -42,6 +48,7 @@ func NewKnowledgePostProcessService(
 	spanTracker SpanTracker,
 ) interfaces.TaskHandler {
 	return &KnowledgePostProcessService{
+		db:            db,
 		knowledgeRepo: knowledgeRepo,
 		kbService:     kbService,
 		chunkService:  chunkService,
@@ -58,6 +65,87 @@ func (s *KnowledgePostProcessService) tracker() SpanTracker {
 		return noopSpanTracker{}
 	}
 	return s.spanTracker
+}
+
+// A delivery may seed the counter only once. Keep the summary state and the
+// Wiki operation in that same transaction, including the zero-work path.
+func (s *KnowledgePostProcessService) startEnrichment(ctx context.Context, p types.KnowledgePostProcessPayload, count int, wiki, summary bool, work ...types.TaskPendingOp) (bool, error) {
+	var pending *types.TaskPendingOp
+	if wiki {
+		var err error
+		pending, err = newWikiIngestPendingOp(withAttempt(ctx, p.Attempt), p.KnowledgeBaseID, p.KnowledgeID)
+		if err != nil {
+			return false, err
+		}
+		pending.EnqueuedAt = time.Now().UTC()
+	}
+	if s.db == nil {
+		if count == 0 {
+			return s.knowledgeRepo.CompleteProcessingWithoutSubtasks(ctx, p.KnowledgeID)
+		}
+		if pending != nil {
+			seeder, ok := s.pendingRepo.(interfaces.TaskPendingOpsFinalizingSeeder)
+			if !ok {
+				return false, errors.New("wiki post-process requires atomic finalizing handoff")
+			}
+			return seeder.SeedKnowledgeFinalizingWithPendingOp(ctx, p.KnowledgeID, count, pending)
+		}
+		return s.knowledgeRepo.SetFinalizing(ctx, p.KnowledgeID, count)
+	}
+	var changed bool
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var kb types.KnowledgeBase
+		if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).Select("id").Where("id=?", p.KnowledgeBaseID).Take(&kb).Error; err != nil {
+			return err
+		}
+		var doc types.Knowledge
+		lock := clause.Locking{Strength: "UPDATE"}
+		if err := currentAttemptQuery(tx, p.KnowledgeID, p.KnowledgeBaseID, p.Attempt).Clauses(lock).Where("parse_status=?", types.ParseStatusProcessing).Take(&doc).Error; err != nil {
+			return err
+		}
+		if p.PendingOpID != 0 {
+			var row types.TaskPendingOp
+			if err := tx.Clauses(lock).Where("id=? AND claim_epoch=? AND scope=? AND scope_id=? AND task_type=? AND op='running'", p.PendingOpID, p.ClaimEpoch, documentScope, doc.ID, types.TypeKnowledgePostProcess).Take(&row).Error; err != nil {
+				return err
+			}
+			var stored types.KnowledgePostProcessPayload
+			if err := json.Unmarshal(row.Payload, &stored); err != nil {
+				return err
+			}
+			if stored.Attempt != p.Attempt || stored.RefreshReferencesOnly != p.RefreshReferencesOnly {
+				return nil
+			}
+		}
+		updates := map[string]any{"parse_status": types.ParseStatusFinalizing, "pending_subtasks_count": count, "error_message": ""}
+		if count == 0 {
+			updates["parse_status"] = types.ParseStatusCompleted
+			updates["processed_at"] = time.Now().UTC()
+		}
+		if !p.RefreshReferencesOnly {
+			updates["summary_status"] = types.SummaryStatusNone
+			if summary {
+				updates["summary_status"] = types.SummaryStatusPending
+			}
+		}
+		res := currentAttemptQuery(tx, doc.ID, kb.ID, p.Attempt).Where("parse_status=?", types.ParseStatusProcessing).Updates(updates)
+		if res.Error != nil || res.RowsAffected == 0 {
+			return res.Error
+		}
+		if len(work) > 0 {
+			if err := tx.CreateInBatches(&work, 100).Error; err != nil {
+				return err
+			}
+		}
+		changed = true
+		if pending != nil {
+			return tx.Create(pending).Error
+		}
+		return nil
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	return changed && err == nil, err
 }
 
 // finishRunningMultimodalStage closes the multimodal stage only when image
@@ -80,10 +168,19 @@ func (s *KnowledgePostProcessService) finishRunningMultimodalStage(
 }
 
 // Handle implements asynq handler for TypeKnowledgePostProcess.
-func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Task) error {
+func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Task) (retErr error) {
 	var payload types.KnowledgePostProcessPayload
 	if err := json.Unmarshal(task.Payload(), &payload); err != nil {
 		return fmt.Errorf("unmarshal knowledge post process payload: %w", err)
+	}
+	if payload.PendingOpID != 0 {
+		claim := payload.DocumentClaim
+		finish, err := beginDocumentTask(ctx, s.db, claim, types.TypeKnowledgePostProcess, payload.KnowledgeID, payload.KnowledgeBaseID, payload.Attempt, &payload)
+		if err != nil || finish == nil {
+			return err
+		}
+		payload.DocumentClaim = claim
+		defer finish(&retErr)
 	}
 
 	logger.Infof(ctx, "[KnowledgePostProcess] Orchestrating post processing for knowledge: %s", payload.KnowledgeID)
@@ -93,6 +190,9 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 	}
 
 	knowledge, err := s.knowledgeRepo.GetKnowledgeByIDOnly(ctx, payload.KnowledgeID)
+	if documentMissing(err) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("get knowledge %s: %w", payload.KnowledgeID, err)
 	}
@@ -108,6 +208,9 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 		return err
 	}
 	kb, err := s.kbService.GetKnowledgeBaseByIDOnly(ctx, payload.KnowledgeBaseID)
+	if documentMissing(err) || err == nil && kb == nil {
+		return nil
+	}
 	if err != nil || kb == nil {
 		return fmt.Errorf("get knowledge base %s: %w", payload.KnowledgeBaseID, err)
 	}
@@ -119,13 +222,11 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 	if err != nil {
 		return fmt.Errorf("invalid postprocess scope: %v: %w", err, asynq.SkipRetry)
 	}
-	// Resolve attempt: payload carries it from the upstream stage, but
-	// fall back to the latest known attempt for compatibility with
-	// in-flight tasks queued before this code shipped.
 	attempt := payload.Attempt
-	if attempt <= 0 {
-		attempt = s.tracker().LatestAttempt(ctx, payload.KnowledgeID)
-	} else if attemptSuperseded(ctx, s.tracker(), payload.KnowledgeID, attempt) {
+	if ok, err := currentDocument(ctx, s.db, knowledge, attempt); err != nil || !ok {
+		return err
+	}
+	if s.db == nil && (attemptSuperseded(ctx, s.tracker(), payload.KnowledgeID, attempt) || attempt == 0 && s.tracker().LatestAttempt(ctx, payload.KnowledgeID) > 0) {
 		// A reparse started after this run. Entering finalizing here would
 		// seed the counter for subtasks that all drop themselves as
 		// superseded, and the new run's own post-process would then find
@@ -143,30 +244,15 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 	// aggregated here — the frontend already walks the children when
 	// rendering the multimodal stage detail and counts them itself,
 	// avoiding an extra query path.
-	s.finishRunningMultimodalStage(ctx, payload.KnowledgeID, attempt)
-
-	postSpan := s.tracker().BeginStage(ctx, payload.KnowledgeID, attempt, types.StagePostProcess, nil)
-
-	// Skip post-processing entirely when the knowledge has been cancelled
-	// by the user or marked for deletion. We must NOT enqueue summary /
-	// question / graph / wiki child tasks for an aborted knowledge. We
-	// MUST also close postSpan before returning, otherwise it stays in
-	// running state forever and the trace viewer shows an orange bar
-	// long after the user cancelled (the AbortAttempt sweep ran before
-	// we opened postSpan, so the sweep didn't catch this row).
-	switch knowledge.ParseStatus {
-	case types.ParseStatusCancelled, types.ParseStatusDeleting:
-		logger.Infof(ctx,
-			"[KnowledgePostProcess] Knowledge %s aborted (%s), skipping post-processing.",
-			payload.KnowledgeID, knowledge.ParseStatus,
-		)
-		s.tracker().SkipSpan(ctx, postSpan,
-			"knowledge "+knowledge.ParseStatus+" before postprocess started")
+	if knowledge.ParseStatus == types.ParseStatusCancelled || knowledge.ParseStatus == types.ParseStatusDeleting || knowledge.ParseStatus == types.ParseStatusFailed {
 		return nil
 	}
-
-	processOverrides, _ := knowledge.ProcessOverrides()
-	eff := ResolveProcessConfig(kb, processOverrides)
+	eff, err := resolveStoredProcessConfig(kb, knowledge)
+	if err != nil {
+		return err
+	}
+	s.finishRunningMultimodalStage(ctx, payload.KnowledgeID, attempt)
+	postSpan := s.tracker().BeginStage(ctx, payload.KnowledgeID, attempt, types.StagePostProcess, nil)
 
 	// Include OCR and captions explicitly. Text-only queries leave graph extraction
 	// with just image placeholders for scanned PDFs.
@@ -213,15 +299,7 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 	}
 	enqueuedAutoTag := false
 
-	// Question generation now fans out one subtask per plain text chunk
-	// (mirroring the graph-extract per-chunk pattern) so each chunk's LLM
-	// call retries / cancels / traces independently. We only target
-	// ChunkTypeText here — OCR / Caption chunks were never fed to question
-	// generation in the legacy whole-knowledge loop, so excluding them
-	// keeps behavior identical. Link-only text chunks (scanned PDF pages)
-	// are skipped: the LLM has nothing to ask about and tends to echo the
-	// few-shot example. Sorted by StartAt so the per-chunk context
-	// (prev / next) matches the legacy ordering.
+	// Stable document order makes each batch's boundary context repeatable.
 	var questionChunks []*types.Chunk
 	if willSpawnQuestion {
 		for _, c := range textChunks {
@@ -230,6 +308,9 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 			}
 		}
 		sort.Slice(questionChunks, func(i, j int) bool {
+			if questionChunks[i].StartAt == questionChunks[j].StartAt {
+				return questionChunks[i].ID < questionChunks[j].ID
+			}
 			return questionChunks[i].StartAt < questionChunks[j].StartAt
 		})
 	}
@@ -240,19 +321,17 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 	// must match exactly how many batch tasks we enqueue below.
 	questionBatchCount := (len(questionChunks) + questionGenChunkBatchSize - 1) / questionGenChunkBatchSize
 
-	graphChunkCount := 0
-	if eff.GraphEnabled {
-		graphChunkCount = len(graphChunks)
+	if !eff.GraphEnabled || !strings.EqualFold(os.Getenv("NEO4J_ENABLE"), "true") {
+		graphChunks = nil
 	}
-	expectedSubtasks := 0
-	if willSpawnSummary {
-		expectedSubtasks++
+	work, err := prepareEnrichment(ctx, payload, willSpawnSummary, eff.QuestionGenerationConfig.QuestionCount, questionChunks, graphChunks, kb, knowledge)
+	if err != nil {
+		return err
 	}
-	expectedSubtasks += questionBatchCount
+	expectedSubtasks := len(work)
 	if willSpawnWiki {
 		expectedSubtasks++
 	}
-	expectedSubtasks += graphChunkCount
 
 	// enteredFinalizing is set only when the processing-to-finalizing handoff
 	// actually seeded the counter. For Wiki-enabled knowledge, that handoff
@@ -293,7 +372,7 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 			}, "", "")
 		return nil
 	case expectedSubtasks == 0:
-		completed, err := s.knowledgeRepo.CompleteProcessingWithoutSubtasks(ctx, payload.KnowledgeID)
+		completed, err := s.startEnrichment(ctx, payload, 0, false, false)
 		if err != nil {
 			s.tracker().FailSpanRetryable(ctx, postSpan, "COMPLETION_FAILED", err.Error(), err)
 			return fmt.Errorf("complete knowledge without enrichment: %w", err)
@@ -307,26 +386,8 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 	default:
 		// Flip processing to finalizing before fan-out so a parallel
 		// cancel/delete cannot race us into completed.
-		var promoted bool
-		var err error
-		if willSpawnWiki {
-			seeder, ok := s.pendingRepo.(interfaces.TaskPendingOpsFinalizingSeeder)
-			if !ok {
-				return errors.New("wiki post-process requires atomic finalizing handoff")
-			}
-			pendingOp, buildErr := newWikiIngestPendingOp(
-				withAttempt(ctx, attempt), payload.KnowledgeBaseID, payload.KnowledgeID,
-			)
-			if buildErr != nil {
-				return buildErr
-			}
-			promoted, err = seeder.SeedKnowledgeFinalizingWithPendingOp(
-				ctx, payload.KnowledgeID, expectedSubtasks, pendingOp,
-			)
-			wikiSlotOwned = promoted
-		} else {
-			promoted, err = s.knowledgeRepo.SetFinalizing(ctx, payload.KnowledgeID, expectedSubtasks)
-		}
+		promoted, err := s.startEnrichment(ctx, payload, expectedSubtasks, willSpawnWiki, willSpawnSummary, work...)
+		wikiSlotOwned = willSpawnWiki && promoted
 		if err != nil {
 			// Acking here would read as "no longer processing" below and
 			// strand the row; retry so the handoff (or dead-letter) happens.
@@ -337,20 +398,6 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 		}
 		if promoted {
 			enteredFinalizing = true
-			// Reflect summary status separately so the UI shows the
-			// summary as queued for users who already had it visible.
-			summaryStatus := types.SummaryStatusNone
-			if payload.RefreshReferencesOnly {
-				summaryStatus = knowledge.SummaryStatus
-			}
-			if willSpawnSummary {
-				summaryStatus = types.SummaryStatusPending
-			}
-			if err := s.knowledgeRepo.UpdateKnowledgeColumn(ctx,
-				payload.KnowledgeID, "summary_status", summaryStatus); err != nil {
-				logger.Warnf(ctx, "[KnowledgePostProcess] Failed to update summary_status for %s: %v",
-					payload.KnowledgeID, err)
-			}
 			logger.Infof(ctx,
 				"[KnowledgePostProcess] Knowledge %s entered finalizing (pending_subtasks=%d).",
 				payload.KnowledgeID, expectedSubtasks)
@@ -379,16 +426,8 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 		enqueuedAutoTag = s.enqueueAutoTagTask(ctx, payload, attempt)
 	}
 
-	enqueuedSummary := false
-	enqueuedQuestionCount := 0
-	if willSpawnSummary {
-		enqueuedSummary = s.enqueueSummaryGenerationTask(ctx, payload, attempt)
-		if !enqueuedSummary {
-			_ = s.knowledgeRepo.UpdateKnowledgeColumn(
-				ctx, payload.KnowledgeID, "summary_status", types.SummaryStatusFailed,
-			)
-		}
-	}
+	enqueuedSummary, enqueuedTable := false, false
+	enqueuedQuestionCount, enqueuedGraphCount := 0, 0
 	if willSpawnQuestion {
 		// Create the postprocess.question grouping span up front so the
 		// per-batch subspans (enqueued just below, run later in their own
@@ -406,27 +445,32 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 				"chunk_count": len(questionChunks),
 			})
 		}
-		enqueuedQuestionCount = s.enqueueQuestionGenerationTasks(
-			ctx, payload, eff.QuestionGenerationConfig, attempt, questionChunks,
-		)
 	}
-
-	// Graph extraction requires graph indexing in IndexingStrategy.
-	enqueuedGraphCount := 0
-	if graphChunkCount > 0 {
-		logger.Infof(ctx,
-			"[KnowledgePostProcess] Spawning Graph RAG extract tasks for %d text/OCR chunks (of %d text-like)",
-			len(graphChunks), len(textChunks))
-		for i, chunk := range graphChunks {
-			ok, err := NewChunkExtractTask(ctx, s.taskEnqueuer, chunk.ID, kb.SummaryModelID,
-				payload.KnowledgeID, attempt, i)
-			if err != nil {
-				logger.Errorf(ctx, "[KnowledgePostProcess] Failed to create chunk extract task for %s: %v", chunk.ID, err)
+	// A committed pending row already owns its counter slot. An unavailable
+	// queue leaves the work recoverable, including after a process restart.
+	for _, row := range work {
+		if s.db == nil {
+			if s.taskEnqueuer == nil {
+				continue
 			}
-			if ok {
-				enqueuedGraphCount++
+			if _, err := s.taskEnqueuer.Enqueue(enrichmentTask(row.TaskType, row.Payload)); err != nil {
+				continue
 			}
 		}
+		switch row.TaskType {
+		case types.TypeQuestionGeneration:
+			enqueuedQuestionCount++
+		case types.TypeDataTableSummary:
+			enqueuedTable = true
+		case types.TypeSummaryGeneration:
+			enqueuedSummary = true
+		case types.TypeChunkExtract:
+			enqueuedGraphCount++
+		}
+	}
+	if len(work) > 0 && s.db != nil {
+		dispatcher := knowledgeService{db: s.db, task: s.taskEnqueuer}
+		dispatcher.dispatchDocumentWork(ctx, payload.KnowledgeID)
 	}
 
 	// The Wiki operation already owns its finalizing slot. Retry only the trigger
@@ -444,50 +488,17 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 		}
 	}
 
-	// Reconcile the seeded counter against what was actually enqueued.
-	// summary/question/graph each own a counted slot that ONLY their own
-	// task drains; a slot whose task was never enqueued (graph with NEO4J
-	// off, a transient enqueue/marshal failure, a nil enqueuer) has no owner
-	// and would otherwise strand the row in "finalizing". Release exactly the
-	// shortfall — each release is a clamped decrement that promotes the row to
-	// "completed" if it brings the counter to zero. Safe against fast workers:
-	// shortfall slots have no draining
-	// task, so total drains == seeded count regardless of ordering.
-	//
-	// Detached ctx: the same reasoning that motivates finalizeSubtaskDetached
-	// for terminal worker drains applies here. If the postprocess handler's
-	// ctx is cancelled (graceful shutdown, preempted worker) between SetFinalizing
-	// and this point, the seeded slots have NO other path to drain — every
-	// owning task either failed to enqueue or was never created. Riding a
-	// cancelled ctx would silently abort the releases and strand the row in
-	// "finalizing". The bound is per-call (matches the helper) so a wedged
-	// connection can't pin the goroutine for the whole serial loop.
-	if enteredFinalizing {
-		plannedOwned := questionBatchCount + graphChunkCount
-		if willSpawnSummary {
-			plannedOwned++
+	if enteredFinalizing && s.db == nil {
+		unowned := len(work) - enqueuedQuestionCount - enqueuedGraphCount
+		if enqueuedTable {
+			unowned--
 		}
-		if willSpawnWiki {
-			plannedOwned++
-		}
-		actualOwned := enqueuedQuestionCount + enqueuedGraphCount
 		if enqueuedSummary {
-			actualOwned++
+			unowned--
 		}
-		if wikiSlotOwned {
-			actualOwned++
-		}
-		if shortfall := plannedOwned - actualOwned; shortfall > 0 {
-			logger.Warnf(ctx,
-				"[KnowledgePostProcess] Releasing %d un-enqueued subtask slot(s) for %s (planned=%d actual=%d)",
-				shortfall, payload.KnowledgeID, plannedOwned, actualOwned)
-			// Keep going past a failed release: stopping at the first error
-			// left every remaining slot without an owner.
-			for i := 0; i < shortfall; i++ {
-				if err := releaseSubtaskSlot(ctx, s.knowledgeRepo, payload.KnowledgeID, attempt); err != nil {
-					logger.Errorf(ctx, "[KnowledgePostProcess] Failed to release subtask slot for %s: %v",
-						payload.KnowledgeID, err)
-				}
+		for range unowned {
+			if err := releaseSubtaskSlot(ctx, s.knowledgeRepo, payload.KnowledgeID, attempt); err != nil {
+				return err
 			}
 		}
 	}
@@ -495,6 +506,7 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 	postOutput := types.JSONMap{
 		"chunks_total":            len(textChunks),
 		"enqueued_summary":        enqueuedSummary,
+		"enqueued_table":          enqueuedTable,
 		"enqueued_question":       enqueuedQuestionCount > 0,
 		"enqueued_question_count": enqueuedQuestionCount,
 		"enqueued_wiki":           wikiSlotOwned && wikiEnqueueErr == nil,
@@ -556,38 +568,6 @@ func (s *KnowledgePostProcessService) enqueueAutoTagTask(
 	return true
 }
 
-// enqueueSummaryGenerationTask enqueues the summary task. Returns true only
-// when a task was actually placed on the queue, so the caller can release the
-// seeded pending-subtask slot when enqueue is skipped or fails.
-func (s *KnowledgePostProcessService) enqueueSummaryGenerationTask(ctx context.Context, payload types.KnowledgePostProcessPayload, attempt int) bool {
-	if s.taskEnqueuer == nil {
-		return false
-	}
-
-	taskPayload := types.SummaryGenerationPayload{
-
-		KnowledgeBaseID: payload.KnowledgeBaseID,
-		KnowledgeID:     payload.KnowledgeID,
-		Language:        payload.Language,
-		Attempt:         attempt,
-	}
-	langfuse.InjectTracing(ctx, &taskPayload)
-	payloadBytes, err := json.Marshal(taskPayload)
-	if err != nil {
-		logger.Warnf(ctx, "[KnowledgePostProcess] Failed to marshal summary generation payload: %v", err)
-		return false
-	}
-
-	task := asynq.NewTask(types.TypeSummaryGeneration, payloadBytes,
-		asynq.Queue(types.QueueSummary), asynq.MaxRetry(3), asynq.Timeout(30*time.Minute))
-	if _, err := s.taskEnqueuer.Enqueue(task); err != nil {
-		logger.Warnf(ctx, "[KnowledgePostProcess] Failed to enqueue summary generation for %s: %v", payload.KnowledgeID, err)
-		return false
-	}
-	logger.Infof(ctx, "[KnowledgePostProcess] Enqueued summary generation task for %s", payload.KnowledgeID)
-	return true
-}
-
 // questionGenChunkBatchSize is the number of text chunks handled by a single
 // question-generation task. Batching keeps the task count bounded for very
 // large documents (a 5k-chunk doc becomes ~250 tasks instead of 5k) while
@@ -601,90 +581,66 @@ const questionGenChunkBatchSize = 20
 // directly beneath the postprocess stage.
 const postprocessQuestionGroupSpanName = "postprocess.question"
 
-// enqueueQuestionGenerationTasks fans out one TypeQuestionGeneration task per
-// batch of questionGenChunkBatchSize text chunks. Each task carries only chunk
-// ids (+ the adjacent boundary ids for context) — never the chunk content — so
-// the payload stays small and the worker reads fresh content at run time,
-// matching the ExtractChunkPayload precedent.
-//
-// Returns the number of batch tasks successfully enqueued. A failed
-// marshal/enqueue is logged and skipped; the caller's reconciliation
-// step (the shortfall-release loop in Handle) compares this count
-// against questionBatchCount and releases any unowned slots so a
-// half-fanned-out batch can't strand the row in "finalizing".
-func (s *KnowledgePostProcessService) enqueueQuestionGenerationTasks(
-	ctx context.Context,
-	payload types.KnowledgePostProcessPayload,
-	qg types.QuestionGenerationConfig,
-	attempt int,
-	questionChunks []*types.Chunk,
-) int {
-	if s.taskEnqueuer == nil || len(questionChunks) == 0 {
-		return 0
-	}
-	if !qg.Enabled {
-		return 0
-	}
+func enrichmentTask(kind string, data []byte) *asynq.Task {
+	queue, _ := types.QueueForTaskType(kind)
+	return asynq.NewTask(kind, data, asynq.Queue(queue), asynq.MaxRetry(3), asynq.Timeout(30*time.Minute))
+}
 
-	questionCount := qg.QuestionCount
-	if questionCount <= 0 {
-		questionCount = 3
-	}
-	if questionCount > 10 {
-		questionCount = 10
-	}
-
-	total := len(questionChunks)
-	enqueued := 0
-	batchIndex := 0
-	for start := 0; start < total; start += questionGenChunkBatchSize {
-		end := start + questionGenChunkBatchSize
-		if end > total {
-			end = total
-		}
-		batch := questionChunks[start:end]
-		chunkIDs := make([]string, len(batch))
-		for i, c := range batch {
-			chunkIDs[i] = c.ID
-		}
-
-		taskPayload := types.QuestionGenerationPayload{
-
-			KnowledgeBaseID: payload.KnowledgeBaseID,
-			KnowledgeID:     payload.KnowledgeID,
-			QuestionCount:   questionCount,
-			Language:        payload.Language,
-			Attempt:         attempt,
-			ChunkIDs:        chunkIDs,
-			BatchIndex:      batchIndex,
-		}
-		// Boundary context: the text chunk just before / after this window.
-		if start > 0 {
-			taskPayload.PrevChunkID = questionChunks[start-1].ID
-		}
-		if end < total {
-			taskPayload.NextChunkID = questionChunks[end].ID
-		}
-		batchIndex++
-
-		langfuse.InjectTracing(ctx, &taskPayload)
-		payloadBytes, err := json.Marshal(taskPayload)
+func prepareEnrichment(ctx context.Context, p types.KnowledgePostProcessPayload, summary bool, count int, questions, graph []*types.Chunk, kb *types.KnowledgeBase, doc *types.Knowledge) ([]types.TaskPendingOp, error) {
+	var rows []types.TaskPendingOp
+	now := time.Now().UTC()
+	key := fmt.Sprintf("%s/%d", p.KnowledgeBaseID, p.Attempt)
+	add := func(kind string, payload any) error {
+		data, err := json.Marshal(payload)
 		if err != nil {
-			logger.Warnf(ctx, "[KnowledgePostProcess] Failed to marshal question generation payload for batch %d: %v", batchIndex-1, err)
-			continue
+			return err
 		}
-
-		task := asynq.NewTask(types.TypeQuestionGeneration, payloadBytes,
-			asynq.Queue(types.QueueQuestion), asynq.MaxRetry(3), asynq.Timeout(30*time.Minute))
-		if _, err := s.taskEnqueuer.Enqueue(task); err != nil {
-			logger.Warnf(ctx, "[KnowledgePostProcess] Failed to enqueue question generation batch %d for %s: %v", batchIndex-1, payload.KnowledgeID, err)
-			continue
-		}
-		enqueued++
+		rows = append(rows, types.TaskPendingOp{TaskType: kind, Scope: documentScope, ScopeID: p.KnowledgeID, Op: "ready", DedupKey: key, Payload: data, EnqueuedAt: now})
+		return nil
 	}
-	logger.Infof(ctx, "[KnowledgePostProcess] Enqueued %d question generation batch tasks (%d chunks, batch_size=%d) for %s (count=%d)",
-		enqueued, total, questionGenChunkBatchSize, payload.KnowledgeID, questionCount)
-	return enqueued
+	// Publish the source chunks first. A concurrent table task would change the
+	// document revision or lose its results when publishParse swaps the chunks.
+	if !p.RefreshReferencesOnly && !doc.VersionStage && isDataTableFileType(tableFileType(doc)) &&
+		kb.NeedsEmbeddingModel() && kb.EmbeddingModelID != "" && kb.SummaryModelID != "" {
+		table := DataTableSummaryPayload{KnowledgeID: p.KnowledgeID, KnowledgeBaseID: p.KnowledgeBaseID,
+			Attempt: p.Attempt, SummaryModel: kb.SummaryModelID, EmbeddingModel: kb.EmbeddingModelID}
+		langfuse.InjectTracing(ctx, &table)
+		if err := add(types.TypeDataTableSummary, &table); err != nil {
+			return nil, err
+		}
+	}
+	if summary {
+		payload := types.SummaryGenerationPayload{KnowledgeBaseID: p.KnowledgeBaseID, KnowledgeID: p.KnowledgeID, Language: p.Language, Attempt: p.Attempt}
+		langfuse.InjectTracing(ctx, &payload)
+		if err := add(types.TypeSummaryGeneration, &payload); err != nil {
+			return nil, err
+		}
+	}
+	for start := 0; start < len(questions); start += questionGenChunkBatchSize {
+		end := min(len(questions), start+questionGenChunkBatchSize)
+		payload := types.QuestionGenerationPayload{KnowledgeBaseID: p.KnowledgeBaseID, KnowledgeID: p.KnowledgeID, Language: p.Language, Attempt: p.Attempt, QuestionCount: effectiveQuestionCount(count), BatchIndex: start / questionGenChunkBatchSize}
+		for _, c := range questions[start:end] {
+			payload.ChunkIDs = append(payload.ChunkIDs, c.ID)
+		}
+		if start > 0 {
+			payload.PrevChunkID = questions[start-1].ID
+		}
+		if end < len(questions) {
+			payload.NextChunkID = questions[end].ID
+		}
+		langfuse.InjectTracing(ctx, &payload)
+		if err := add(types.TypeQuestionGeneration, &payload); err != nil {
+			return nil, err
+		}
+	}
+	for i, c := range graph {
+		payload := types.ExtractChunkPayload{KnowledgeBaseID: p.KnowledgeBaseID, KnowledgeID: p.KnowledgeID, Attempt: p.Attempt, ChunkIndex: i, ChunkID: c.ID, ModelID: kb.SummaryModelID}
+		langfuse.InjectTracing(ctx, &payload)
+		if err := add(types.TypeChunkExtract, &payload); err != nil {
+			return nil, err
+		}
+	}
+	return rows, nil
 }
 
 // selectGraphChunks picks the chunks that should be sent to graph extraction.

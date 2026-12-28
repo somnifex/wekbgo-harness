@@ -325,18 +325,32 @@ const showKbDetailContextualGuide = computed(() => {
 const onVisibleChange = (visible: boolean) => {
   _onVisibleChange(visible);
   if (!visible) {
-    moveMenuMode.value = 'normal';
+    resetMoveMenu();
   }
 };
 
 /** Per-knowledge cache: whether /spans has a real trace (see knowledgeSpansPayloadHasTrace). */
 const traceAvailableById = reactive<Record<string, boolean>>({});
-const traceProbeInflight = new Set<string>();
+const traceProbeInflight = new Map<string, number>();
+let menuEpoch = 0;
+let activeMenuId = '';
+let targetsEpoch = 0;
+function resetMoveMenu() {
+  ++targetsEpoch;
+  moveMenuMode.value = 'normal';
+  moveKnowledgeId.value = '';
+  moveTargetsLoading.value = false;
+  moveTargetKbs.value = [];
+  moveSelectedTargetId.value = '';
+  moveSelectedTargetName.value = '';
+}
 
 function clearTraceAvailabilityCache() {
   for (const key of Object.keys(traceAvailableById)) {
     delete traceAvailableById[key];
   }
+  ++menuEpoch;
+  activeMenuId = '';
   traceProbeInflight.clear();
 }
 
@@ -350,24 +364,30 @@ function isParseInFlight(status?: string): boolean {
 async function probeTraceAvailable(item: KnowledgeCard) {
   if (!docPermissions.value.task) return;
   const id = item.id;
-  if (!id || traceProbeInflight.has(id)) return;
+  if (!id || traceProbeInflight.get(id) === menuEpoch) return;
   if (isParseInFlight(item.parse_status)) {
     traceAvailableById[id] = true;
     return;
   }
   if (Object.prototype.hasOwnProperty.call(traceAvailableById, id)) return;
-  traceProbeInflight.add(id);
+  const epoch = menuEpoch;
+  const valid = () => epoch === menuEpoch && docPermissions.value.task;
+  traceProbeInflight.set(id, epoch);
   try {
     const res: any = await getKnowledgeSpans(id);
-    traceAvailableById[id] = !!(res?.success && knowledgeSpansPayloadHasTrace(res.data));
+    if (valid()) traceAvailableById[id] = !!(res?.success && knowledgeSpansPayloadHasTrace(res.data));
   } catch {
-    traceAvailableById[id] = false;
+    if (valid()) traceAvailableById[id] = false;
   } finally {
-    traceProbeInflight.delete(id);
+    if (traceProbeInflight.get(id) === epoch) traceProbeInflight.delete(id);
   }
 }
 
 const onCardMoreVisibleChange = (visible: boolean, item: KnowledgeCard) => {
+  if (!visible && activeMenuId !== item.id) return;
+  ++menuEpoch;
+  activeMenuId = visible ? item.id : '';
+  if (visible) resetMoveMenu();
   onVisibleChange(visible);
   if (visible) {
     probeTraceAvailable(item);
@@ -668,6 +688,7 @@ const sourceOptions = computed(() => [
   { label: t('knowledgeBase.sourceBrowserExtension'), value: 'browser_extension' },
   { label: t('knowledgeBase.channelFeishu'), value: 'feishu' },
   { label: t('knowledgeBase.channelFeishuDrive'), value: 'feishu_drive' },
+  { label: t('datasource.connector.wecom_drive'), value: 'wecom_drive' },
   { label: t('knowledgeBase.channelNotion'), value: 'notion' },
   { label: t('knowledgeBase.channelYuque'), value: 'yuque' },
   { label: t('knowledgeBase.channelConfluence'), value: 'confluence' },
@@ -1298,12 +1319,7 @@ const handleKnowledgeFileDrop = (event: CustomEvent) => {
   handleUploadSourceFiles(files);
 };
 
-// Auto-open document detail when navigated with ?knowledge_id=xxx.
-// Note: this runs both when the KB page mounts with a query param AND when a
-// subsequent in-page navigation (e.g. from the global command palette) only
-// changes the query without re-mounting the component — in that case kbId is
-// the same and cardList may already be populated, so relying solely on the
-// cardList watcher misses the trigger.
+// 同库跳转只更新查询参数，文档列表可能不变，需单独监听目标文档。
 const pendingKnowledgeId = ref<string | null>(
   (route.query.knowledge_id as string) || null
 );
@@ -1660,17 +1676,21 @@ const onReparseMenuClick = (index: number, item: KnowledgeCard) => {
 
 const handleMoveKnowledge = async (item: KnowledgeCard) => {
   if (!docPermissions.value.move) return;
+  const epoch = ++targetsEpoch;
+  const source = kbId.value;
+  const valid = () => epoch === targetsEpoch && source === kbId.value &&
+    moveKnowledgeId.value === item.id && docPermissions.value.move;
   moveKnowledgeId.value = item.id;
   moveMenuMode.value = 'targets';
   moveTargetsLoading.value = true;
   moveTargetKbs.value = [];
   try {
-    const res: any = await listMoveTargets(kbId.value);
-    moveTargetKbs.value = res.data || [];
+    const res: any = await listMoveTargets(source);
+    if (valid()) moveTargetKbs.value = res.data || [];
   } catch {
-    moveTargetKbs.value = [];
+    if (valid()) moveTargetKbs.value = [];
   } finally {
-    moveTargetsLoading.value = false;
+    if (valid()) moveTargetsLoading.value = false;
   }
 };
 
@@ -1685,7 +1705,7 @@ const handleMoveBack = () => {
   if (moveMenuMode.value === 'confirm') {
     moveMenuMode.value = 'targets';
   } else {
-    moveMenuMode.value = 'normal';
+    resetMoveMenu();
   }
 };
 
@@ -1693,6 +1713,7 @@ const handleMoveConfirm = async () => {
   if (!docPermissions.value.move || !moveSelectedTargetId.value || moveSubmitting.value) return;
   const target = moveTargetKbs.value.find(kb => kb.id === moveSelectedTargetId.value);
   if (!target) return;
+  const submittedMenu = targetsEpoch;
   const generation = ++moveGeneration;
   pausedMoveTaskId.value = '';
   moveSubmitting.value = true;
@@ -1706,9 +1727,10 @@ const handleMoveConfirm = async () => {
     if (generation !== moveGeneration) return;
     const taskId = res.data?.task_id;
     MessagePlugin.info(t('knowledgeBase.moveStarted'));
-    // Close the card menu
-    moveMenuMode.value = 'normal';
-    cardList.value.forEach(c => { c.isMore = false; });
+    if (submittedMenu === targetsEpoch) {
+      resetMoveMenu();
+      cardList.value.forEach(c => { c.isMore = false; });
+    }
 
     if (taskId) {
       if (docPermissions.value.task && target.allowed_actions?.includes('task.view')) startMovePoll(taskId);
@@ -2025,6 +2047,10 @@ const handleViewTrace = (index: number, item: KnowledgeCard) => {
   });
 };
 
+let reparseEpoch = 0;
+watch([kbId, () => docPermissions.value.convert], () => { ++reparseEpoch; }, { flush: 'sync' });
+onUnmounted(() => { ++reparseEpoch; ++menuEpoch; ++targetsEpoch; });
+
 const confirmRebuildKnowledge = async (index: number, item: KnowledgeCard) => {
   if (isFAQ.value) return;
   if (!docPermissions.value.convert) return;
@@ -2038,35 +2064,38 @@ const confirmRebuildKnowledge = async (index: number, item: KnowledgeCard) => {
   }
   closeCardMoreMenu(index);
 
-  // No KB context to seed the dialog defaults — fall back to a direct reparse
-  // that reuses the overrides stored at upload time.
-  if (!kbInfo.value) {
-    await submitReparse(item.id);
-    return;
-  }
-
-  // Prefill the confirm dialog with the overrides this doc was last parsed with.
-  let processOverrides: KnowledgeProcessOverrides | null = item.metadata?.process_overrides ?? null;
-  let fileName = item.file_name || item.title || '';
-  let fileType = item.file_type || '';
+  const epoch = ++reparseEpoch;
+  const source = kbId.value;
+  const current = () => epoch === reparseEpoch && docPermissions.value.convert &&
+    source === kbId.value && kbInfo.value?.id === source;
+  let doc: KnowledgeCard;
   try {
     const detail: any = await getKnowledgeDetails(item.id);
-    if (detail?.success && detail.data) {
-      processOverrides = detail.data.metadata?.process_overrides ?? processOverrides;
-      fileName = detail.data.file_name || detail.data.title || fileName;
-      fileType = detail.data.file_type || fileType;
+    if (!current()) return;
+    if (!detail?.success || detail.data?.id !== item.id || detail.data.knowledge_base_id !== source) {
+      MessagePlugin.error(t('knowledgeBase.rebuildFailed'));
+      return;
+    }
+    doc = detail.data;
+    if (isParseInFlight(doc.parse_status)) {
+      MessagePlugin.info(t('knowledgeBase.rebuildInProgress'));
+      return;
     }
   } catch {
-    // fall back to the list item's fields
+    if (current()) MessagePlugin.error(t('knowledgeBase.rebuildFailed'));
+    return;
   }
 
   try {
     const result = await uploadConfirmStore.open({
       mode: 'reparse',
       kbInfo: kbInfo.value,
-      reparse: { knowledgeId: item.id, fileName, fileType, processOverrides },
+      reparse: {
+        knowledgeId: doc.id, fileName: doc.file_name || doc.title || '', fileType: doc.file_type || '',
+        processOverrides: doc.metadata?.process_overrides ?? null,
+      },
     });
-    if (result.mode === 'reparse' && result.reparse) {
+    if (current() && result.mode === 'reparse' && result.reparse?.knowledgeId === doc.id) {
       await submitReparse(result.reparse.knowledgeId, result.processConfig);
     }
   } catch {
@@ -2497,7 +2526,7 @@ const handleKbSavedEvent = (event: CustomEvent<KbSavedDetail>) => {
             </h2>
             <!-- 标题行右侧的动作锚点：聚拢"信息"和"设置"两个圆形按钮。 -->
             <div class="kb-title-actions">
-              <KBInfoPopover v-if="kbInfo && !authStore.isLiteMode" :kb-info="kbInfo"
+              <KBInfoPopover v-if="kbInfo && !authStore.isHarnessMode" :kb-info="kbInfo"
                 :supported-file-types="[...supportedFileTypes]" />
               <t-tooltip v-if="canManage" :content="$t('knowledgeBase.settings')" placement="top">
                 <button type="button" class="kb-settings-button" :aria-label="$t('knowledgeBase.settings')" :disabled="!kbId" @click="handleOpenKBSettings">
@@ -2788,7 +2817,7 @@ const handleKbSavedEvent = (event: CustomEvent<KbSavedDetail>) => {
                     @move-back="handleMoveBack"
                     @move-confirm="handleMoveConfirm"
                     @update:move-mode="(mode: any) => moveMode = mode"
-                    @reset-move-state="moveMenuMode = 'normal'" />
+                    @reset-move-state="resetMoveMenu" />
                 </template>
                 <template v-else-if="!docListLoading">
                   <div class="doc-empty-state">

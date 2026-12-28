@@ -55,7 +55,11 @@ func (c *CompositeRetrieveEngine) Retrieve(ctx context.Context,
 						return err
 					}
 					for _, one := range result {
-						if one == nil || one.Error == nil {
+						if one == nil {
+							continue
+						}
+						one.KnowledgeType = param.KnowledgeType
+						if one.Error == nil {
 							continue
 						}
 						partialMu.Lock()

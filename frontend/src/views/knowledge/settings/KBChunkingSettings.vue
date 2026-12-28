@@ -50,7 +50,7 @@
             <t-slider
               v-model="localChunkSize"
               :min="100"
-              :max="4000"
+              :max="10000"
               :step="50"
               :marks="embedded ? undefined : chunkSizeMarks"
               @change="handleChunkSizeChange"
@@ -265,7 +265,7 @@ const props = withDefaults(defineProps<Props>(), {
 const selectStyle = computed(() => ({ width: props.embedded ? '100%' : 'min(280px, 100%)' }))
 const sliderStyle = computed(() => (props.embedded ? { width: '100%' } : { width: '200px' }))
 
-const chunkSizeMarks = { 100: '100', 1000: '1000', 2000: '2000', 4000: '4000' }
+const chunkSizeMarks = { 100: '100', 2500: '2500', 5000: '5000', 10000: '10000' }
 const chunkOverlapMarks = { 0: '0', 250: '250', 500: '500' }
 const parentChunkSizeMarks = { 512: '512', 2048: '2048', 4096: '4096', 8192: '8192' }
 const childChunkSizeMarks = { 64: '64', 384: '384', 1024: '1024', 2048: '2048' }
@@ -320,7 +320,7 @@ const currentStrategyInfo = computed(() => {
 const advancedDisabled = computed(() => localStrategy.value === 'legacy')
 
 const overlapTooHigh = computed(
-  () => localChunkOverlap.value > 0 && localChunkOverlap.value >= localChunkSize.value / 2
+  () => localChunkSize.value > 0 && localChunkOverlap.value > 0 && localChunkOverlap.value >= localChunkSize.value / 2
 )
 
 // Live config snapshot for the debug panel — uses current local form values

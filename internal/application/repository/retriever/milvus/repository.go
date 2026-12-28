@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/milvus-io/milvus/client/v2/column"
@@ -50,7 +51,11 @@ func NewMilvusRetrieveEngineRepository(client *client.Client, indexCfg *types.In
 	collectionBaseName := types.ResolveCollectionName(indexCfg, envMilvusCollection, defaultCollectionName)
 
 	metricType := entity.IP
-	if mt := os.Getenv(envMilvusMetricType); mt != "" {
+	mt, analyzer := os.Getenv(envMilvusMetricType), os.Getenv("MILVUS_ANALYZER_MODE")
+	if indexCfg != nil {
+		mt, analyzer = indexCfg.MetricType, indexCfg.AnalyzerMode
+	}
+	if mt != "" {
 		switch strings.ToUpper(mt) {
 		case "COSINE":
 			metricType = entity.COSINE
@@ -69,6 +74,7 @@ func NewMilvusRetrieveEngineRepository(client *client.Client, indexCfg *types.In
 		client:             client,
 		collectionBaseName: collectionBaseName,
 		metricType:         metricType,
+		analyzerMode:       analyzer,
 		shardsNum:          indexCfg.GetShardsNum(0),
 		replicaNumber:      indexCfg.GetReplicaNumber(0),
 	}
@@ -113,13 +119,56 @@ func (m *milvusRepository) collectionAnalyzerMode(
 		)
 	}
 
-	mode := analyzerModeFromSchema(collection.Schema)
+	return m.cacheAnalyzer(collectionName, collection.Schema)
+}
+
+func (m *milvusRepository) cacheAnalyzer(collectionName string, schema *entity.Schema) (collectionAnalyzerMode, error) {
+	mode := analyzerModeFromSchema(schema)
+	if (m.analyzerMode == "legacy" && mode != collectionAnalyzerLegacy) || (m.analyzerMode == "multi" && mode != collectionAnalyzerMulti) {
+		return mode, fmt.Errorf("Milvus analyzer mode conflicts with existing collection")
+	}
 	m.collectionAnalyzerModes.Store(collectionName, mode)
 	return mode, nil
 }
 
-// ensureCollection ensures the collection exists for the given dimension
+func validateMilvusSchema(schema *entity.Schema, dim int) error {
+	actual, err := dimensionFromSchema(schema)
+	if err != nil {
+		return err
+	}
+	if actual != dim {
+		return fmt.Errorf("Milvus dimension mismatch: expected %d, got %d", dim, actual)
+	}
+	required := map[string]entity.FieldType{
+		fieldID:              entity.FieldTypeVarChar,
+		fieldEmbedding:       entity.FieldTypeFloatVector,
+		fieldContent:         entity.FieldTypeVarChar,
+		fieldContentSparse:   entity.FieldTypeSparseVector,
+		fieldSourceID:        entity.FieldTypeVarChar,
+		fieldSourceType:      entity.FieldTypeInt64,
+		fieldChunkID:         entity.FieldTypeVarChar,
+		fieldKnowledgeID:     entity.FieldTypeVarChar,
+		fieldKnowledgeBaseID: entity.FieldTypeVarChar,
+		fieldTagID:           entity.FieldTypeVarChar,
+		fieldIsEnabled:       entity.FieldTypeBool,
+	}
+	for _, field := range schema.Fields {
+		if field == nil {
+			continue
+		}
+		if typ, ok := required[field.Name]; ok && field.DataType == typ {
+			delete(required, field.Name)
+		}
+	}
+	if len(required) > 0 {
+		return fmt.Errorf("Milvus collection has missing or incompatible fields: %v", required)
+	}
+	return nil
+}
+
 func (m *milvusRepository) ensureCollection(ctx context.Context, dimension int) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	collectionName := m.getCollectionName(dimension)
 
 	// Check cache first
@@ -198,6 +247,14 @@ func (m *milvusRepository) ensureCollection(ctx context.Context, dimension int) 
 			},
 		}
 
+		if m.analyzerMode == "legacy" {
+			schema.Fields = slices.DeleteFunc(schema.Fields, func(f *entity.Field) bool { return f.Name == fieldLanguage })
+			for _, f := range schema.Fields {
+				if f.Name == fieldContent {
+					delete(f.TypeParams, "multi_analyzer_params")
+				}
+			}
+		}
 		// Add BM25 function for content sparse vector
 		// ref: https://milvus.io/docs/zh/full-text-search.md
 		schema.WithFunction(entity.NewFunction().
@@ -228,12 +285,29 @@ func (m *milvusRepository) ensureCollection(ctx context.Context, dimension int) 
 		}
 
 		log.Infof("[Milvus] Successfully created collection %s", collectionName)
-		m.collectionAnalyzerModes.Store(collectionName, collectionAnalyzerMulti)
+		m.collectionAnalyzerModes.Store(collectionName, analyzerModeFromSchema(schema))
 	} else {
 		// Existing collections may have been created by an older WeKBGo
 		// version. Keep them readable and writable until they are migrated.
-		if _, err := m.collectionAnalyzerMode(ctx, collectionName); err != nil {
+		collection, err := m.client.DescribeCollection(ctx, client.NewDescribeCollectionOption(collectionName))
+		if err != nil {
+			return fmt.Errorf("describe Milvus collection %s: %w", collectionName, err)
+		}
+		if collection == nil {
+			return fmt.Errorf("Milvus collection %s has no schema", collectionName)
+		}
+		if err := validateMilvusSchema(collection.Schema, dimension); err != nil {
 			return err
+		}
+		if _, err := m.cacheAnalyzer(collectionName, collection.Schema); err != nil {
+			return err
+		}
+		metric, err := embeddingMetricFromCollection(ctx, m.client, collectionName)
+		if err != nil {
+			return err
+		}
+		if metric != m.metricType {
+			return fmt.Errorf("Milvus metric mismatch: expected %s, got %s", m.metricType, metric)
 		}
 	}
 

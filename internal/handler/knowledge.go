@@ -2197,7 +2197,7 @@ func (h *KnowledgeHandler) PreviewKnowledgeFile(c *gin.Context) {
 		return
 	}
 	if err := filetransport.Serve(c.Writer, c.Request, file, filetransport.Options{
-		Filename: filename, CacheControl: "private, no-store",
+		DecodeText: true, Filename: filename, CacheControl: "private, no-store",
 	}); err != nil {
 		logger.Errorf(ctx, "Failed to stream preview: %v", err)
 	}
@@ -3347,7 +3347,7 @@ func (h *KnowledgeHandler) BatchReparseKnowledge(c *gin.Context) {
 		return
 	}
 
-	_, kbID, permission, err := h.validateKnowledgeBaseWriteAccessWithKBID(c, req.KBID)
+	kb, kbID, permission, err := h.validateKnowledgeBaseWriteAccessWithKBID(c, req.KBID)
 	if err != nil {
 		c.Error(err)
 		return
@@ -3358,6 +3358,10 @@ func (h *KnowledgeHandler) BatchReparseKnowledge(c *gin.Context) {
 	}
 	ctx = c.Request.Context()
 
+	if err := service.ValidateProcessOverrides(ctx, kb, req.ProcessConfig, nil); err != nil {
+		_ = c.Error(err)
+		return
+	}
 	knowledgeList, err := h.kgService.GetKnowledgeBatch(ctx, ids)
 	if err != nil {
 		logger.Errorf(ctx, "failed to get knowledge batch, kb_id: %s, size: %d, err: %v", kbID, len(ids), err)
@@ -3369,6 +3373,10 @@ func (h *KnowledgeHandler) BatchReparseKnowledge(c *gin.Context) {
 		return
 	}
 	for _, k := range knowledgeList {
+		if err := service.ValidateProcessOverrides(ctx, kb, req.ProcessConfig, []string{k.FileType}); err != nil {
+			_ = c.Error(err)
+			return
+		}
 		if err := access.RejectMovingKnowledge(k); err != nil {
 			_ = c.Error(err)
 			return

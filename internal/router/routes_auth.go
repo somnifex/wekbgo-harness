@@ -7,11 +7,12 @@ import (
 
 	"github.com/somnifex/wekbgo/internal/handler"
 	"github.com/somnifex/wekbgo/internal/middleware"
+	"github.com/somnifex/wekbgo/internal/ratelimit"
 	"github.com/somnifex/wekbgo/internal/types"
 )
 
 // RegisterAuthRoutes registers authentication routes
-func RegisterAuthRoutes(r *gin.RouterGroup, handler *handler.AuthHandler, g *rbacGuards) {
+func RegisterAuthRoutes(r *gin.RouterGroup, handler *handler.AuthHandler, g *rbacGuards, limiter *ratelimit.Limiter) {
 	r.POST("/auth/register", handler.Register)
 	r.POST("/auth/login", handler.Login)
 	r.POST("/auth/auto-setup", handler.AutoSetup)
@@ -24,7 +25,7 @@ func RegisterAuthRoutes(r *gin.RouterGroup, handler *handler.AuthHandler, g *rba
 	r.POST("/auth/refresh", handler.RefreshToken)
 	r.GET("/auth/validate", handler.ValidateToken)
 	r.POST("/auth/logout", handler.Logout)
-	r.POST("/auth/me/close/verify", middleware.PublicAuthRateLimit(), handler.VerifyClosure)
+	r.POST("/auth/me/close/verify", middleware.PublicAuthRateLimit(limiter), handler.VerifyClosure)
 	r.POST("/auth/me/close", handler.CloseAccount)
 	r.GET("/auth/me", handler.GetCurrentUser)
 	r.PUT("/auth/me/preferences", handler.UpdateMyPreferences)

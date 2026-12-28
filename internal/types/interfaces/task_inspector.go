@@ -46,9 +46,8 @@ type TaskInspector interface {
 	// QueuedKnowledgeIDs returns every knowledge ID that a pending /
 	// scheduled / retry / active task of those same types references, in
 	// one pass over the queues — for answering many documents at once
-	// where HasQueuedTasksForKnowledge would rescan per document. Unlike
-	// that probe it returns list errors instead of reading them as "no
-	// match". Lite mode returns an empty set.
+	// where HasQueuedTasksForKnowledge would rescan per document. Both
+	// probes return list errors. Lite mode returns an empty set.
 	QueuedKnowledgeIDs(ctx context.Context) (map[string]struct{}, error)
 
 	// HasQueuedDeleteTasksForKnowledge reports whether any pending /

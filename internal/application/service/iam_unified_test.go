@@ -75,6 +75,21 @@ func webUserCtx(userID string, isSystemAdmin bool) context.Context {
 	return ctx
 }
 
+func TestIAMDeleteRoleUsingAssignmentSubqueries(t *testing.T) {
+	db := setupUnifiedIAMTestDB(t)
+	svc := NewIAMService(db, nil)
+	ctx := webUserCtx("admin", true)
+	role, err := svc.CreateRole(ctx, interfaces.CreateRoleRequest{Code: "wiki_role", Name: "Wiki", Kind: types.RoleKindBusiness, AssignableToKey: true, Permissions: []interfaces.RolePermissionInput{{Action: string(policy.AssetView), Allowed: true}}})
+	require.NoError(t, err)
+	assignment, err := svc.GrantUserRole(ctx, "alice", interfaces.GrantUserRoleRequest{RoleID: role.ID})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec(`INSERT INTO mcp_endpoint_roles (endpoint_id,user_role_id) VALUES ('endpoint',?), ('other','other-role')`, assignment.ID).Error)
+	require.NoError(t, svc.DeleteRole(ctx, role.ID))
+	var ids []string
+	require.NoError(t, db.Table("mcp_endpoint_roles").Pluck("endpoint_id", &ids).Error)
+	require.Equal(t, []string{"other"}, ids)
+}
+
 func TestIAMDelegationCeilingScopeAndSelfEscalation(t *testing.T) {
 	db := setupUnifiedIAMTestDB(t)
 	iamSvc := NewIAMService(db, nil)

@@ -211,6 +211,8 @@ func RegisterWikiPageRoutes(r *gin.RouterGroup, wikiHandler *handler.WikiPageHan
 	wikiRead := wiki.With(apiKeyRetrieve(apiKeyPolicy()))
 	{
 		// Page CRUD
+		wikiRead.GET("/documents", g.KBAccessRead("kb_id"), wikiHandler.ListDocuments)
+		wiki.POST("/documents/retry", g.KBAccessWrite("kb_id"), wikiHandler.RetryDocuments)
 		wikiRead.GET("/pages", g.KBAccessRead("kb_id"), wikiHandler.ListPages)
 		wiki.POST("/pages", g.KBAccessWrite("kb_id"), wikiHandler.CreatePage)
 		wiki.PUT("/move-page", g.KBAccessWrite("kb_id"), wikiHandler.MovePage)

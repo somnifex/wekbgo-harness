@@ -9,11 +9,14 @@ import (
 
 	"github.com/hibiken/asynq"
 	"github.com/somnifex/wekbgo/internal/application/access"
+	"github.com/somnifex/wekbgo/internal/application/repository"
 	"github.com/somnifex/wekbgo/internal/common"
 	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/models/chat"
 	"github.com/somnifex/wekbgo/internal/types"
 	"github.com/somnifex/wekbgo/internal/types/interfaces"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -37,6 +40,7 @@ func normalizeAutoTagMaxTags(maxTags int) int {
 
 // KnowledgeAutoTagService classifies processed documents against existing knowledge-base tags.
 type KnowledgeAutoTagService struct {
+	db            *gorm.DB
 	knowledgeRepo interfaces.KnowledgeRepository
 	tagRepo       interfaces.KnowledgeTagRepository
 	kbService     interfaces.KnowledgeBaseService
@@ -46,7 +50,7 @@ type KnowledgeAutoTagService struct {
 }
 
 // NewKnowledgeAutoTagService creates the asynchronous automatic-tagging task handler.
-func NewKnowledgeAutoTagService(
+func NewKnowledgeAutoTagService(db *gorm.DB,
 	knowledgeRepo interfaces.KnowledgeRepository,
 	tagRepo interfaces.KnowledgeTagRepository,
 	kbService interfaces.KnowledgeBaseService,
@@ -54,7 +58,7 @@ func NewKnowledgeAutoTagService(
 	modelService interfaces.ModelService,
 	spanTracker SpanTracker,
 ) interfaces.TaskHandler {
-	return &KnowledgeAutoTagService{
+	return &KnowledgeAutoTagService{db: db,
 		knowledgeRepo: knowledgeRepo,
 		tagRepo:       tagRepo,
 		kbService:     kbService,
@@ -119,6 +123,27 @@ func (s *KnowledgeAutoTagService) Handle(ctx context.Context, task *asynq.Task) 
 		ctx = context.WithValue(ctx, types.LanguageContextKey, payload.Language)
 	}
 
+	knowledge, err := s.knowledgeRepo.GetKnowledgeByIDOnly(ctx, payload.KnowledgeID)
+	if documentMissing(err) {
+		return nil
+	}
+	if err != nil || knowledge == nil || knowledge.KnowledgeBaseID != payload.KnowledgeBaseID {
+		return err
+	}
+	if ok, e := currentDocument(ctx, s.db, knowledge, payload.Attempt); e != nil || !ok {
+		return e
+	}
+	kb, err := s.kbService.GetKnowledgeBaseByIDOnly(ctx, payload.KnowledgeBaseID)
+	if documentMissing(err) {
+		return nil
+	}
+	if err != nil || kb == nil || kb.Type != types.KnowledgeBaseTypeDocument {
+		return err
+	}
+	ctx, err = access.WithKBTaskWrite(ctx, kb)
+	if err != nil {
+		return err
+	}
 	parent := s.tracker().LookupStage(ctx, payload.KnowledgeID, payload.Attempt, types.StagePostProcess)
 	span := s.tracker().BeginSubSpan(ctx, parent, autoTagSpanName, types.SpanKindSubSpan, types.JSONMap{
 		"knowledge_base_id": payload.KnowledgeBaseID,
@@ -132,32 +157,6 @@ func (s *KnowledgeAutoTagService) Handle(ctx context.Context, task *asynq.Task) 
 		return nil
 	}
 
-	knowledge, err := s.knowledgeRepo.GetKnowledgeByIDOnly(ctx, payload.KnowledgeID)
-	if err != nil {
-		s.tracker().FailSpan(ctx, span, "AUTO_TAG_KNOWLEDGE_LOAD_FAILED", err.Error(), err)
-		return fmt.Errorf("get knowledge for auto tag: %w", err)
-	}
-	if knowledge == nil || knowledge.KnowledgeBaseID != payload.KnowledgeBaseID {
-		return skip("knowledge_not_in_scope", nil)
-	}
-	if knowledge.ParseStatus == types.ParseStatusCancelled ||
-		knowledge.ParseStatus == types.ParseStatusDeleting ||
-		knowledge.ParseStatus == types.ParseStatusFailed {
-		return skip("knowledge_not_active", types.JSONMap{"parse_status": knowledge.ParseStatus})
-	}
-
-	kb, err := s.kbService.GetKnowledgeBaseByIDOnly(ctx, payload.KnowledgeBaseID)
-	if err != nil {
-		s.tracker().FailSpan(ctx, span, "AUTO_TAG_KB_LOAD_FAILED", err.Error(), err)
-		return fmt.Errorf("get knowledge base for auto tag: %w", err)
-	}
-	if kb == nil || kb.Type != types.KnowledgeBaseTypeDocument {
-		return skip("knowledge_base_not_eligible", nil)
-	}
-	ctx, err = access.WithKBTaskWrite(ctx, kb)
-	if err != nil {
-		return err
-	}
 	config := kb.AutoTagConfig
 	if config == nil || !config.Enabled {
 		return skip("auto_tag_disabled", nil)
@@ -166,7 +165,6 @@ func (s *KnowledgeAutoTagService) Handle(ctx context.Context, task *asynq.Task) 
 
 	tags, totalTags, err := s.tagRepo.ListByKB(
 		ctx,
-
 		payload.KnowledgeBaseID,
 		&types.Pagination{Page: 1, PageSize: maximumAutoTagCandidates},
 		"",
@@ -240,6 +238,42 @@ func (s *KnowledgeAutoTagService) Handle(ctx context.Context, task *asynq.Task) 
 		s.tracker().FailSpan(ctx, span, "AUTO_TAG_MODEL_LOAD_FAILED", err.Error(), err)
 		return fmt.Errorf("get auto tag model: %w", err)
 	}
+	guard := func(tx *gorm.DB, write bool) (bool, error) {
+		if tx == nil {
+			return true, nil
+		}
+		if write {
+			var locked types.Knowledge
+			if e := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Where("id=?", knowledge.ID).Take(&locked).Error; e != nil {
+				if documentMissing(e) {
+					return false, nil
+				}
+				return false, e
+			}
+		}
+		if ok, e := currentDocument(ctx, tx, knowledge, payload.Attempt); e != nil || !ok {
+			return false, e
+		}
+		var ids []string
+		if e := tx.WithContext(ctx).Model(&types.KnowledgeTagRelation{}).Where("knowledge_id=?", knowledge.ID).Pluck("tag_id", &ids).Error; e != nil {
+			return false, e
+		}
+		if len(ids) != len(existingIDs) {
+			return false, nil
+		}
+		for _, id := range ids {
+			if _, ok := existingIDs[id]; !ok {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	if ok, e := guard(s.db, false); e != nil {
+		s.tracker().FailSpan(ctx, span, "AUTO_TAG_RECHECK_FAILED", e.Error(), e)
+		return fmt.Errorf("recheck automatic tag input: %w", e)
+	} else if !ok {
+		return skip("document_or_tags_changed", nil)
+	}
 	response, err := classifyExistingTags(ctx, chatModel, tags, content, config.MaxTags)
 	if err != nil {
 		s.tracker().FailSpan(ctx, span, "AUTO_TAG_MODEL_CALL_FAILED", err.Error(), err)
@@ -267,13 +301,23 @@ func (s *KnowledgeAutoTagService) Handle(ctx context.Context, task *asynq.Task) 
 	if err := access.RequireKBWrite(ctx, kb); err != nil {
 		return err
 	}
-	if err := s.knowledgeRepo.AddKnowledgeTagRelations(
-		ctx,
-
-		payload.KnowledgeBaseID,
-		payload.KnowledgeID,
-		added,
-	); err != nil {
+	if s.db == nil {
+		err = s.knowledgeRepo.AddKnowledgeTagRelations(ctx, kb.ID, knowledge.ID, added)
+	} else {
+		var current bool
+		err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var e error
+			current, e = guard(tx, true)
+			if e != nil || !current {
+				return e
+			}
+			return repository.NewKnowledgeRepository(tx).AddKnowledgeTagRelations(ctx, kb.ID, knowledge.ID, added)
+		})
+		if err == nil && !current {
+			return skip("document_or_tags_changed", nil)
+		}
+	}
+	if err != nil {
 		s.tracker().FailSpan(ctx, span, "AUTO_TAG_PERSIST_FAILED", err.Error(), err)
 		return fmt.Errorf("add automatic knowledge tags: %w", err)
 	}

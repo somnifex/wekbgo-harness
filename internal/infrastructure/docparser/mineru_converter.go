@@ -21,6 +21,19 @@ import (
 	"github.com/somnifex/wekbgo/internal/utils"
 )
 
+// 轮询、分片上传和逐页解析复用连接。超时、重定向与凭据仍由各请求单独设置。
+var minerUTransport = func() *http.Transport {
+	tr := utils.NewSSRFSafeTransport(utils.SSRFSafeHTTPClientConfig{})
+	tr.MaxIdleConns = 32
+	tr.MaxIdleConnsPerHost = 4
+	tr.IdleConnTimeout = 30 * time.Second
+	return tr
+}()
+
+func minerUHTTPClient(config utils.SSRFSafeHTTPClientConfig) *http.Client {
+	return utils.NewSSRFSafeHTTPClientWithTransport(config, minerUTransport)
+}
+
 // defaultMinerUTimeout bounds one self-hosted parse; WEKBGO_MINERU_TIMEOUT
 // overrides it for documents that take longer.
 const defaultMinerUTimeout = 1000 * time.Second // large docs can take a while
@@ -35,10 +48,14 @@ var (
 // legacy /file_parse endpoint. The protocol is detected per request, so an
 // in-place MinerU upgrade needs no configuration change.
 type MinerUReader struct {
-	endpoint string
-	timeout  time.Duration
-	apiKey   string // server --api-key (V1), or the gateway key when a legacy endpoint sits behind auth
-	tier     string // V1 only: flash, basic, standard, advanced; "" = server default
+	// 仅在新提交前调用，健康检查、轮询和恢复既有作业不消耗名额。
+	BeforeSubmit    func() error
+	Jobs            MinerUJobStore
+	OmitResponseLog bool
+	endpoint        string
+	timeout         time.Duration
+	apiKey          string // server --api-key (V1), or the gateway key when a legacy endpoint sits behind auth
+	tier            string // V1 only: flash, basic, standard, advanced; "" = server default
 	// Legacy (<= 3.x) only; MinerU 4.0 dropped these request parameters.
 	backend       string // "pipeline", "vlm-*", "hybrid-*"
 	effort        string // legacy hybrid: medium or high; "" = server default
@@ -111,7 +128,7 @@ func (c *MinerUReader) Read(ctx context.Context, req *types.ReadRequest) (*types
 		return &types.ReadResult{Error: "no file content provided"}, nil
 	}
 
-	protocol, err := detectMinerUProtocol(ctx, utils.NewSSRFSafeHTTPClient(utils.SSRFSafeHTTPClientConfig{
+	protocol, err := detectMinerUProtocol(ctx, minerUHTTPClient(utils.SSRFSafeHTTPClientConfig{
 		Timeout:      mineruV1APITimeout,
 		MaxRedirects: 5,
 	}), c.endpoint, c.apiKey)
@@ -156,6 +173,8 @@ func (c *MinerUReader) readV1(
 	ctx context.Context, req *types.ReadRequest, protocol minerUProtocol,
 ) (*types.ReadResult, error) {
 	client := newMinerUV1Client(c.endpoint, c.apiKey, c.timeout)
+	client.jobs = c.Jobs
+	client.beforeSubmit = c.BeforeSubmit
 	parse := client.ParseWithLayout
 	if protocol == minerUProtocolTasks {
 		parse = (&minerUTasksClient{client}).ParseWithLayout
@@ -341,10 +360,15 @@ func (c *MinerUReader) callFileParse(
 		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
 
-	client := utils.NewSSRFSafeHTTPClient(utils.SSRFSafeHTTPClientConfig{
+	client := minerUHTTPClient(utils.SSRFSafeHTTPClientConfig{
 		Timeout:      c.timeout,
 		MaxRedirects: 5,
 	})
+	if c.BeforeSubmit != nil {
+		if err := c.BeforeSubmit(); err != nil {
+			return "", nil, nil, err
+		}
+	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("HTTP request: %w", err)
@@ -361,22 +385,24 @@ func (c *MinerUReader) callFileParse(
 		return "", nil, nil, fmt.Errorf("read response body: %w", err)
 	}
 
-	// Dump raw response for debugging (truncate if too large)
-	rawStr := string(respBody)
-	if len(rawStr) > rawResponseLogBytes {
-		logger.Infof(
-			context.Background(),
-			"[MinerU] Raw response (truncated to %d chars): %s",
-			rawResponseLogBytes, rawResponsePreview(rawStr),
-		)
-	} else {
-		logger.Infof(context.Background(), "[MinerU] Raw response: %s", rawStr)
-	}
+	if !c.OmitResponseLog {
+		// Dump raw response for debugging (truncate if too large)
+		rawStr := string(respBody)
+		if len(rawStr) > rawResponseLogBytes {
+			logger.Infof(
+				context.Background(),
+				"[MinerU] Raw response (truncated to %d chars): %s",
+				rawResponseLogBytes, rawResponsePreview(rawStr),
+			)
+		} else {
+			logger.Infof(context.Background(), "[MinerU] Raw response: %s", rawStr)
+		}
 
-	// Also pretty-print the top-level structure (without large base64 blobs)
-	var rawMap map[string]interface{}
-	if err := json.Unmarshal(respBody, &rawMap); err == nil {
-		c.logMinerUResponseStructure(rawMap, "")
+		// Also pretty-print the top-level structure (without large base64 blobs)
+		var rawMap map[string]interface{}
+		if err := json.Unmarshal(respBody, &rawMap); err == nil {
+			c.logMinerUResponseStructure(rawMap, "")
+		}
 	}
 
 	mdContent, imagesB64, resultKey, err := parseMinerUFileParseResponse(respBody, uploadFileName)
@@ -475,7 +501,7 @@ func PingMinerU(endpoint, apiKey string) (bool, string) {
 	if err := validateMinerUOutboundURL(endpoint); err != nil {
 		return false, err.Error()
 	}
-	client := utils.NewSSRFSafeHTTPClient(utils.SSRFSafeHTTPClientConfig{
+	client := minerUHTTPClient(utils.SSRFSafeHTTPClientConfig{
 		Timeout:      5 * time.Second,
 		MaxRedirects: 5,
 	})

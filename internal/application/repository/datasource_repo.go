@@ -32,6 +32,8 @@ func (r *DataSourceRepository) Create(ctx context.Context, ds *types.DataSource)
 	// the column write, then restore the struct so Create's return value (and
 	// the HTTP 201 body) match the database.
 	syncDeletions := ds.SyncDeletions
+	// Match PostgreSQL precision so the creation response can be used for the next edit.
+	ds.UpdatedAt = r.db.NowFunc().UTC().Truncate(time.Microsecond)
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(ds).Error; err != nil {
 			return err
@@ -78,33 +80,91 @@ func (r *DataSourceRepository) FindByKnowledgeBase(ctx context.Context, kbID str
 	return dataSources, nil
 }
 
-// Update updates an existing data source
-func (r *DataSourceRepository) Update(ctx context.Context, ds *types.DataSource) error {
-	if ds == nil {
-		return errors.New("data source is nil")
+func withConfig(query *gorm.DB, config types.JSON) *gorm.DB {
+	if len(config) == 0 {
+		return query.Where("config IS NULL")
 	}
-	if ds.ID == "" {
-		return errors.New("data source id is empty")
+	return query.Where("config = ?", config)
+}
+func dataSourceWrite(result *gorm.DB) error {
+	if result.Error != nil {
+		return result.Error
 	}
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(ds).Updates(ds).Error; err != nil {
-			return err
-		}
-		// GORM Updates(struct) deliberately skips zero values, which would make
-		// a user-selected sync_deletions=false or manual-only schedule impossible to persist.
-		return tx.Model(&types.DataSource{}).
-			Where("id = ?", ds.ID).
-			UpdateColumns(map[string]interface{}{
-				"sync_deletions": ds.SyncDeletions,
-				"sync_schedule":  ds.SyncSchedule,
-			}).Error
-	})
+	if result.RowsAffected == 0 {
+		return types.ErrDataSourceSettingsConflict
+	}
+	return nil
 }
 
-// UpdateStatus changes only the lifecycle status. Pause and resume use this
-// instead of Update: a full-row write from the caller's snapshot would roll
-// back last_sync_cursor, last_sync_at, last_sync_result or error_message that
-// an in-flight sync persisted after the snapshot was read.
+// Workers use updated_at as a revision, even when two writes share a clock tick.
+func nextSyncRevision(now, previous time.Time) time.Time {
+	now = now.UTC().Truncate(time.Microsecond)
+	if !now.After(previous) {
+		return previous.UTC().Truncate(time.Microsecond).Add(time.Microsecond)
+	}
+	return now
+}
+
+// Update cannot overwrite credentials, progress or source identity. Use dedicated
+// conditional writes for those fields. A changed config invalidates stale validation.
+func (r *DataSourceRepository) Update(ctx context.Context, ds *types.DataSource) error {
+	if ds == nil || ds.ID == "" {
+		return datasource.ErrDataSourceInvalid
+	}
+	stored, err := r.FindByID(ctx, ds.ID)
+	if err != nil {
+		return err
+	}
+	if !ds.UpdatedAt.IsZero() && !ds.UpdatedAt.Equal(stored.UpdatedAt) {
+		return types.ErrDataSourceSettingsConflict
+	}
+	cfg, err := types.PreserveDataSourceCredentials(stored.Config, ds.Config)
+	if err != nil {
+		return err
+	}
+	ds.Config = cfg
+	values := map[string]any{"sync_deletions": ds.SyncDeletions, "sync_schedule": ds.SyncSchedule, "config": cfg}
+	values["updated_at"] = nextSyncRevision(r.db.NowFunc(), stored.UpdatedAt)
+	if ds.Name != "" {
+		values["name"] = ds.Name
+	}
+	if ds.SyncMode != "" {
+		values["sync_mode"] = ds.SyncMode
+	}
+	if ds.ConflictStrategy != "" {
+		values["conflict_strategy"] = ds.ConflictStrategy
+	}
+	if ds.SyncLogRetentionDays > 0 {
+		values["sync_log_retention_days"] = ds.SyncLogRetentionDays
+	}
+	if ds.Status != "" {
+		values["status"] = ds.Status
+		values["error_message"] = ds.ErrorMessage
+	}
+	query := r.db.WithContext(ctx).Model(&types.DataSource{}).Where("id = ? AND updated_at = ?", ds.ID, stored.UpdatedAt)
+	return dataSourceWrite(withConfig(query, stored.Config).Updates(values))
+}
+
+func (r *DataSourceRepository) ReplaceConfig(ctx context.Context, before, after *types.DataSource, reset bool) error {
+	if before == nil || after == nil || before.ID == "" || before.ID != after.ID {
+		return datasource.ErrDataSourceInvalid
+	}
+	revision := nextSyncRevision(r.db.NowFunc(), before.UpdatedAt)
+	values := map[string]any{"config": after.Config, "updated_at": revision}
+	if reset {
+		values["status"] = types.DataSourceStatusPaused
+		values["last_sync_cursor"] = nil
+		values["last_sync_result"] = nil
+		values["error_message"] = ""
+	}
+	query := r.db.WithContext(ctx).Model(&types.DataSource{}).Where("id = ? AND status = ? AND updated_at = ?", before.ID, before.Status, before.UpdatedAt)
+	if err := dataSourceWrite(withConfig(query, before.Config).Updates(values)); err != nil {
+		return err
+	}
+	after.UpdatedAt = revision
+	return nil
+}
+
 func (r *DataSourceRepository) UpdateStatus(ctx context.Context, id, status string) error {
 	if id == "" {
 		return errors.New("data source id is empty")
@@ -114,7 +174,7 @@ func (r *DataSourceRepository) UpdateStatus(ctx context.Context, id, status stri
 		Where("id = ?", id).
 		UpdateColumns(map[string]interface{}{
 			"status":     status,
-			"updated_at": time.Now(),
+			"updated_at": time.Now().UTC(),
 		}).Error
 }
 
@@ -138,7 +198,7 @@ func (r *DataSourceRepository) UpdateSyncState(ctx context.Context, ds *types.Da
 		Where("id = ?", ds.ID).
 		Updates(map[string]interface{}{
 			"status":           status,
-			"last_sync_at":     ds.LastSyncAt,
+			"last_sync_at":     syncTimeUTC(ds.LastSyncAt),
 			"last_sync_cursor": ds.LastSyncCursor,
 			"last_sync_result": ds.LastSyncResult,
 			"error_message":    ds.ErrorMessage,
@@ -191,13 +251,58 @@ func (r *SyncLogRepository) Create(ctx context.Context, log *types.SyncLog) erro
 	if log == nil {
 		return errors.New("sync log is nil")
 	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if log.CreatedAt.IsZero() {
+		log.CreatedAt = now
+	}
+	log.CreatedAt = log.CreatedAt.UTC()
+	log.StartedAt = log.StartedAt.UTC()
+	log.FinishedAt = syncTimeUTC(log.FinishedAt)
+	log.UpdatedAt = log.CreatedAt
 	if err := r.db.WithContext(ctx).Create(log).Error; err != nil {
 		return err
 	}
 	return nil
 }
 
-// FindByID retrieves a sync log by ID
+// A precision-safe timestamp separates an unclaimed log from one that has been
+// observed by the worker. Retries may touch an already-running log again.
+func (r *SyncLogRepository) TouchRunningSync(ctx context.Context, log *types.SyncLog) (bool, error) {
+	if log == nil || log.ID == "" || log.DataSourceID == "" {
+		return false, datasource.ErrSyncLogNotFound
+	}
+	now := nextSyncRevision(r.db.NowFunc(), log.UpdatedAt)
+	result := r.db.WithContext(ctx).Model(&types.SyncLog{}).Where("id = ? AND data_source_id = ? AND status = ? AND finished_at IS NULL AND updated_at = ?", log.ID, log.DataSourceID, types.SyncLogStatusRunning, log.UpdatedAt).UpdateColumn("updated_at", now)
+	if result.Error != nil || result.RowsAffected != 1 {
+		return false, result.Error
+	}
+	log.UpdatedAt = now
+	return true, nil
+}
+
+func (r *SyncLogRepository) FinishUnqueuedSync(ctx context.Context, log *types.SyncLog, ds *types.DataSource) (bool, error) {
+	if log == nil || ds == nil || log.ID == "" || log.DataSourceID != ds.ID || (log.Status != types.SyncLogStatusFailed && log.Status != types.SyncLogStatusCanceled) {
+		return false, datasource.ErrDataSourceInvalid
+	}
+	closed := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		now := time.Now().UTC()
+		result := tx.Model(&types.SyncLog{}).Where("id = ? AND data_source_id = ? AND status = ? AND finished_at IS NULL AND updated_at = created_at", log.ID, ds.ID, types.SyncLogStatusRunning).
+			Where("items_total = 0 AND items_created = 0 AND items_updated = 0 AND items_deleted = 0 AND items_skipped = 0 AND items_failed = 0").
+			UpdateColumns(map[string]any{"status": log.Status, "error_message": datasource.UnqueuedPrefix + log.ErrorMessage, "finished_at": now, "updated_at": now})
+		if result.Error != nil || result.RowsAffected != 1 {
+			return result.Error
+		}
+		closed = true
+		if log.Status == types.SyncLogStatusCanceled || ds.Status == types.DataSourceStatusPaused {
+			return nil
+		}
+		q := tx.Model(&types.DataSource{}).Where("id = ? AND status = ? AND updated_at = ?", ds.ID, ds.Status, ds.UpdatedAt)
+		return withConfig(q, ds.Config).Updates(map[string]any{"status": types.DataSourceStatusError, "error_message": log.ErrorMessage}).Error
+	})
+	return closed && err == nil, err
+}
+
 func (r *SyncLogRepository) FindByID(ctx context.Context, id string) (*types.SyncLog, error) {
 	if id == "" {
 		return nil, errors.New("id is empty")
@@ -280,12 +385,56 @@ func (r *SyncLogRepository) Update(ctx context.Context, log *types.SyncLog) erro
 	if log.ID == "" {
 		return errors.New("sync log id is empty")
 	}
-	if err := r.db.WithContext(ctx).
-		Model(log).
-		Updates(log).Error; err != nil {
-		return err
+	query := r.db.WithContext(ctx).Model(log)
+	if log.Status == types.SyncLogStatusCanceled {
+		// The worker may have advanced its counters past the last committed cursor.
+		return query.Where("data_source_id = ? AND updated_at = ? AND status = ?", log.DataSourceID, log.UpdatedAt, types.SyncLogStatusRunning).
+			UpdateColumns(map[string]any{
+				"status": log.Status, "finished_at": syncTimeUTC(log.FinishedAt),
+				"error_message": log.ErrorMessage, "updated_at": nextSyncRevision(r.db.NowFunc(), log.UpdatedAt),
+			}).Error
 	}
-	return nil
+	return query.Updates(log).Error
+}
+
+// SaveDriveProgress commits the file cursor and counters together. Both rows
+// must still belong to the running attempt observed by the worker.
+func (r *SyncLogRepository) SaveDriveProgress(ctx context.Context, ds *types.DataSource, l *types.SyncLog, expectedStatus string, finish bool) error {
+	if ds == nil || l == nil || l.DataSourceID != ds.ID || ds.Type != types.ConnectorTypeWeComDrive {
+		return datasource.ErrDataSourceInvalid
+	}
+	now := nextSyncRevision(r.db.NowFunc(), l.UpdatedAt)
+	if finish {
+		now = nextSyncRevision(now, ds.UpdatedAt)
+	}
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		q := tx.Model(&types.SyncLog{}).Where("id = ? AND data_source_id = ? AND status = ? AND updated_at = ? AND finished_at IS NULL", l.ID, ds.ID, types.SyncLogStatusRunning, l.UpdatedAt)
+		if err := dataSourceWrite(q.UpdateColumns(map[string]any{
+			"status": l.Status, "finished_at": syncTimeUTC(l.FinishedAt),
+			"items_total": l.ItemsTotal, "items_created": l.ItemsCreated, "items_updated": l.ItemsUpdated,
+			"items_deleted": l.ItemsDeleted, "items_skipped": l.ItemsSkipped, "items_failed": l.ItemsFailed,
+			"error_message": l.ErrorMessage, "result": l.Result, "updated_at": now,
+		})); err != nil {
+			return err
+		}
+		source := tx.Model(&types.DataSource{}).Where("id = ? AND status = ? AND updated_at = ?", ds.ID, expectedStatus, ds.UpdatedAt)
+		values := map[string]any{"last_sync_cursor": ds.LastSyncCursor}
+		if finish {
+			values["status"] = ds.Status
+			values["last_sync_at"] = syncTimeUTC(ds.LastSyncAt)
+			values["last_sync_result"] = ds.LastSyncResult
+			values["error_message"] = ds.ErrorMessage
+			values["updated_at"] = now
+		}
+		return dataSourceWrite(withConfig(source, ds.Config).UpdateColumns(values))
+	})
+	if err == nil {
+		l.UpdatedAt = now
+		if finish {
+			ds.UpdatedAt = now
+		}
+	}
+	return err
 }
 
 // UpdateResult updates only fields produced by sync execution. Use an explicit
@@ -302,7 +451,7 @@ func (r *SyncLogRepository) UpdateResult(ctx context.Context, log *types.SyncLog
 		Where("id = ?", log.ID).
 		Updates(map[string]interface{}{
 			"status":        log.Status,
-			"finished_at":   log.FinishedAt,
+			"finished_at":   syncTimeUTC(log.FinishedAt),
 			"items_total":   log.ItemsTotal,
 			"items_created": log.ItemsCreated,
 			"items_updated": log.ItemsUpdated,
@@ -402,6 +551,10 @@ func (r *DataSourceRepository) PatchSyncSettings(
 	values := map[string]any{}
 	query := r.db.WithContext(ctx).Model(&types.DataSource{}).
 		Where("id = ?", ds.ID)
+	if ds.Type == types.ConnectorTypeWeComDrive {
+		query = query.Where("updated_at = ?", ds.UpdatedAt)
+		values["updated_at"] = nextSyncRevision(r.db.NowFunc(), ds.UpdatedAt)
+	}
 	for _, field := range fields {
 		switch field {
 		case "sync_schedule":
@@ -413,10 +566,14 @@ func (r *DataSourceRepository) PatchSyncSettings(
 		case "sync_deletions":
 			values[field] = ds.SyncDeletions
 		case "config":
-			values[field] = ds.Config
+			merged, err := types.PreserveDataSourceCredentials(expectedConfig, ds.Config)
+			if err != nil {
+				return err
+			}
+			values[field] = merged
 			// Config includes credentials and connector settings. Refuse to replace
 			// them if another request changed them while selection was being edited.
-			query = query.Where("config = ?", expectedConfig)
+			query = withConfig(query, expectedConfig)
 		default:
 			return errors.New("unsupported sync setting")
 		}
@@ -429,4 +586,12 @@ func (r *DataSourceRepository) PatchSyncSettings(
 		return types.ErrDataSourceSettingsConflict
 	}
 	return nil
+}
+
+func syncTimeUTC(value *time.Time) *time.Time {
+	if value == nil {
+		return nil
+	}
+	t := value.UTC()
+	return &t
 }

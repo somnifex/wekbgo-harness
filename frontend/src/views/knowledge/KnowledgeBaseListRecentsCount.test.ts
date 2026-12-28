@@ -72,7 +72,7 @@ async function setup(t: TestContext, kbsByCall: any[][], query: Record<string, s
       closeKBEditor() {}, openKBSettings() {}, openCreateKB() {},
     }) },
     '@/stores/auth': { useAuthStore: () => ({
-      isSystemAdmin: false, isLiteMode: false, user: { id: 'user-a' },
+      isSystemAdmin: false, isHarnessMode: false, user: { id: 'user-a' },
     }) },
     '@/utils/index': { formatStringDate: (d: Date) => d.toISOString().slice(0, 10) },
     '@/utils/resourceListSearch': { matchesResourceQuery: () => true },

@@ -1,6 +1,10 @@
 package vlm
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
 
 // TestRemoteAPIVLMDefaultTemperatureIsExactLiteral is the regression test for
 // the float32 default: float64(float32(0.1)) serialises as
@@ -14,23 +18,19 @@ func TestRemoteAPIVLMDefaultTemperatureIsExactLiteral(t *testing.T) {
 	server := newVLMChatTestServer(t, &lastRequest)
 	defer server.Close()
 
-	v, err := NewRemoteAPIVLM(&Config{
-		BaseURL:   server.URL,
-		ModelName: "glm-4.6v-flash",
-		APIKey:    "sk-test",
-	})
-	if err != nil {
-		t.Fatalf("NewRemoteAPIVLM: %v", err)
-	}
-	if _, err := v.Predict(t.Context(), [][]byte{testPNG}, "extract the text"); err != nil {
-		t.Fatalf("Predict: %v", err)
-	}
-
-	got, ok := lastRequest["temperature"]
-	if !ok {
-		t.Fatal("request is missing temperature")
-	}
-	if got != float64(0.1) {
-		t.Errorf("temperature = %v, want exactly 0.1", got)
+	for _, tc := range []struct {
+		value string
+		want  float64
+	}{{"", 0.1}, {"0", 0}, {"0.5", 0.5}, {"invalid", 0.1}, {"-1", 0.1}, {"NaN", 0.1}} {
+		cfg := &Config{BaseURL: server.URL, ModelName: "glm-4.6v-flash", APIKey: "sk-test"}
+		if tc.value != "" {
+			cfg.Extra = map[string]any{"temperature": tc.value}
+		}
+		v, err := NewRemoteAPIVLM(cfg)
+		require.NoError(t, err)
+		lastRequest = nil
+		_, err = v.Predict(t.Context(), [][]byte{testPNG}, "extract the text")
+		require.NoError(t, err)
+		require.Equal(t, tc.want, lastRequest["temperature"], "configured %q", tc.value)
 	}
 }

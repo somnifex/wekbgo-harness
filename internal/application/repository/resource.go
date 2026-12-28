@@ -92,7 +92,7 @@ func (r *resourceRepository) GetActiveByContentHash(
 
 func (r *resourceRepository) MarkDeleted(ctx context.Context, id string) error {
 	return r.db.WithContext(ctx).Model(&types.StoredResource{}).Where("id = ?", id).
-		Updates(map[string]interface{}{"state": types.ResourceStateDeleted, "deleted_at": time.Now()}).Error
+		Updates(map[string]interface{}{"state": types.ResourceStateDeleted, "deleted_at": time.Now().UTC()}).Error
 }
 
 func (r *resourceRepository) CreateBinding(ctx context.Context, binding *types.ResourceBinding) error {
@@ -159,7 +159,7 @@ func (r *resourceRepository) GetValidGrant(
 ) (*types.ResourceAccessGrant, error) {
 	var grant types.ResourceAccessGrant
 	err := r.db.WithContext(ctx).
-		Where("token_hash = ? AND revoked_at IS NULL AND expires_at > ?", tokenHash, now).
+		Where("token_hash = ? AND revoked_at IS NULL AND expires_at > ?", tokenHash, now.UTC()).
 		First(&grant).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
@@ -172,16 +172,21 @@ func (r *resourceRepository) GetValidGrant(
 // for the same resource and window from re-creating the row and reviving access.
 func (r *resourceRepository) DeleteExpiredGrants(ctx context.Context, before time.Time) error {
 	return r.db.WithContext(ctx).
-		Where("expires_at <= ?", before).
+		Where("expires_at <= ?", before.UTC()).
 		Delete(&types.ResourceAccessGrant{}).Error
 }
 
 func (r *resourceRepository) CheckCapacity(ctx context.Context, delta int64) error {
-	if delta <= 0 || r.db.Dialector.Name() != "postgres" {
+	return CheckStorageCapacity(ctx, r.db, delta)
+}
+
+// CheckStorageCapacity performs the quota check on the caller's transaction.
+func CheckStorageCapacity(ctx context.Context, db *gorm.DB, delta int64) error {
+	if delta <= 0 {
 		return nil
 	}
 	var allowed bool
-	if err := r.db.WithContext(ctx).Raw(`SELECT coalesce(quota,0)=0 OR object_bytes+index_bytes<=quota-? FROM storage_usage LEFT JOIN (SELECT (value::text)::bigint*1048576 AS quota FROM system_settings WHERE key='storage.quota_mb') q ON true`, delta).Scan(&allowed).Error; err != nil {
+	if err := db.WithContext(ctx).Raw(`SELECT coalesce(quota,0)=0 OR object_bytes+index_bytes<=quota-? FROM storage_usage LEFT JOIN (SELECT CAST(CAST(value AS TEXT) AS bigint)*1048576 AS quota FROM system_settings WHERE key='storage.quota_mb') q ON true`, delta).Scan(&allowed).Error; err != nil {
 		return err
 	}
 	if !allowed {

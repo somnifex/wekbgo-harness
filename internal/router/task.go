@@ -16,6 +16,7 @@ import (
 	"github.com/somnifex/wekbgo/internal/common"
 	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/middleware/asynqdl"
+	"github.com/somnifex/wekbgo/internal/models/api"
 	"github.com/somnifex/wekbgo/internal/tracing/langfuse"
 	"github.com/somnifex/wekbgo/internal/types"
 	"github.com/somnifex/wekbgo/internal/types/interfaces"
@@ -24,6 +25,7 @@ import (
 
 type AsynqTaskParams struct {
 	dig.In
+	Lifecycle *WorkerLifecycle
 
 	// Dedicated servers provide minimum capacity for parse, post-process,
 	// enrichment, maintenance, and Wiki work. SharedServer is the elastic tier:
@@ -91,13 +93,15 @@ func getAsynqRedisClientOpt() *asynq.RedisClientOpt {
 	return opt
 }
 
-func NewAsyncqClient() (*asynq.Client, error) {
+func NewAsyncqClient(cleaner interfaces.ResourceCleaner) (*asynq.Client, error) {
 	opt := getAsynqRedisClientOpt()
 	client := asynq.NewClient(opt)
 	err := client.Ping()
 	if err != nil {
+		_ = client.Close()
 		return nil, err
 	}
+	cleaner.RegisterWithName("AsynqClient", client.Close)
 	return client, nil
 }
 
@@ -137,9 +141,10 @@ func newAsynqServer(concurrency int, queues map[string]int) *asynq.Server {
 	return asynq.NewServer(
 		opt,
 		asynq.Config{
-			Concurrency:    concurrency,
-			Queues:         queues,
-			RetryDelayFunc: asynqRetryDelayFunc,
+			ShutdownTimeout: 5 * time.Second,
+			Concurrency:     concurrency,
+			Queues:          queues,
+			RetryDelayFunc:  asynqRetryDelayFunc,
 		},
 	)
 }
@@ -151,7 +156,8 @@ func newAsynqServer(concurrency int, queues map[string]int) *asynq.Server {
 func backgroundTaskMiddleware() asynq.MiddlewareFunc {
 	return func(next asynq.Handler) asynq.Handler {
 		return asynq.HandlerFunc(func(ctx context.Context, t *asynq.Task) error {
-			return next.ProcessTask(types.WithBackgroundTask(ctx), t)
+			id, _ := asynq.GetTaskID(ctx)
+			return next.ProcessTask(modelTaskContext(ctx, t, id), t)
 		})
 	}
 }
@@ -225,7 +231,7 @@ func NewWikiAsynqServer(svc interfaces.SystemSettingService) *asynq.Server {
 	return newAsynqServer(concurrency, types.QueueWeightsForPool(types.WorkerPoolWiki))
 }
 
-func RunAsynqServer(params AsynqTaskParams) *asynq.ServeMux {
+func RunAsynqServer(params AsynqTaskParams) error {
 	// Create a new mux and register all handlers
 	mux := asynq.NewServeMux()
 
@@ -305,20 +311,7 @@ func RunAsynqServer(params AsynqTaskParams) *asynq.ServeMux {
 
 	// Run the same mux on every pool. Shared and dedicated servers intentionally
 	// overlap, but Redis dequeue is atomic, so each task still executes once.
-	runPool := func(name string, srv *asynq.Server) {
-		go func() {
-			if err := srv.Run(mux); err != nil {
-				log.Fatalf("could not run %s asynq server: %v", name, err)
-			}
-		}()
-	}
-	runPool("core-pool", params.CoreServer)
-	runPool("postprocess-pool", params.PostProcessServer)
-	runPool("enrichment-pool", params.EnrichmentServer)
-	runPool("maintenance-pool", params.MaintenanceServer)
-	runPool("shared-pool", params.SharedServer)
-	runPool("wiki-pool", params.WikiServer)
-	return mux
+	return startTaskPools(params.Lifecycle, mux, params.CoreServer, params.PostProcessServer, params.EnrichmentServer, params.MaintenanceServer, params.SharedServer, params.WikiServer)
 }
 
 // deadLetterKnowledgePayload extracts only the field we need from any
@@ -402,8 +395,7 @@ func newDeadLetterKnowledgeFailer(ks interfaces.KnowledgeService, tracker servic
 		}
 		// The row belongs to a newer run (a reparse cancelled this task or
 		// raced it): failing it would kill a run that is still healthy.
-		if tracker != nil && probe.Attempt > 0 &&
-			tracker.LatestAttempt(ctx, probe.KnowledgeID) > probe.Attempt {
+		if tracker != nil && tracker.LatestAttempt(ctx, probe.KnowledgeID) > probe.Attempt {
 			logger.Infof(ctx, "dead-letter callback: attempt %d of knowledge %s superseded, leaving row alone",
 				probe.Attempt, probe.KnowledgeID)
 			return
@@ -502,4 +494,17 @@ func markKnowledgeListDeleteFailed(
 		}
 		logger.Infof(ctx, "dead-letter callback: marked knowledge %s as failed after delete task exhausted retries", knowledgeID)
 	}
+}
+
+func modelTaskContext(ctx context.Context, t *asynq.Task, id string) context.Context {
+	var target struct {
+		KB       string `json:"knowledge_base_id"`
+		ShortKB  string `json:"kb_id"`
+		Document string `json:"knowledge_id"`
+	}
+	_ = json.Unmarshal(t.Payload(), &target)
+	if target.KB == "" {
+		target.KB = target.ShortKB
+	}
+	return api.WithScope(types.WithBackgroundTask(ctx), api.ModelScope{Task: id, Source: t.Type(), KB: target.KB, Document: target.Document})
 }

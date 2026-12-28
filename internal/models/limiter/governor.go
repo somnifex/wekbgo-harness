@@ -5,6 +5,7 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/types"
 )
 
@@ -74,6 +75,24 @@ func GateNamedN(ctx context.Context, modelID, modelName string, modelLimit int) 
 	}
 	release, err := l.Acquire(ctx, modelID, limit)
 	if err != nil || release == nil {
+		return noop
+	}
+	return release
+}
+
+// GateResource shares the installed limiter independently of model settings.
+func GateResource(ctx context.Context, key string, limit int) func() {
+	governorMu.RLock()
+	l := governor
+	governorMu.RUnlock()
+	if l == nil || limit <= 0 || ctx.Err() != nil {
+		return noop
+	}
+	release, err := l.Acquire(ctx, key, limit)
+	if err != nil || release == nil {
+		if ctx.Err() == nil {
+			logger.Warnf(ctx, "[limiter] failed to acquire %s: %v", key, err)
+		}
 		return noop
 	}
 	return release

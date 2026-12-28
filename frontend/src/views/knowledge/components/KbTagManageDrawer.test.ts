@@ -501,10 +501,10 @@ test('知识库 A→B→A 后旧写完成不能通知新一轮 A', async t => {
 for (const boundary of ['close', 'switch', 'unmount'] as const) {
   test(`删除延迟通知在 ${boundary} 边界按知识库归属保留或取消`, async t => {
     const f = await ready(t)
-    void f.vm.deleteTag(tag('seed', 7))
+    void f.vm.deleteTag(tag('seed', Number.MAX_SAFE_INTEGER + 2))
     const count = f.requests.length
     await resolveWrite(f.writes.remove[0]); await settleRefresh(f, count)
-    assert.deepEqual(f.writes.remove[0].args, ['kb-a', 7, { force: true }])
+    assert.deepEqual(f.writes.remove[0].args, ['kb-a', 'seed', { force: true }])
     assert.equal(f.changes.length, 1)
     if (boundary === 'close') await f.update({ visible: false })
     else if (boundary === 'switch') await f.update({ kbId: 'kb-b' })

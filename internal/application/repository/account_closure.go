@@ -11,9 +11,10 @@ import (
 
 // The digest belongs to one live session. A later challenge supersedes it.
 func (r *userRepository) SaveClosureProof(ctx context.Context, user *types.User, session, digest string) error {
-	result := r.db.WithContext(ctx).Exec(`UPDATE auth_tokens SET close_digest=?,close_expires_at=now()+interval '3 minutes'
- WHERE id=? AND user_id=? AND token_type='access_token' AND NOT is_revoked AND expires_at>now()
- AND EXISTS(SELECT 1 FROM users WHERE id=? AND is_active AND deleted_at IS NULL AND password_hash=? AND oidc_subject=? AND oidc_issuer=?)`, digest, session, user.ID, user.ID, user.PasswordHash, user.OIDCSubject, user.OIDCIssuer)
+	now := time.Now().UTC()
+	result := r.db.WithContext(ctx).Exec(`UPDATE auth_tokens SET close_digest=?,close_expires_at=?
+ WHERE id=? AND user_id=? AND token_type='access_token' AND NOT is_revoked AND expires_at>?
+ AND EXISTS(SELECT 1 FROM users WHERE id=? AND is_active AND deleted_at IS NULL AND password_hash=? AND oidc_subject=? AND oidc_issuer=?)`, digest, now.Add(3*time.Minute), session, user.ID, now, user.ID, user.PasswordHash, user.OIDCSubject, user.OIDCIssuer)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -37,7 +38,8 @@ func (r *userRepository) CloseAccount(ctx context.Context, proof types.AccountCl
 		if err := lockUserRows(tx).Where("id=? AND is_active", uid).Take(&user).Error; err != nil {
 			return types.ErrReauthentication
 		}
-		result := tx.Exec(`UPDATE auth_tokens SET close_digest=NULL,close_expires_at=NULL WHERE id=? AND user_id=? AND token_type='access_token' AND NOT is_revoked AND expires_at>clock_timestamp() AND close_digest=? AND close_expires_at>clock_timestamp()`, proof.SessionID, uid, proof.Proof)
+		now := time.Now().UTC()
+		result := tx.Exec(`UPDATE auth_tokens SET close_digest=NULL,close_expires_at=NULL WHERE id=? AND user_id=? AND token_type='access_token' AND NOT is_revoked AND expires_at>? AND close_digest=? AND close_expires_at>?`, proof.SessionID, uid, now, proof.Proof, now)
 		if result.Error != nil {
 			return result.Error
 		}
@@ -46,8 +48,10 @@ func (r *userRepository) CloseAccount(ctx context.Context, proof types.AccountCl
 		}
 		blockers := &types.ClosureBlockers{LastAdmin: user.IsSystemAdmin && activeSystemAdminCount(admins) <= 1, KnowledgeBases: []string{}, APIKeys: []uint64{}}
 		// Lock every affected policy in the same order as the revocation trigger.
-		if err := tx.Exec(`SELECT p.kb_id FROM kb_permissions p WHERE p.kb_id IN (SELECT kb_id FROM kb_owners WHERE user_id=? UNION SELECT kb_id FROM kb_user_grants WHERE user_id=?) ORDER BY p.kb_id FOR UPDATE OF p`, uid, uid).Error; err != nil {
-			return err
+		if tx.Dialector.Name() == "postgres" {
+			if err := tx.Exec(`SELECT p.kb_id FROM kb_permissions p WHERE p.kb_id IN (SELECT kb_id FROM kb_owners WHERE user_id=? UNION SELECT kb_id FROM kb_user_grants WHERE user_id=?) ORDER BY p.kb_id FOR UPDATE OF p`, uid, uid).Error; err != nil {
+				return err
+			}
 		}
 		if err := tx.Raw(`SELECT o.kb_id FROM kb_owners o JOIN knowledge_bases k ON k.id=o.kb_id AND k.deleted_at IS NULL
  WHERE o.user_id=?
@@ -68,7 +72,7 @@ func (r *userRepository) CloseAccount(ctx context.Context, proof types.AccountCl
 			}
 		}
 		alias := "closed-" + uuid.NewString()
-		now := time.Now()
+		now = time.Now().UTC()
 		// The account lifecycle trigger removes memberships and advances each revision.
 		if err := tx.Model(&user).Updates(map[string]any{"username": alias, "email": alias + "@invalid.invalid", "password_hash": "", "avatar": "", "preferences": "{}", "is_system_admin": false, "is_active": false, "oidc_subject": "", "oidc_issuer": "", "deleted_at": now, "updated_at": now}).Error; err != nil {
 			return err

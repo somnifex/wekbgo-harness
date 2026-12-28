@@ -7,6 +7,7 @@ import test from 'node:test'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
 import { createRenderer, h } from 'vue'
+import * as config from '../../../utils/editedOverrides'
 import * as imageProcessingConfig from '../../../utils/imageProcessingConfig'
 
 const require = createRequire(import.meta.url)
@@ -30,6 +31,7 @@ function fixture(kbInfo: any) {
       if (name === '@/stores/deploymentCapabilities') return { useDeploymentCapabilitiesStore: () => ({ capabilities: {}, async ensureLoaded() {} }) }
       if (name === '@/stores/ui') return { useUIStore: () => ({}) }
       if (name === '@/api/knowledge-base') return { mergeImageActions: () => ({ ocr: { on: [] } }) }
+      if (name === '@/utils/editedOverrides') return config
       if (name === '@/utils/imageProcessingConfig') return imageProcessingConfig
       return { default: {} }
     },
@@ -43,7 +45,7 @@ function fixture(kbInfo: any) {
   let vm: any
   const app = renderer.createApp({ setup: () => () => h(exports.default, { visible: false, kbInfo, ref: (value: any) => { vm = value } }) })
   app.mount({})
-  vm.initFromKbInfo(kbInfo)
+  vm.initProcessConfig()
   return { vm, dispose: () => app.unmount() }
 }
 
@@ -53,8 +55,9 @@ for (const enabled of [false, true]) {
     const f = fixture(kb)
     try {
       assert.equal(f.vm.uiState.imageVectorEnabled, enabled)
+      const defaults = config.cloneConfig(f.vm.formConfig())
       f.vm.uiState.imageVectorEnabled = !enabled
-      const payload = JSON.parse(JSON.stringify(f.vm.buildProcessOverrides()))
+      const payload = config.editedOverrides(undefined, defaults, defaults, f.vm.formConfig())!
       assert.equal(payload.image_vector_enabled, !enabled)
       assert.equal(kb.image_processing_config.image_vector_enabled, enabled)
       assert.equal('embedding_model_id' in payload, false)
@@ -63,9 +66,9 @@ for (const enabled of [false, true]) {
   test(`reparse restores an explicit ${enabled} over the KB default`, () => {
     const f = fixture({ image_processing_config: { image_vector_enabled: !enabled } })
     try {
-      f.vm.applyOverridesToState({ image_vector_enabled: enabled })
+      f.vm.initProcessConfig({ image_vector_enabled: enabled })
       assert.equal(f.vm.uiState.imageVectorEnabled, enabled)
-      assert.equal(f.vm.buildProcessOverrides().image_vector_enabled, enabled)
+      assert.equal(f.vm.formConfig().image_vector_enabled, enabled)
     } finally { f.dispose() }
   })
 }
@@ -73,7 +76,7 @@ for (const enabled of [false, true]) {
 test('old documents inherit the KB value and old KBs default off', () => {
   const f = fixture({ image_processing_config: { image_vector_enabled: true } })
   try {
-    f.vm.applyOverridesToState({ summary_enabled: false })
+    f.vm.initProcessConfig({ summary_enabled: false })
     assert.equal(f.vm.uiState.imageVectorEnabled, true)
     f.vm.initFromKbInfo({})
     assert.equal(f.vm.uiState.imageVectorEnabled, false)
@@ -100,8 +103,8 @@ for (const pipelineId of ['default', 'smartocr', 'caption_ocr', 'ob_cap_ocr']) {
       }
       const f = fixture(kb)
       try {
-        f.vm.applyOverridesToState({ image_pipeline: pipelineId, image_pipeline_params: params })
-        const result = JSON.parse(JSON.stringify(f.vm.buildProcessOverrides()))
+        f.vm.initProcessConfig({ image_pipeline: pipelineId, image_pipeline_params: params })
+        const result = JSON.parse(JSON.stringify(f.vm.formConfig()))
         assert.equal(result.image_pipeline, imageProcessingConfig.normalizeImagePipelineId(pipelineId))
         assert.deepEqual(result.image_pipeline_params ?? {}, params ?? {})
         assert.deepEqual(kb.image_processing_config.image_pipeline_params, { 'default.caption_enabled': false, 'default.caption.thinking_enabled': true })
@@ -119,8 +122,8 @@ for (const kbPipeline of ['default', 'smartocr']) {
         image_processing_config: { image_pipeline: kbPipeline, image_pipeline_params: params },
       })
       try {
-        f.vm.applyOverridesToState({ image_attrs_enabled: attrsEnabled })
-        const result = JSON.parse(JSON.stringify(f.vm.buildProcessOverrides()))
+        f.vm.initProcessConfig({ image_attrs_enabled: attrsEnabled })
+        const result = JSON.parse(JSON.stringify(f.vm.formConfig()))
         const pipeline = attrsEnabled ? 'smartocr' : 'default'
         assert.equal(result.image_pipeline, pipeline)
         assert.deepEqual(result.image_pipeline_params ?? {}, kbPipeline === pipeline ? params : {})
@@ -137,8 +140,8 @@ test('reparse inherits KB parameters when the document has no pipeline selection
   })
   try {
     for (const overrides of [undefined, { summary_enabled: false }, { image_pipeline_params: { 'default.caption_enabled': true } }]) {
-      f.vm.applyOverridesToState(overrides)
-      assert.deepEqual(JSON.parse(JSON.stringify(f.vm.buildProcessOverrides().image_pipeline_params)), params)
+      f.vm.initProcessConfig(overrides)
+      assert.deepEqual(JSON.parse(JSON.stringify(f.vm.formConfig().image_pipeline_params)), params)
     }
   } finally { f.dispose() }
 })

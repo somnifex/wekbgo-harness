@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	modelapi "github.com/somnifex/wekbgo/internal/models/api"
 	"regexp"
 	"sort"
 	"strings"
@@ -36,12 +37,6 @@ var ErrWikiIngestConcurrent = errors.New("concurrent wiki task active")
 const (
 	// maxContentForWiki limits the document content sent to LLM for wiki generation
 	maxContentForWiki = 32768
-
-	// wikiClaimStaleAfter allows a worker to reclaim abandoned ingest rows.
-	// It must exceed the 60-minute ingest timeout so a running batch keeps
-	// its claims. Redis batches claim disjoint rows and lock shared slugs
-	// during reduction. Lite mode serializes batches per knowledge base.
-	wikiClaimStaleAfter = 90 * time.Minute
 
 	// wikiSlugLockPrefix guards read-modify-write on a single shared wiki
 	// page (entity/concept/summary/index) so two concurrent batches for the
@@ -212,7 +207,7 @@ return proposed
 
 	// wikiFinalizeTaskType is the task_pending_ops lane for finalize work.
 	// Keyed by (task_type, scope, scope_id) like the ingest lane, but with a
-	// distinct task_type so PeekBatch never mixes the two.
+	// distinct task_type so claiming a batch never mixes the two.
 	wikiFinalizeTaskType = "wiki:finalize"
 
 	// wikiFinalizeOpSlug rows carry one affected page slug (+ its fresh title
@@ -239,12 +234,6 @@ return proposed
 	// wikiFinalizeMaxRows caps how many finalize rows one run drains. A run
 	// that hits the cap reschedules itself for the remainder.
 	wikiFinalizeMaxRows = 5000
-
-	// wikiFinalizeLockTTL / Renew guard against two finalize runs for the
-	// same KB writing the index page concurrently (belt-and-suspenders on
-	// top of the asynq.TaskID coalescing).
-	wikiFinalizeLockTTL   = 60 * time.Second
-	wikiFinalizeLockRenew = 20 * time.Second
 
 	// Folder cleanup is maintenance, not user-blocking work. When an ingest is
 	// still active, retry slowly so pruning never competes with the primary wiki
@@ -299,6 +288,7 @@ type WikiIngestPayload struct {
 
 // WikiRetractPayload is the asynq task payload for wiki content retraction
 type WikiRetractPayload struct {
+	PageIDs map[string]string `json:"page_ids,omitempty"`
 	types.TracingContext
 
 	KnowledgeBaseID string   `json:"knowledge_base_id"`
@@ -321,13 +311,11 @@ const (
 // dedup_key) fields live as separate columns and are not serialized
 // here.
 //
-// dbID is the auto-increment primary key of the task_pending_ops row
-// the op was loaded from. PeekBatch fills it; consumers carry it
-// through Map/Reduce so DeleteByIDs (after consume) and IncrFailCount
-// (after failure) can address the right row. It is intentionally
-// unexported and excluded from JSON so the persisted payload does not
-// duplicate the column.
+// dbID is the active row. claims retains every delivery and its epoch for settlement.
 type WikiPendingOp struct {
+	PageIDs     map[string]string `json:"page_ids,omitempty"`
+	claims      []*types.TaskPendingOp
+	ManualRetry bool   `json:"manual_retry,omitempty"`
 	Op          string `json:"op"`
 	KnowledgeID string `json:"knowledge_id"`
 	// Ingest fields
@@ -342,7 +330,7 @@ type WikiPendingOp struct {
 	PageSlugs  []string `json:"page_slugs,omitempty"`
 	FolderIDs  []string `json:"folder_ids,omitempty"`
 
-	// dbID is set by peekPendingList from task_pending_ops.id. Zero in
+	// dbID comes from task_pending_ops.id. Zero in
 	// constructions made outside the queue (e.g. legacy tests).
 	dbID int64 `json:"-"`
 }
@@ -364,17 +352,16 @@ type WikiPendingOp struct {
 // both of which are correctness-critical short-lived flags rather
 // than data the system should survive without.
 type wikiIngestService struct {
-	wikiService    interfaces.WikiPageService
-	kbService      interfaces.KnowledgeBaseService
-	knowledgeSvc   interfaces.KnowledgeService
-	knowledgeRepo  interfaces.KnowledgeRepository
-	chunkRepo      interfaces.ChunkRepository
-	modelService   interfaces.ModelService
-	task           interfaces.TaskEnqueuer
-	audit          interfaces.AuditLogService
-	pendingRepo    interfaces.TaskPendingOpsRepository
-	deadLetterRepo interfaces.TaskDeadLetterRepository
-	redisClient    *redis.Client // nil in Lite mode (no Redis)
+	wikiService   interfaces.WikiPageService
+	kbService     interfaces.KnowledgeBaseService
+	knowledgeSvc  interfaces.KnowledgeService
+	knowledgeRepo interfaces.KnowledgeRepository
+	chunkRepo     interfaces.ChunkRepository
+	modelService  interfaces.ModelService
+	task          interfaces.TaskEnqueuer
+	audit         interfaces.AuditLogService
+	pendingRepo   interfaces.TaskPendingOpsRepository
+	redisClient   *redis.Client // nil in Lite mode (no Redis)
 	// spanTracker lets per-document map work surface as a
 	// postprocess.wiki subspan in the knowledge trace tree. Async
 	// batch design means we look up the parent attempt by knowledge
@@ -411,23 +398,23 @@ func NewWikiIngestService(
 	task interfaces.TaskEnqueuer,
 	audit interfaces.AuditLogService,
 	pendingRepo interfaces.TaskPendingOpsRepository,
-	deadLetterRepo interfaces.TaskDeadLetterRepository,
+
 	redisClient *redis.Client,
 	spanTracker SpanTracker,
 ) interfaces.TaskHandler {
 	svc := &wikiIngestService{
-		wikiService:    wikiService,
-		kbService:      kbService,
-		knowledgeSvc:   knowledgeSvc,
-		knowledgeRepo:  knowledgeRepo,
-		chunkRepo:      chunkRepo,
-		modelService:   modelService,
-		task:           task,
-		audit:          audit,
-		pendingRepo:    pendingRepo,
-		deadLetterRepo: deadLetterRepo,
-		redisClient:    redisClient,
-		spanTracker:    spanTracker,
+		wikiService:   wikiService,
+		kbService:     kbService,
+		knowledgeSvc:  knowledgeSvc,
+		knowledgeRepo: knowledgeRepo,
+		chunkRepo:     chunkRepo,
+		modelService:  modelService,
+		task:          task,
+		audit:         audit,
+		pendingRepo:   pendingRepo,
+
+		redisClient: redisClient,
+		spanTracker: spanTracker,
 	}
 	return svc
 }
@@ -510,7 +497,7 @@ func EnqueueWikiIngest(
 	pendingOp, err := newWikiIngestPendingOp(ctx, kbID, knowledgeID)
 	// Persist the pending op. A re-ingest of the same knowledge id while
 	// a previous op is still queued simply appends another row; the
-	// peekPendingList consumer collapses by dedup_key (== knowledge_id),
+	// The consumer collapses by dedup_key (== knowledge_id),
 	// keeping the LATEST op for each knowledge — matching the legacy
 	// "RPush + reverse-dedupe" semantics.
 	if err != nil {
@@ -609,7 +596,7 @@ func enqueueWikiIngestTrigger(
 	t := asynq.NewTask(types.TypeWikiIngest, triggerBytes,
 		asynq.Queue(types.QueueWiki),
 		asynq.MaxRetry(wikiIngestMaxRetry),
-		asynq.Timeout(60*time.Minute),
+		asynq.Timeout(WikiIngestTimeout()),
 		asynq.ProcessIn(wikiIngestDelay),
 	)
 	if _, err := task.Enqueue(t); err != nil {
@@ -643,9 +630,9 @@ func enqueueWikiRetract(
 		KnowledgeID: payload.KnowledgeID,
 		DocTitle:    payload.DocTitle,
 		DocSummary:  payload.DocSummary,
-		PageSlugs:   payload.PageSlugs,
-		FolderIDs:   payload.FolderIDs,
-		Language:    payload.Language,
+		PageSlugs:   payload.PageSlugs, PageIDs: payload.PageIDs,
+		FolderIDs: payload.FolderIDs,
+		Language:  payload.Language,
 	}
 	payloadBytes, err := json.Marshal(op)
 	if err != nil {
@@ -680,7 +667,7 @@ func enqueueWikiRetract(
 	t := asynq.NewTask(types.TypeWikiIngest, triggerBytes,
 		asynq.Queue(types.QueueWiki),
 		asynq.MaxRetry(wikiIngestMaxRetry),
-		asynq.Timeout(60*time.Minute),
+		asynq.Timeout(WikiIngestTimeout()),
 		asynq.ProcessIn(5*time.Second), // Retract can trigger the batch quickly
 	)
 	if _, err := task.Enqueue(t); err != nil {
@@ -733,85 +720,13 @@ func (s *wikiIngestService) releaseIngestForUnavailableWiki(ctx context.Context,
 	cleanupCtx, cancel := wikiIngestCleanupContext(ctx)
 	defer cancel()
 	knowledgeIDs, err := drainer.DrainUnclaimedAndRelease(cleanupCtx, wikiTaskType, wikiTaskScope, kbID,
-		WikiOpIngest, time.Now().Add(-wikiClaimStaleAfter))
+		WikiOpIngest, time.Now().UTC().Add(-WikiClaimStaleAfter()))
 	if err != nil {
 		return fmt.Errorf("wiki ingest: KB %s unavailable (%s), drain pending ingest: %w", kbID, reason, err)
 	}
 	logger.Warnf(ctx, "wiki ingest: KB %s unavailable (%s), dropped pending ingest for %d document(s)",
 		kbID, reason, len(knowledgeIDs))
 	return nil
-}
-
-// enqueueFinalize persists convergence work before the ingest batch settles
-// its source rows. Persistence has its own bounded budget, independent of any
-// earlier cleanup work or the cancelled task context. The returned count is
-// the number of rows not persisted when an error occurs.
-func (s *wikiIngestService) enqueueFinalize(
-	ctx context.Context, payload WikiIngestPayload,
-	affectedSlugs []string, freshTitleBySlug map[string]string,
-	changes []wikiFinalizeChange, folderIDs []string,
-) (int, error) {
-	if s.pendingRepo == nil {
-		return 0, nil
-	}
-	rows := make([]*types.TaskPendingOp, 0, len(affectedSlugs)+len(changes)+1)
-	appendRow := func(op, key string, row wikiFinalizeRow) error {
-		b, err := json.Marshal(row)
-		if err != nil {
-			return err
-		}
-		rows = append(rows, &types.TaskPendingOp{
-			TaskType: wikiFinalizeTaskType,
-			Scope:    wikiTaskScope, ScopeID: payload.KnowledgeBaseID, Op: op, DedupKey: key, Payload: b,
-		})
-		return nil
-	}
-	for _, slug := range affectedSlugs {
-		row := wikiFinalizeRow{Slug: slug, Title: freshTitleBySlug[slug]}
-		if err := appendRow(wikiFinalizeOpSlug, slug, row); err != nil {
-			return len(affectedSlugs) + len(changes), err
-		}
-	}
-	for i := range changes {
-		if err := appendRow(wikiFinalizeOpChange, "", wikiFinalizeRow{Change: &changes[i]}); err != nil {
-			return len(affectedSlugs) + len(changes), err
-		}
-	}
-	if len(folderIDs) > 0 {
-		row := wikiFinalizeRow{FolderIDs: uniqueWikiFolderIDs(folderIDs)}
-		if err := appendRow(wikiFinalizeOpFolderPrune, "", row); err != nil {
-			return len(rows) + 1, err
-		}
-	}
-	if len(rows) == 0 {
-		return 0, nil
-	}
-	// Allow larger batches more time, but never detach unbounded work.
-	budget := max(30*time.Second, min(5*time.Minute, time.Duration((len(rows)-1)/100+1)*5*time.Second))
-	enqueueCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
-	defer cancel()
-	accepted := false
-	if batch, ok := s.pendingRepo.(interfaces.TaskPendingOpsKnowledgeBaseBatchGuard); ok {
-		var err error
-		accepted, err = batch.EnqueueBatchIfKnowledgeBaseActive(enqueueCtx, rows)
-		if err != nil {
-			return len(rows), fmt.Errorf("wiki finalize: persist %d rows: %w", len(rows), err)
-		}
-	} else {
-		// Alternate repositories retain their existing guarded single-row path;
-		// errors still stop the ingest batch from trimming its source operations.
-		for i, row := range rows {
-			ok, err := enqueueWikiPendingOp(enqueueCtx, s.pendingRepo, row)
-			if err != nil {
-				return len(rows) - i, fmt.Errorf("wiki finalize: persist row %d/%d: %w", i+1, len(rows), err)
-			}
-			accepted = accepted || ok
-		}
-	}
-	if accepted {
-		s.scheduleFinalize(enqueueCtx, payload)
-	}
-	return 0, nil
 }
 
 func uniqueWikiFolderIDs(values []string) []string {
@@ -854,8 +769,8 @@ func (s *wikiIngestService) scheduleFinalize(ctx context.Context, payload WikiIn
 	}
 }
 
-// scheduleFinalizeRetry is used when folder pruning is waiting for ingest
-// rows to drain. It deliberately has no stable TaskID: the currently-running
+// scheduleFinalizeRetry wakes deferred pruning and newly arrived rows.
+// It deliberately has no stable TaskID: the currently-running
 // finalize task still owns that ID until it returns, so reusing it here would
 // coalesce the only retry away. Duplicate retries are harmless because the
 // durable prune row is deleted exactly once and an empty lane is a no-op.
@@ -869,45 +784,13 @@ func (s *wikiIngestService) scheduleFinalizeRetry(ctx context.Context, payload W
 		asynq.ProcessIn(wikiFolderPruneRetryDelay),
 	)
 	if _, err := s.task.Enqueue(t); err != nil {
-		logger.Warnf(ctx, "wiki finalize: schedule deferred folder prune failed: %v", err)
+		logger.Warnf(ctx, "wiki finalize: schedule retry failed: %v", err)
 	}
-}
-
-// peekPendingList loads up to `limit` ops from task_pending_ops for
-// this KB, least-failed first (then FIFO). Rows are NOT removed;
-// callers must DeleteByIDs once they have been consumed (or
-// IncrFailCount + leave them in place for the next pass).
-//
-// peekedIDs returns the DB ids of every row included in the peek
-// (NOT just the ones that survived dedup) so trimPendingList can
-// delete them all in one statement at the end of the batch — this
-// matches the legacy "LTrim peekedCount entries" semantics, where
-// duplicates collapsed by the consumer were also drained from the
-// list once their canonical sibling had been processed.
-func (s *wikiIngestService) peekPendingList(ctx context.Context, kbID string, limit int) (ops []WikiPendingOp, peekedIDs []int64, err error) {
-	if s.pendingRepo == nil {
-		return nil, nil, nil
-	}
-	if limit <= 0 {
-		limit = wikiMaxDocsPerBatch
-	}
-	rows, err := s.pendingRepo.PeekBatch(ctx, wikiTaskType, wikiTaskScope, kbID, limit)
-	if err != nil {
-		// Surface the error so the caller can distinguish a transient DB
-		// failure from a genuinely empty queue: the former must trigger an
-		// asynq retry, whereas returning "no rows" here would ack the task
-		// as a false success and strand the pending list.
-		return nil, nil, err
-	}
-	ops, peekedIDs = s.decodePendingRows(ctx, rows)
-	return ops, peekedIDs, nil
 }
 
 // claimPendingList atomically marks up to limit pending operations with
 // claimed_at so concurrent Redis batches process disjoint documents.
-// It recovers abandoned claims after wikiClaimStaleAfter and deduplicates
-// operations like peekPendingList. The caller must pass the returned row
-// IDs to DeleteByIDs on success or ReleaseByIDs for a retry.
+// The caller settles every claimed row using its lease epoch.
 func (s *wikiIngestService) claimPendingList(ctx context.Context, kbID string, limit int) (ops []WikiPendingOp, peekedIDs []int64, err error) {
 	if s.pendingRepo == nil {
 		return nil, nil, nil
@@ -916,7 +799,7 @@ func (s *wikiIngestService) claimPendingList(ctx context.Context, kbID string, l
 		limit = wikiMaxDocsPerBatch
 	}
 	rows, err := s.pendingRepo.ClaimBatch(ctx, wikiTaskType, wikiTaskScope, kbID, limit,
-		time.Now().Add(-wikiClaimStaleAfter))
+		time.Now().UTC().Add(-WikiClaimStaleAfter()))
 	if err != nil {
 		// A claim failure is transient (DB blip). Propagate it so the batch
 		// returns an error and asynq retries, instead of acking the trigger
@@ -927,39 +810,71 @@ func (s *wikiIngestService) claimPendingList(ctx context.Context, kbID string, l
 	return ops, peekedIDs, nil
 }
 
-// withSlugLock serializes updates to one wiki page across concurrent Redis
-// batches. Without it, two read-modify-write cycles for the same slug can
-// overwrite each other. Lite mode already serializes batches per library.
-//
-// A timeout returns (false, nil) and the caller skips this reduction.
-// On Redis errors fn runs unlocked. The finalize and dead-link passes can
-// tolerate occasional lost updates, so the batch still attempts the write.
-func (s *wikiIngestService) withSlugLock(ctx context.Context, kbID, slug string, fn func() error) (bool, error) {
-	if s.redisClient == nil {
-		return true, fn()
+// A Redis failure cannot demote a distributed writer to a local one.
+func (s *wikiIngestService) withSlugLock(ctx context.Context, kbID, slug string, fn func(context.Context) error) (bool, error) {
+	return s.withSlugLease(ctx, kbID, slug, wikiSlugLockTTL, fn)
+}
+
+func (s *wikiIngestService) withSlugLease(ctx context.Context, kbID, slug string, ttl time.Duration, fn func(context.Context) error) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-	key := wikiSlugLockPrefix + kbID + ":" + slug
-	deadline := time.Now().Add(wikiSlugLockWait)
+	if s.redisClient == nil {
+		return true, fn(ctx)
+	}
+	key, owner := wikiSlugLockPrefix+kbID+":"+slug, uuid.NewString()
+	wait := wikiSlugLockWait
+	if end, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(end)/2)
+	}
+	deadline := time.Now().Add(wait)
 	for {
-		ok, rerr := s.redisClient.SetNX(ctx, key, "1", wikiSlugLockTTL).Result()
-		if rerr != nil {
-			logger.Warnf(ctx, "wiki reduce: slug lock SetNX failed for %s: %v (running unlocked)", slug, rerr)
-			return true, fn()
+		ok, err := s.redisClient.SetNX(ctx, key, owner, ttl).Result()
+		if err != nil {
+			return false, err
 		}
 		if ok {
 			break
 		}
-		if time.Now().After(deadline) {
+		if time.Until(deadline) <= 0 {
 			return false, nil
 		}
 		select {
 		case <-ctx.Done():
 			return false, ctx.Err()
-		case <-time.After(wikiSlugLockPoll):
+		case <-time.After(min(wikiSlugLockPoll, time.Until(deadline))):
 		}
 	}
-	defer s.redisClient.Del(context.Background(), key)
-	return true, fn()
+	lockCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(ttl / 3)
+		defer tick.Stop()
+		for {
+			select {
+			case <-lockCtx.Done():
+				return
+			case <-tick.C:
+				ping, stop := context.WithTimeout(lockCtx, 10*time.Second)
+				n, err := s.redisClient.Eval(ping, `if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('pexpire',KEYS[1],ARGV[2]) end return 0`, []string{key}, owner, ttl.Milliseconds()).Int()
+				stop()
+				if err != nil || n != 1 {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		cancel()
+		<-done
+		release, stop := wikiIngestCleanupContext(ctx)
+		defer stop()
+		s.redisClient.Eval(release, `if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) end return 0`, []string{key}, owner)
+	}()
+	err := fn(lockCtx)
+	return true, errors.Join(err, lockCtx.Err())
 }
 
 // wikiInflightReserveScript atomically enforces the per-KB in-flight cap.
@@ -1077,7 +992,7 @@ func (s *wikiIngestService) scheduleCappedRetry(ctx context.Context, payload Wik
 	t := asynq.NewTask(types.TypeWikiIngest, b,
 		asynq.Queue(types.QueueWiki),
 		asynq.MaxRetry(wikiIngestMaxRetry),
-		asynq.Timeout(60*time.Minute),
+		asynq.Timeout(WikiIngestTimeout()),
 		asynq.ProcessIn(wikiInflightBackoff),
 		asynq.TaskID("wiki-ingest-capped-"+payload.KnowledgeBaseID),
 	)
@@ -1119,8 +1034,8 @@ func (s *wikiIngestService) scheduleStaleClaimRecheck(ctx context.Context, paylo
 	t := asynq.NewTask(types.TypeWikiIngest, b,
 		asynq.Queue(types.QueueWiki),
 		asynq.MaxRetry(wikiIngestMaxRetry),
-		asynq.Timeout(60*time.Minute),
-		asynq.ProcessIn(wikiClaimStaleAfter+wikiFollowUpDelay),
+		asynq.Timeout(WikiIngestTimeout()),
+		asynq.ProcessIn(WikiClaimStaleAfter()+wikiFollowUpDelay),
 		asynq.TaskID("wiki-ingest-recheck-"+payload.KnowledgeBaseID),
 	)
 	if _, err := s.task.Enqueue(t); err != nil {
@@ -1134,15 +1049,13 @@ func (s *wikiIngestService) scheduleStaleClaimRecheck(ctx context.Context, paylo
 }
 
 // decodePendingRows converts raw task_pending_ops rows into WikiPendingOps,
-// applying the last-write-wins dedup by knowledge_id. peekedIDs carries the
-// db ids of EVERY row (including dedup-collapsed ones) so the caller can
-// drain them all at trim time. Shared by peekPendingList (no claim) and
-// claimPendingList (claimed rows).
+// grouping all claimed deliveries under the last operation per document.
 func (s *wikiIngestService) decodePendingRows(ctx context.Context, rows []*types.TaskPendingOp) (ops []WikiPendingOp, peekedIDs []int64) {
 	if len(rows) == 0 {
 		return nil, nil
 	}
 
+	groups := map[string][]*types.TaskPendingOp{}
 	all := make([]WikiPendingOp, 0, len(rows))
 	peekedIDs = make([]int64, 0, len(rows))
 	for _, r := range rows {
@@ -1162,6 +1075,13 @@ func (s *wikiIngestService) decodePendingRows(ctx context.Context, rows []*types
 				KnowledgeID: r.DedupKey,
 			}
 		}
+		if r.DedupKey != "" {
+			op.KnowledgeID = r.DedupKey
+		}
+		if r.Op != "" {
+			op.Op = r.Op
+		}
+		groups[op.KnowledgeID] = append(groups[op.KnowledgeID], r)
 		op.dbID = r.ID
 		all = append(all, op)
 	}
@@ -1190,130 +1110,10 @@ func (s *wikiIngestService) decodePendingRows(ctx context.Context, rows []*types
 
 	ops = make([]WikiPendingOp, 0, len(reversedUnique))
 	for i := len(reversedUnique) - 1; i >= 0; i-- {
+		reversedUnique[i].claims = groups[reversedUnique[i].KnowledgeID]
 		ops = append(ops, reversedUnique[i])
 	}
 	return ops, peekedIDs
-}
-
-// trimPendingList deletes consumed rows from task_pending_ops. Empty
-// input is a no-op so callers can invoke unconditionally at the end
-// of a batch.
-func (s *wikiIngestService) trimPendingList(ctx context.Context, ids []int64) error {
-	if s.pendingRepo == nil || len(ids) == 0 {
-		return nil
-	}
-	if err := s.pendingRepo.DeleteByIDs(ctx, ids); err != nil {
-		logger.Warnf(ctx, "wiki ingest: failed to trim %d pending rows: %v", len(ids), err)
-		return err
-	}
-	return nil
-}
-
-// finalizeWikiSubtask releases this knowledge's slot in the finalizing
-// counter once its wiki op reaches a terminal state (mapped successfully
-// or dead-lettered). The matching +1 is seeded by
-// KnowledgePostProcess.SetFinalizing when willSpawnWiki is true. Callers
-// must only invoke this for ingest ops — retract ops are for deleted
-// knowledge that has no counter to drain.
-//
-// Safe to call on a row that is already completed or whose counter is
-// already zero: FinalizeSubtask guards both the decrement (count > 0) and
-// the promote (parse_status = finalizing AND count = 0), so an op enqueued
-// before this accounting shipped is a harmless no-op.
-func (s *wikiIngestService) finalizeWikiSubtask(ctx context.Context, knowledgeID string, attempt int) {
-	// Wiki is only finalized when its op reaches a terminal state, so this is
-	// always an intended drain (retErr=nil, final=true). Detached context: the
-	// wiki batch worker may be mid-shutdown or have a cancelled ctx when this
-	// runs; a swallowed failure would strand the parent in "finalizing".
-	//
-	// An op from a superseded attempt skips the drain: reparse zeroed that
-	// attempt's counter, and draining now would release a slot of the new
-	// run, promoting it to completed before its own enrichment finished.
-	superseded := attemptSuperseded(ctx, s.tracker(), knowledgeID, attempt)
-	finalizeSubtaskDetached(ctx, s.knowledgeRepo, knowledgeID, "wiki", nil, superseded, true, attempt)
-}
-
-// requeueFailedOps records in-batch failures.
-//
-// For each failed op:
-//
-//   - IncrFailCount on the source row. The repo returns the new total,
-//     so a single round trip handles both bookkeeping and retry-budget
-//     check.
-//   - If the count is <= wikiMaxFailRetries: leave the row in place.
-//     The next follow-up batch's ClaimBatch / PeekBatch will pick it
-//     up after never-attempted work (both order by fail_count ASC,
-//     then id ASC). The row is not moved, so the fail_count budget
-//     keeps counting down.
-//   - If the count exceeds the retry cap: archive the op into
-//     task_dead_letters and DeleteByIDs to remove it from the queue.
-//     Settlement failures are returned so the caller does not mark claims
-//     settled while rows are still claimed or undeleted.
-func (s *wikiIngestService) requeueFailedOps(ctx context.Context, payload WikiIngestPayload, ops []WikiPendingOp) error {
-	if s.pendingRepo == nil || len(ops) == 0 {
-		return nil
-	}
-	var settleErrs []error
-	for _, op := range ops {
-		if op.dbID == 0 {
-			// Op was never persisted (synthetic / test) — nothing to
-			// retry against.
-			continue
-		}
-		count, err := s.pendingRepo.IncrFailCount(ctx, op.dbID)
-		if err != nil {
-			logger.Warnf(ctx, "wiki ingest: failed to increment fail count for %s (id=%d): %v", op.KnowledgeID, op.dbID, err)
-			settleErrs = append(settleErrs, fmt.Errorf("increment fail count id=%d: %w", op.dbID, err))
-			// Without a fresh count we can't tell whether to drop. Be
-			// conservative: leave the row in place; the next ClaimBatch
-			// / PeekBatch will see it again and we'll try once more.
-			continue
-		}
-		if count <= wikiMaxFailRetries {
-			// Release the claim so the row is immediately eligible for the
-			// next trigger's ClaimBatch instead of waiting out
-			// wikiClaimStaleAfter. No-op in Lite mode (row was peeked, never
-			// claimed). ReleaseByIDs preserves fail_count, so the retry
-			// budget still counts down.
-			if err := s.pendingRepo.ReleaseByIDs(ctx, []int64{op.dbID}); err != nil {
-				logger.Warnf(ctx, "wiki ingest: failed to release claim for retry id=%d: %v", op.dbID, err)
-				settleErrs = append(settleErrs, fmt.Errorf("release retry claim id=%d: %w", op.dbID, err))
-			}
-			logger.Infof(ctx, "wiki ingest: re-queued failed op %s (%s) for retry (attempt %d/%d)", op.KnowledgeID, op.DocTitle, count, wikiMaxFailRetries)
-			continue
-		}
-
-		// Exhausted in-batch retries — archive and remove. This is the
-		// terminal failure point for the op, so release its slot in the
-		// knowledge's finalizing counter (ingest ops only; retracts are
-		// for deleted knowledge that has no counter to drain). The
-		// matching +1 was seeded by KnowledgePostProcess.SetFinalizing.
-		if op.Op == WikiOpIngest {
-			s.finalizeWikiSubtask(ctx, op.KnowledgeID, op.Attempt)
-		}
-		logger.Warnf(ctx, "wiki ingest: dropping op %s (%s) after %d failures (limit %d)", op.KnowledgeID, op.DocTitle, count, wikiMaxFailRetries)
-		if s.deadLetterRepo != nil {
-			payloadBytes, _ := json.Marshal(op)
-			if dlErr := s.deadLetterRepo.Insert(ctx, &types.TaskDeadLetter{
-
-				TaskType:  wikiTaskType,
-				Scope:     wikiTaskScope,
-				ScopeID:   payload.KnowledgeBaseID,
-				RelatedID: op.KnowledgeID,
-				Payload:   payloadBytes,
-				LastError: fmt.Sprintf("exceeded wikiMaxFailRetries=%d (in-batch retries)", wikiMaxFailRetries),
-				FailCount: count,
-			}); dlErr != nil {
-				logger.Warnf(ctx, "wiki ingest: failed to archive op %s to dead letters: %v", op.KnowledgeID, dlErr)
-				settleErrs = append(settleErrs, fmt.Errorf("archive dead letter id=%d: %w", op.dbID, dlErr))
-			}
-		}
-		if err := s.pendingRepo.DeleteByIDs(ctx, []int64{op.dbID}); err != nil {
-			logger.Warnf(ctx, "wiki ingest: failed to drop dead-lettered row id=%d: %v", op.dbID, err)
-			settleErrs = append(settleErrs, fmt.Errorf("drop dead-lettered row id=%d: %w", op.dbID, err))
-		}
-	}
-	return errors.Join(settleErrs...)
 }
 
 // docIngestResult captures per-document info for batch post-processing.
@@ -1360,6 +1160,7 @@ type docIngestResult struct {
 // free; the cache is per-batch and goroutine-local-via-mutex (sync.Map
 // would also work but mutex keeps the surface small).
 type WikiBatchContext struct {
+	MaxPagesPerIngest int
 	// SlugTitle resolves a slug to its current title (or "" if missing).
 	// Backed by ListBySlugs; cache is populated as callers ask, so we
 	// only pay for the slugs we actually look at.
@@ -1414,12 +1215,13 @@ type WikiBatchContext struct {
 
 // SlugUpdate represents a single update operation for a specific slug
 type SlugUpdate struct {
-	Slug        string
-	Type        string        // "entity", "concept", "summary", "retract", "retractStale"
-	Item        extractedItem // For entity/concept
-	DocTitle    string
-	KnowledgeID string
-	SourceRef   string
+	ExpectedPageID string
+	Slug           string
+	Type           string        // "entity", "concept", "summary", "retract", "retractStale"
+	Item           extractedItem // For entity/concept
+	DocTitle       string
+	KnowledgeID    string
+	SourceRef      string
 	// Language is the already-resolved, human-readable language name the
 	// Reduce phase interpolates into the editor prompt (e.g. "Chinese
 	// (Simplified)"), NOT a locale code. Map resolves it once per document
@@ -2235,7 +2037,7 @@ func (s *wikiIngestService) rebuildIndexPage(ctx context.Context, chatModel chat
 			"InstructionScope":   "wiki_content",
 		})
 		if genErr != nil {
-			intro = "# Wiki Index\n\nThis wiki contains knowledge extracted from uploaded documents.\n"
+			return genErr
 		} else {
 			intro = strings.TrimSpace(generatedIntro)
 		}
@@ -2255,7 +2057,7 @@ func (s *wikiIngestService) rebuildIndexPage(ctx context.Context, chatModel chat
 			"InstructionScope":   "wiki_content",
 		})
 		if genErr != nil {
-			intro = existingIntro // keep existing on error
+			return genErr
 		} else {
 			intro = strings.TrimSpace(updatedIntro)
 		}
@@ -2274,6 +2076,9 @@ func (s *wikiIngestService) rebuildIndexPage(ctx context.Context, chatModel chat
 		intro = strings.TrimSpace(intro[:idx])
 	}
 
+	if intro == "" {
+		return errors.New("empty wiki index intro")
+	}
 	indexPage.Content = intro
 	indexPage.Summary = intro
 	_, err = s.wikiService.UpdatePage(ctx, indexPage)
@@ -2298,29 +2103,6 @@ func splitSummaryLine(raw string) (summary string, content string) {
 	return "", raw
 }
 
-// publishDraftPages transitions draft pages to published status after ingest completes.
-// This ensures users don't see half-built pages during the ingest process.
-func (s *wikiIngestService) publishDraftPages(ctx context.Context, kbID string, slugs []string) {
-	for _, slug := range slugs {
-		page, err := s.wikiService.GetPageBySlug(ctx, kbID, slug)
-		if err != nil || page == nil {
-			continue
-		}
-		if page.Status == types.WikiPageStatusDraft {
-			page.Status = types.WikiPageStatusPublished
-			if err := s.wikiService.UpdatePageMeta(ctx, page); err != nil {
-				logger.Warnf(ctx, "wiki ingest: failed to publish page %s: %v", slug, err)
-			}
-		}
-	}
-}
-
-// writeDedupCandidateGroup renders one new item together with its own
-// similarity-candidate existing pages, nested under a <candidates> element.
-// This per-item grouping is what constrains the dedup model to local
-// decisions (see the grouping rationale in deduplicateExtractedBatch). The
-// candidate pages keep their aliases so the model still has the acronym /
-// translation signal it needs to accept a legitimate merge.
 func writeDedupCandidateGroup(
 	buf *strings.Builder, item extractedItem, itemType string, candidates []*types.WikiPageLite,
 ) {
@@ -2600,6 +2382,8 @@ func (s *wikiIngestService) generateWithTemplate(ctx context.Context, chatModel 
 // reason. The stop reason used to be dropped on the floor, which is why a page
 // rewrite cut off at the completion budget was stored verbatim with no trace.
 type wikiTemplateResult struct {
+	ActualKey    string
+	Relaxed      bool
 	Content      string
 	FinishReason string
 }
@@ -2671,6 +2455,20 @@ func (s *wikiIngestService) generateWithTemplateResult(
 	}
 	thinking := false
 	opts := &chat.ChatOptions{Temperature: 0.3, Thinking: &thinking, MaxTokens: wikiLLMMaxTokens}
+	switch purpose {
+	case "wiki_knowledge_extract", "wiki_candidate_slug", "wiki_chunk_citation", "wiki_deduplication", "wiki_taxonomy_plan":
+		opts.Format = json.RawMessage(`{"type":"json_object"}`)
+	}
+	modelKey := chatModel.GetModelID() + "/" + chatModel.GetModelName()
+	if client, ok := chatModel.(interface{ WikiModelKey() string }); ok {
+		modelKey += "/" + client.WikiModelKey()
+	}
+	if client, ok := chatModel.(interface{ TokenLimits() (int, int) }); ok {
+		_, maxOutput := client.TokenLimits()
+		if maxOutput > 0 {
+			opts.MaxTokens = min(opts.MaxTokens, maxOutput)
+		}
+	}
 	prefixFingerprint := chat.PromptPrefixFingerprint(messages, opts)
 	warmupKey := ""
 	if promptTpl == types.WikiPageModifyUserPrompt {
@@ -2678,21 +2476,33 @@ func (s *wikiIngestService) generateWithTemplateResult(
 			messages[0].Content, maskedData["SharedSourceContexts"],
 		)
 		warmupKey = chat.BuildPromptCacheKey(
-			chatModel.GetModelID(), purpose, prefixFingerprint,
+			modelKey, purpose, prefixFingerprint,
 		)
 	}
 	ctx = types.WithLLMCallMetadata(ctx, purpose, prefixFingerprint)
+	actor, _ := types.PrincipalFromContext(ctx)
+	keyID := types.TaskInitiatorFromContext(ctx).APIKeyID
 
 	requestJSON, _ := json.Marshal(struct {
 		Messages []chat.Message    `json:"messages"`
 		Options  *chat.ChatOptions `json:"options"`
 	}{Messages: messages, Options: opts})
 	requestKey := chat.BuildPromptCacheKey(
-		chatModel.GetModelID(), "wiki_exact_request",
-		chat.FingerprintPromptPrefix(string(requestJSON)),
+		modelKey, "wiki_exact_request",
+		chat.FingerprintPromptPrefix(string(requestJSON), actor.StorageID(), fmt.Sprint(keyID)),
 	)
 
+	var cached wikiTemplateResult
+	q := wikiReq(ctx)
+	if q != nil && q.run.halted.Load() {
+		return wikiTemplateResult{}, errWikiProviderAuth
+	}
+	if hit, err := q.mapStep(ctx, modelKey, purpose, string(requestJSON), urlMap, &cached, false); err != nil || hit {
+		return cached, err
+	}
 	execute := func() (interface{}, error) {
+		actualKey := modelKey
+		relaxed := false
 		releaseWarmup := func() {}
 		if promptTpl == types.WikiPageModifyUserPrompt && strings.TrimSpace(maskedData["SharedSourceContexts"]) != "" {
 			var warmupErr error
@@ -2709,7 +2519,37 @@ func (s *wikiIngestService) generateWithTemplateResult(
 		call := func(msgs []chat.Message) (*types.ChatResponse, error) {
 			var lastErr error
 			for attempt := 1; attempt <= wikiLLMMaxAttempts; attempt++ {
-				response, callErr := chatModel.Chat(ctx, msgs, opts)
+				send := func(o *chat.ChatOptions) (*types.ChatResponse, error) {
+					callCtx := ctx
+					if client, ok := chatModel.(wikiChat); ok {
+						if _, metered := client.wikiChatClient.(*governedChat); metered {
+							callCtx = modelapi.WithSendCheck(ctx, func() error { return q.before(ctx, purpose, msgs) })
+						}
+					}
+					if callCtx == ctx {
+						if err := q.before(ctx, purpose, msgs); err != nil {
+							return nil, err
+						}
+					}
+					return chatModel.Chat(callCtx, msgs, o)
+				}
+				response, callErr := send(opts)
+				if len(opts.Format) > 0 && responseFormatUnsupported(callErr) {
+					copyOpts := *opts
+					copyOpts.Format = nil
+					opts = &copyOpts
+					relaxed = true
+					response, callErr = send(opts)
+				}
+				if response != nil && response.EffectiveModelID != "" {
+					actualKey = response.EffectiveModelID + "/" + response.EffectiveModelName + "/" + response.EffectiveModelKey
+				}
+				if err := q.called(ctx, response, callErr); err != nil {
+					return nil, err
+				}
+				if callErr != nil && q != nil && q.run.halted.Load() {
+					return nil, errWikiProviderAuth
+				}
 				if callErr == nil && response != nil {
 					return response, nil
 				}
@@ -2806,7 +2646,7 @@ func (s *wikiIngestService) generateWithTemplateResult(
 				errWikiPageRewriteTruncated, finishReason, wikiPageModifyMaxContinuations, len(content))
 		}
 
-		return wikiTemplateResult{Content: content, FinishReason: finishReason}, nil
+		return wikiTemplateResult{Content: content, FinishReason: finishReason, ActualKey: actualKey, Relaxed: relaxed}, nil
 	}
 	resultCh := s.llmRequests.DoChan(requestKey, execute)
 
@@ -2819,7 +2659,11 @@ func (s *wikiIngestService) generateWithTemplateResult(
 		}
 		rewritten, _ := result.Val.(wikiTemplateResult)
 		rewritten.Content = unmaskImageURLs(rewritten.Content, urlMap)
-		return rewritten, nil
+		if rewritten.Relaxed {
+			return rewritten, nil
+		}
+		_, cacheErr := q.mapStep(ctx, rewritten.ActualKey, purpose, string(requestJSON), urlMap, &rewritten, true)
+		return rewritten, cacheErr
 	}
 }
 
@@ -3061,15 +2905,43 @@ func (s *wikiIngestService) filterLiveUpdates(
 // reconstructEnrichedContent instead so image info is fetched from child
 // chunks and embedded alongside Markdown image links.
 func reconstructContent(chunks []*types.Chunk) string {
-	var textChunks []*types.Chunk
-	for _, c := range chunks {
-		if c.ChunkType == types.ChunkTypeText || c.ChunkType == "" {
-			textChunks = append(textChunks, c)
+	var parts []string
+	var original []*types.Chunk
+	flush := func() {
+		if v := searchutil.MergeTextChunks(original, "\n"); v != "" {
+			parts = append(parts, v)
+		}
+		original = nil
+	}
+	for _, c := range wikiTextSources(chunks) {
+		if (c.SourceContent != "" && c.SourceContent != c.Content) || (c.SourceContent == "" && c.ContentRevision > 0) {
+			flush()
+			if c.Content != "" {
+				parts = append(parts, c.Content)
+			}
+		} else {
+			original = append(original, c)
 		}
 	}
+	flush()
+	return strings.Join(parts, "\n")
+}
 
-	// 重叠去重与排序统一交给公共逻辑（按文本匹配，兼容补写表头 / HTML 实体）。
-	return searchutil.MergeTextChunks(textChunks, "\n")
+func wikiTextSources(chunks []*types.Chunk) []*types.Chunk {
+	var out []*types.Chunk
+	for _, c := range chunks {
+		if c != nil && c.IsEnabled && (c.ChunkType == types.ChunkTypeText || c.ChunkType == "") {
+			out = append(out, c)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.StartAt == b.StartAt {
+			return a.ChunkIndex < b.ChunkIndex
+		}
+		return a.StartAt < b.StartAt
+	})
+	return out
 }
 
 // reconstructEnrichedContent rebuilds document text and inlines image_info
@@ -3087,11 +2959,9 @@ func reconstructEnrichedContent(
 	content := reconstructContent(chunks)
 
 	var textChunkIDs []string
-	for _, c := range chunks {
-		if c.ChunkType == types.ChunkTypeText || c.ChunkType == "" {
-			if c.ID != "" {
-				textChunkIDs = append(textChunkIDs, c.ID)
-			}
+	for _, c := range wikiTextSources(chunks) {
+		if c.ID != "" {
+			textChunkIDs = append(textChunkIDs, c.ID)
 		}
 	}
 	if len(textChunkIDs) == 0 || chunkRepo == nil {
@@ -3537,7 +3407,7 @@ func cleanLLMJSON(s string) string {
 	s = strings.TrimPrefix(s, "```")
 	s = strings.TrimSuffix(s, "```")
 	s = strings.TrimSpace(s)
-	return sanitizeJSONString(s)
+	return repairObjectQuotes(sanitizeJSONString(s))
 }
 
 // sanitizeJSONString sanitizes a string that is intended to be parsed as JSON,

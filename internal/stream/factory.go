@@ -1,8 +1,10 @@
 package stream
 
 import (
+	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/somnifex/wekbgo/internal/types/interfaces"
@@ -16,8 +18,14 @@ const (
 
 // NewStreamManager 创建流管理器
 func NewStreamManager() (interfaces.StreamManager, error) {
-	switch os.Getenv("STREAM_MANAGER_TYPE") {
-	case TypeRedis:
+	addr := strings.TrimSpace(os.Getenv("REDIS_ADDR"))
+	if addr == "" {
+		return NewMemoryStreamManager(), nil
+	}
+	switch strings.TrimSpace(os.Getenv("STREAM_MANAGER_TYPE")) {
+	case TypeMemory:
+		return NewMemoryStreamManager(), nil
+	case TypeRedis, "":
 		db, err := strconv.Atoi(os.Getenv("REDIS_DB"))
 		if err != nil {
 			db = 1
@@ -27,7 +35,7 @@ func NewStreamManager() (interfaces.StreamManager, error) {
 		// lasts longer than this TTL does not look idle to /steer.
 		ttl := time.Hour
 		return NewRedisStreamManager(
-			os.Getenv("REDIS_ADDR"),
+			addr,
 			os.Getenv("REDIS_USERNAME"),
 			os.Getenv("REDIS_PASSWORD"),
 			db,
@@ -35,6 +43,6 @@ func NewStreamManager() (interfaces.StreamManager, error) {
 			ttl,
 		)
 	default:
-		return NewMemoryStreamManager(), nil
+		return nil, fmt.Errorf("unsupported STREAM_MANAGER_TYPE")
 	}
 }

@@ -57,6 +57,11 @@
                   </div>
                 </template>
               </t-popup>
+              <button type="button" class="graph-legend-toggle" @click="showDocuments = true"
+                :aria-label="t('knowledgeEditor.wikiBrowser.documentResults.title')"
+                :title="t('knowledgeEditor.wikiBrowser.documentResults.title')">
+                <AppIcon name="view-list" />
+              </button>
               <button type="button" class="graph-legend-toggle" :aria-expanded="graphLegendOpen"
                 :aria-label="$t('knowledgeEditor.wikiBrowser.graphDisplayOptions')"
                 @click="graphLegendOpen = !graphLegendOpen">
@@ -166,7 +171,11 @@
           <div v-else class="wiki-empty-icon">
             <AppIcon name="chart-bubble" size="48px" />
           </div>
-          <p class="wiki-empty-desc">{{ graphLoading ? $t('knowledgeEditor.wikiBrowser.graphEmpty') :
+          <t-link v-if="graphFailed && !graphLoading" theme="danger" @click="loadGraph">{{ t('common.retry') }}</t-link>
+          <button v-if="!graphControlsVisible && !graphLoading" type="button" class="wiki-document-button" @click="showDocuments = true">
+            <AppIcon name="view-list" />{{ t('knowledgeEditor.wikiBrowser.documentResults.title') }}
+          </button>
+          <p v-else-if="!graphFailed" class="wiki-empty-desc">{{ graphLoading ? $t('knowledgeEditor.wikiBrowser.graphEmpty') :
             $t('knowledgeEditor.wikiBrowser.graphNoData') }}</p>
         </div>
 
@@ -216,6 +225,9 @@
               count: stats.pending_tasks || 0
             }) }}</span>
           </div>
+          <button type="button" class="wiki-document-button" @click="showDocuments = true">
+            <AppIcon name="view-list" />{{ t('knowledgeEditor.wikiBrowser.documentResults.title') }}
+          </button>
           <!-- Global Issues -->
           <div v-if="stats && stats.pending_issues > 0" class="wiki-global-issues-status"
             @click="showGlobalIssuesDrawer = true">
@@ -226,7 +238,7 @@
             }) }}</span>
           </div>
           <t-input v-model="searchQuery" :placeholder="$t('knowledgeEditor.wikiBrowser.searchPlaceholder')" clearable
-            @enter="doSearch" @clear="searchResults = null">
+            @enter="doSearch" @clear="searchQuery = ''">
             <template #prefixIcon><AppIcon name="search" /></template>
           </t-input>
         </div>
@@ -235,6 +247,7 @@
           <!-- Search mode: flat list of hits, no group chrome. Clearing
                the search snaps back to the bucketed view below. -->
           <template v-if="searchResults !== null">
+            <t-loading v-if="searching" size="small" />
             <div v-for="page in searchResults" :key="page.id"
               :class="['wiki-page-item', { active: selectedPage?.id === page.id }]" @click="selectPage(page)">
               <div class="wiki-page-item-title">{{ page.title }}</div>
@@ -243,7 +256,7 @@
                 <span>{{ formatDate(page.updated_at) }}</span>
               </div>
             </div>
-            <div v-if="searchResults.length === 0 && !loading" class="wiki-empty-state">
+            <div v-if="searchResults.length === 0 && !searching" class="wiki-empty-state">
               <p class="wiki-empty-desc">{{ $t('knowledgeEditor.wikiBrowser.searchNoResults') || '没有找到匹配的页面' }}</p>
             </div>
           </template>
@@ -626,6 +639,19 @@
                 </t-alert>
               </div>
 
+              <details v-if="!editingPage && selectedPage.contributions?.length" :key="selectedPage.id"
+                class="wiki-source-notes" @toggle="notesOpen = ($event.target as HTMLDetailsElement).open">
+                <summary>{{ t('knowledgeEditor.wikiBrowser.documentResults.sourceNotes') }}</summary>
+                <div v-if="notesOpen" ref="sourceBodyRef" @click="handleContentClick">
+                  <section v-for="note in sourceNotes" :key="note.knowledge_id">
+                    <button type="button" class="wiki-content-link" @click="emit('open-source-doc', note.knowledge_id)">
+                      {{ note.title || t('knowledgeEditor.wikiBrowser.sources') }}
+                    </button>
+                    <div class="wiki-reader-body" v-html="note.html"></div>
+                  </section>
+                </div>
+              </details>
+
               <!-- Page footer: backlinks + sources -->
               <footer v-if="!editingPage && (selectedPage.in_links?.length || parsedSourceRefs.length)"
                 class="wiki-reader-footer">
@@ -760,6 +786,8 @@
     </t-drawer>
 
     <!-- Revision history drawer -->
+    <WikiDocumentResults v-if="showDocuments" :key="knowledgeBaseId" :kb-id="knowledgeBaseId" :can-edit="!!canEdit"
+      @close="showDocuments = false" @retried="loadStats" @open="openRelatedPage" />
     <WikiRevisionDrawer v-model:visible="showRevisionDrawer" :kb-id="props.knowledgeBaseId"
       :slug="selectedPage?.slug || ''" :current-page="selectedPage" :can-edit="props.canEdit"
       @reverted="onPageReverted" />
@@ -825,6 +853,7 @@
 </template>
 
 <script setup lang="ts">
+import WikiDocumentResults from './WikiDocumentResults.vue'
 import { useAssistantDataChange } from '@/utils/assistantDataChange'
 import { cssViewportSize, toCssPx } from '@/utils/zoom'
 import { ref, computed, reactive, shallowRef, onMounted, onUnmounted, watch, nextTick } from 'vue'
@@ -1010,6 +1039,7 @@ const searchResults = ref<WikiPage[] | null>(null)
 const pageIssues = ref<WikiPageIssue[]>([])
 const showIssuesBox = ref(false)
 const showGlobalIssuesDrawer = ref(false)
+const showDocuments = ref(false)
 const globalIssues = ref<WikiPageIssue[]>([])
 const stats = ref<WikiStats | null>(null)
 const graphData = ref<WikiGraphData | null>(null)
@@ -1019,6 +1049,25 @@ const graphRef = ref<HTMLElement | null>(null)
 const readerBodyRef = ref<HTMLElement | null>(null)
 const drawerBodyRef = ref<HTMLElement | null>(null)
 const loading = ref(false)
+const searching = ref(false)
+let scope = 0
+let navigation = 0
+let refreshSeq = 0
+let issueSeq = 0
+let globalIssueSeq = 0
+let directorySeq = 0
+let searchSeq = 0
+let indexSeq = 0
+let statsSeq = 0
+const deletedPages = new Set<string>()
+
+function currentPage(page: WikiPage) {
+  return selectedPage.value?.id === page.id && selectedPage.value.slug === page.slug
+}
+function validDetail(page: WikiPage | undefined, slug: string) {
+  return !!page?.id && page.slug === slug && !deletedPages.has(page.id) &&
+    (!page.knowledge_base_id || page.knowledge_base_id === props.knowledgeBaseId)
+}
 const graphLoading = ref(false)
 const graphReady = ref(false)
 const graphLegendOpen = ref(false)
@@ -1074,10 +1123,13 @@ const GRAPH_EGO_LIMIT = 500
 const GRAPH_EGO_DEFAULT_DEPTH = 1
 
 async function loadGlobalIssues() {
+  const seq = ++globalIssueSeq
   try {
     const res = await listWikiIssues(props.knowledgeBaseId, '', 'pending')
+    if (seq !== globalIssueSeq) return
     globalIssues.value = (res as any).data || res as any || []
   } catch (e) {
+    if (seq !== globalIssueSeq) return
     console.error('Failed to load global wiki issues:', e)
     globalIssues.value = []
   }
@@ -1085,25 +1137,30 @@ async function loadGlobalIssues() {
 
 watch(showGlobalIssuesDrawer, (val) => {
   if (val) void loadGlobalIssues()
+  else ++globalIssueSeq
 })
+
+function openRelatedPage(page: WikiPage) {
+  showDocuments.value = false
+  if (props.view === 'graph') void handleGraphSearchSelect(page.slug)
+  else void selectPage(page)
+}
 
 async function navigateToSlugAndFix(slug: string) {
   showGlobalIssuesDrawer.value = false
   if (props.view === 'graph') {
     handleGraphSearchSelect(slug)
   } else {
-    await navigateToSlug(slug)
-    showIssuesBox.value = true
+    await openPage(slug, undefined, true)
   }
 }
 
 async function handleGlobalIssueIgnore(issueId: string) {
+  const session = scope
   try {
     await updateWikiIssueStatus(props.knowledgeBaseId, issueId, 'ignored')
     // Refresh list
-    const res = await listWikiIssues(props.knowledgeBaseId, '', 'pending')
-    globalIssues.value = (res as any).data || res as any || []
-    loadStats()
+    if (session === scope) await loadGlobalIssues()
   } catch (e) {
     console.error('Failed to update issue status:', e)
   }
@@ -1643,14 +1700,6 @@ function closeImagePreview() {
   imagePreviewUrl.value = ''
 }
 
-watch(graphDrawerContent, async () => {
-  await nextTick()
-  if (drawerBodyRef.value) {
-    await hydrateProtectedFileImages(drawerBodyRef.value, kbFileAccess.value)
-    await renderWikiMermaid(drawerBodyRef.value)
-  }
-})
-
 function renderMarkdown(content: string): string {
   // Pre-process wiki links [[slug|name]] to custom HTML tags
   let preprocessed = content.replace(/\[\[([^\]]+)\]\]/g, (_, inner: string) => {
@@ -1664,13 +1713,33 @@ function renderMarkdown(content: string): string {
   return sanitizeMarkdownHTML(html)
 }
 
+let graphEpoch = 0
+let graphRequest = 0
+let graphSelection = 0
+let drawerRequest = 0
+let positionTimer: ReturnType<typeof setTimeout> | undefined
+let searchResetTimer: ReturnType<typeof setTimeout> | undefined
+const graphFailed = ref(false)
+
+function beginGraphRequest() {
+  const session = graphEpoch
+  const seq = ++graphRequest
+  graphFailed.value = false
+  clearTimeout(positionTimer)
+  return () => session === graphEpoch && seq === graphRequest && props.view === 'graph'
+}
+
+watch(graphDrawerVisible, visible => { if (!visible) ++drawerRequest }, { flush: 'sync' })
 async function openGraphDrawer(slug: string) {
+  const seq = ++drawerRequest
   try {
     const res = await getWikiPage(props.knowledgeBaseId, slug)
-    graphDrawerPage.value = (res as any).data || res as any
+    const page = ((res as any).data || res) as WikiPage
+    if (seq !== drawerRequest || props.view !== 'graph' || !validDetail(page, slug)) return
+    graphDrawerPage.value = page
     graphDrawerVisible.value = true
   } catch (e) {
-    console.error(`Failed to load page ${slug}:`, e)
+    if (seq === drawerRequest) MessagePlugin.error(t('common.operationFailed'))
   }
 }
 
@@ -2020,17 +2089,17 @@ watch(visibleTabs, (tabs) => {
 // loadPagesForType prevent double-fetching.
 const groupSentinelRef = ref<HTMLElement | null>(null)
 let groupSentinelObserver: IntersectionObserver | null = null
-watch([groupSentinelRef, sidebarViewMode], ([el]) => {
+watch([groupSentinelRef, sidebarViewMode, activeTab, () => props.view], ([el, mode, tab, view]) => {
   if (groupSentinelObserver) {
     groupSentinelObserver.disconnect()
     groupSentinelObserver = null
   }
-  if (!el) return
+  if (!el || view === 'graph') return
   groupSentinelObserver = new IntersectionObserver((entries) => {
     for (const entry of entries) {
       if (!entry.isIntersecting) continue
       const type = (entry.target as HTMLElement).dataset.type
-      if (!type) continue
+      if (!type || tab !== activeTab.value || type !== tab || mode !== sidebarViewMode.value || el !== groupSentinelRef.value) continue
       if (sidebarViewMode.value === 'list') loadFlatPagesForType(type)
       else loadPagesForType(type)
     }
@@ -2062,18 +2131,18 @@ function dispatchLoadMore(rowKey: string) {
   }
 }
 
-watch([activeTreeRows, treeListRef], () => {
+watch([activeTreeRows, treeListRef, activeTab, sidebarViewMode, () => props.view], ([, , tab, mode, view]) => {
   if (loadMoreObserver) {
     loadMoreObserver.disconnect()
     loadMoreObserver = null
   }
   const container = treeListRef.value
-  if (!container) return
+  if (!container || view === 'graph' || mode === 'list') return
   loadMoreObserver = new IntersectionObserver((entries) => {
     for (const entry of entries) {
       if (!entry.isIntersecting) continue
       const key = (entry.target as HTMLElement).dataset.loadmoreKey
-      if (key) dispatchLoadMore(key)
+      if (key && tab === activeTab.value && mode === sidebarViewMode.value && container === treeListRef.value) dispatchLoadMore(key)
     }
   }, { rootMargin: '200px' })
   container.querySelectorAll<HTMLElement>('[data-loadmore-key]')
@@ -2166,26 +2235,28 @@ const indexHasMore = computed(() => {
   return true
 })
 
-async function refreshReaderBody() {
-  await nextTick()
-  if (readerBodyRef.value) {
-    await hydrateProtectedFileImages(readerBodyRef.value, kbFileAccess.value)
-    await renderWikiMermaid(readerBodyRef.value)
-  }
+// Each mount owns its image and diagram work, even when two pages share HTML.
+function mountMarkdown(node: { value: HTMLElement | null }, html: { value: string }) {
+  watch([() => node.value, () => html.value, kbFileAccess, effectiveTheme], async ([root, content, access, theme], previous, onCleanup) => {
+    if (!root || !content) return
+    let current = true
+    onCleanup(() => { current = false })
+    await hydrateProtectedFileImages(root, access)
+    if (!current || node.value !== root || !root.isConnected) return
+    await renderWikiMermaid(root, theme !== previous[3])
+  }, { flush: 'post' })
 }
-
-watch(renderedContent, refreshReaderBody)
-
-// Index body may contain image markdown from an LLM-generated intro;
-// hydrate the same way as regular page content so protected URLs
-// resolve. Also re-applied after every loadMore append.
-watch(renderedIndexMarkdown, async () => {
-  await nextTick()
-  if (indexBodyRef.value) {
-    await hydrateProtectedFileImages(indexBodyRef.value, kbFileAccess.value)
-    await renderWikiMermaid(indexBodyRef.value)
-  }
-})
+const editingPage = ref(false)
+const notesOpen = ref(false)
+const sourceBodyRef = ref<HTMLElement | null>(null)
+watch([() => selectedPage.value?.id, () => props.view, () => editingPage.value], () => { notesOpen.value = false })
+const sourceNotes = computed(() => notesOpen.value ? (selectedPage.value?.contributions ?? []).map(note => ({
+  ...note, html: renderMarkdown(note.content),
+})) : [])
+mountMarkdown(sourceBodyRef, computed(() => sourceNotes.value.map(n => n.html).join('')))
+mountMarkdown(readerBodyRef, renderedContent)
+mountMarkdown(indexBodyRef, renderedIndexMarkdown)
+mountMarkdown(drawerBodyRef, graphDrawerContent)
 
 function handleContentClick(e: MouseEvent) {
   const target = e.target as HTMLElement
@@ -2245,7 +2316,8 @@ async function loadFlatPagesForType(type: string, reset = false): Promise<boolea
       sort_order: 'asc',
     })
     const body: any = (res as any).data || res
-    const batch: WikiPage[] = body?.pages || []
+    if (bucket !== pagesByType.value[type]) return false
+    const batch = ((body?.pages || []) as WikiPage[]).filter(page => !deletedPages.has(page.id))
     if (reset) {
       bucket.flatItems = batch
       bucket.flatNextPage = 2
@@ -2311,6 +2383,7 @@ async function loadCategoriesForType(type: string, opts: { reset?: boolean; pare
   try {
     const res = await listWikiFolders(props.knowledgeBaseId, parentId || '', tabPageTypes(type))
     const body: any = (res as any).data || res
+    if (bucket !== pagesByType.value[type]) return
     const folders: WikiFolderNode[] = Array.isArray(body?.folders) ? body.folders : []
     const incoming = folders
       .map(folder => ({
@@ -2697,7 +2770,8 @@ async function loadPagesForType(
       category_depth: categoryPath.length,
     })
     const body: any = (res as any).data || res
-    const batch: WikiPage[] = body?.pages || []
+    if (bucket !== pagesByType.value[type]) return
+    const batch = ((body?.pages || []) as WikiPage[]).filter(page => !deletedPages.has(page.id))
     const reportedTotal = Number(body?.total) || 0
 
     if (!scopedToCategory) {
@@ -2780,6 +2854,8 @@ function stripLegacyIndexDirectory(intro: string): string {
 }
 
 async function loadIndex() {
+  const seq = ++indexSeq
+  indexLoading.value = true
   indexFailed.value = false
   try {
     // We only need intro on the initial probe — the directory groups
@@ -2788,6 +2864,7 @@ async function loadIndex() {
     // on the backend instead of scanning every directory group, and
     // the frontend discards the resulting empty group unconditionally.
     const idxRes = await getWikiIndex(props.knowledgeBaseId, { types: ['__intro_only__'], limit: 1 })
+    if (seq !== indexSeq) return
     const body: any = (idxRes as any).data || (idxRes as any)
     const intro: string = body?.intro || ''
     const cleanIntro = stripLegacyIndexDirectory(intro)
@@ -2796,9 +2873,11 @@ async function loadIndex() {
     indexSections.value = {}
     indexSectionIdx.value = 0
   } catch (e) {
+    if (seq !== indexSeq) return
     indexFailed.value = true
-    indexAvailable.value = false
     console.error('Failed to load wiki index:', e)
+  } finally {
+    if (seq === indexSeq) indexLoading.value = false
   }
 }
 
@@ -2806,19 +2885,14 @@ async function loadIndex() {
 // overview. Re-uses the intro already fetched during loadPages(); only
 // re-fetches on first ever open or if a prior attempt failed.
 async function openIndexView() {
+  ++navigation
+  navHistory.value = []
+  navFromSystemView.value = ''
   selectedPage.value = null
+  pageIssues.value = []
+  showIssuesBox.value = false
   activeSystemView.value = 'index'
-  if (!indexAvailable.value) {
-    indexLoading.value = true
-    try {
-      await loadIndex()
-    } finally {
-      indexLoading.value = false
-    }
-  }
-  // Observer is mounted/unmounted from a watch on activeSystemView
-  // + indexSentinelRef below, so nothing else to do here — entering
-  // the view is a render-time concern.
+  if (!indexAvailable.value && !indexLoading.value) await loadIndex()
 }
 
 function appendIndexDirectoryLines(items: WikiIndexEntryDTO[]): string {
@@ -2868,6 +2942,7 @@ async function loadMoreIndexSection() {
   if (indexLoading.value) return
   if (indexSectionIdx.value >= INDEX_SECTION_ORDER.length) return
 
+  const seq = ++indexSeq
   const type = INDEX_SECTION_ORDER[indexSectionIdx.value]
   const state = indexSections.value[type] || { loaded: false, cursor: '', total: 0 }
   const isFirstChunkOfSection = !state.loaded
@@ -2880,6 +2955,7 @@ async function loadMoreIndexSection() {
       cursor: isFirstChunkOfSection ? undefined : state.cursor || undefined,
     })
     const body: any = (res as any).data || (res as any)
+    if (seq !== indexSeq) return
     const group = (body?.groups || []).find((g: WikiIndexGroup) => g.type === type)
 
     const items: WikiIndexEntryDTO[] = group?.items || []
@@ -2912,10 +2988,11 @@ async function loadMoreIndexSection() {
       indexSectionIdx.value += 1
     }
   } catch (e) {
+    if (seq !== indexSeq) return
     indexFailed.value = true
     console.error(`Failed to load more index entries for ${INDEX_SECTION_ORDER[indexSectionIdx.value]}:`, e)
   } finally {
-    indexLoading.value = false
+    if (seq === indexSeq) indexLoading.value = false
   }
 
   // IntersectionObserver does NOT re-fire while the target stays
@@ -2930,7 +3007,7 @@ async function loadMoreIndexSection() {
   // out when either hasMore turns off or the sentinel is pushed
   // below the fold by the accumulated entries.
   await nextTick()
-  if (!indexFailed.value && indexHasMore.value && sentinelInView()) {
+  if (seq === indexSeq && activeSystemView.value === 'index' && !indexFailed.value && indexHasMore.value && sentinelInView()) {
     loadMoreIndexSection()
   }
 }
@@ -2981,19 +3058,26 @@ onUnmounted(() => {
 // Load the first page and categories per type in parallel across types, limiting
 // startup work on large wikis to the first batch of each type.
 async function loadPages() {
+  const seq = ++directorySeq
+  const visit = navigation
+  const initial = initialSidebarLoad
+  if (initial && !selectedPage.value && !route.query.slug) activeSystemView.value = 'index'
   loading.value = true
   try {
-    searchResults.value = null
+    if (searchQuery.value.trim()) void doSearch()
     for (const tab of CONTENT_TABS) ensureBucket(tab)
     await loadIndex()
+    if (seq !== directorySeq) return
     await Promise.all(CONTENT_TABS.map(async tab => {
-      await loadPagesForType(tab, { reset: true })
+      await loadPagesForType(tab, { reset: true, preserveDirectoryState: !initial })
+      if (seq !== directorySeq) return
       await loadCategoriesForType(tab, { reset: true })
     }))
 
     // Default to the knowledge tab (first in CONTENT_TABS) once every
     // bucket has had a chance to load. On later reloads (e.g. after
     // indexing finishes) keep the user's current tab when still valid.
+    if (seq !== directorySeq) return
     if (initialSidebarLoad) {
       activeTab.value = preferredDefaultTab(visibleTabs.value)
       initialSidebarLoad = false
@@ -3010,7 +3094,7 @@ async function loadPages() {
     // Auto-select based on query string or default to the index
     // overview. The index is the natural landing view — it shows
     // intro + a paginated directory of every page type.
-    if (!selectedPage.value && activeSystemView.value === '') {
+    if (props.view !== 'graph' && initial && seq === directorySeq && visit === navigation && !selectedPage.value && activeSystemView.value === '') {
       if (route.query.slug && typeof route.query.slug === 'string') {
         navigateToSlug(route.query.slug)
       } else if (indexAvailable.value) {
@@ -3018,15 +3102,17 @@ async function loadPages() {
       }
     }
   } finally {
-    loading.value = false
+    if (seq === directorySeq) loading.value = false
   }
 }
 
 let statsTimer: ReturnType<typeof setInterval> | null = null
 
 async function loadStats() {
+  const seq = ++statsSeq
   try {
     const res = await getWikiStats(props.knowledgeBaseId)
+    if (seq !== statsSeq) return
     stats.value = (res as any).data || res as any
 
     // Notify parent so it can reflect wiki status (e.g. indexing badge in the breadcrumb)
@@ -3062,15 +3148,10 @@ async function loadStats() {
 
 // --- Manual page editing / version management ---------------------------
 
-const editingPage = ref(false)
 
 // The reader body is `v-if="!editingPage"`, so saving or cancelling an edit
 // mounts a fresh element whose protected images and diagrams are pending again;
 // renderedContent may not change (cancel), so refresh the body when editing ends.
-watch(editingPage, (editing) => {
-  if (!editing) refreshReaderBody()
-})
-
 const savingPage = ref(false)
 const editForm = ref({ title: '', summary: '', content: '' })
 // Version the user started editing from — the optimistic-lock guard sent
@@ -3087,14 +3168,17 @@ const createPageSlugTouched = ref(false)
 
 // Navigating to another page (or view) silently drops an in-progress edit;
 // the editor is inline, so a route-level guard would be overkill here.
-watch(() => selectedPage.value?.slug, () => {
-  editingPage.value = false
-  editConflictVersion.value = null
-})
+let draftEpoch = 0
+watch([() => selectedPage.value?.id, () => selectedPage.value?.slug, () => props.canEdit], () => {
+  cancelEditPage()
+  showRevisionDrawer.value = false
+}, { flush: 'sync' })
 
 function startEditPage() {
   if (!props.canEdit) return
   if (!selectedPage.value) return
+  ++draftEpoch
+  savingPage.value = false
   editForm.value = {
     title: selectedPage.value.title,
     summary: selectedPage.value.summary || '',
@@ -3106,76 +3190,88 @@ function startEditPage() {
 }
 
 function cancelEditPage() {
+  ++draftEpoch
   editingPage.value = false
+  savingPage.value = false
   editConflictVersion.value = null
 }
 
-async function savePageEdit(versionOverride?: number) {
-  if (!props.canEdit) return
-  if (!selectedPage.value) return
-  const slug = selectedPage.value.slug
+function savePageEdit() { return submitDraft('save') }
+function overwriteSavePage() { return submitDraft('overwrite') }
+function reloadLatestIntoEditor() { return submitDraft('reload') }
+
+async function submitDraft(mode: 'save' | 'overwrite' | 'reload') {
+  const page = selectedPage.value
+  if (!props.canEdit || !page || !editingPage.value || savingPage.value) return
+  const epoch = draftEpoch
+  const draft = editForm.value
+  const kb = props.knowledgeBaseId
+  const current = () => epoch === draftEpoch && editForm.value === draft && currentPage(page) &&
+    kb === props.knowledgeBaseId && props.canEdit && editingPage.value
   savingPage.value = true
   try {
-    const res = await updateWikiPage(props.knowledgeBaseId, slug, {
-      title: editForm.value.title,
-      summary: editForm.value.summary,
-      content: editForm.value.content,
-      version: versionOverride ?? editBaseVersion.value,
-    })
+    let version = editBaseVersion.value
+    if (mode !== 'save') {
+      const res = await getWikiPage(kb, page.slug)
+      const latest = ((res as any).data || res) as WikiPage
+      if (!current() || !validDetail(latest, page.slug) || latest.id !== page.id) return
+      if (mode === 'reload') {
+        ++refreshSeq
+        selectedPage.value = latest
+        startEditPage()
+        return
+      }
+      version = latest.version
+    }
+    const res = await updateWikiPage(kb, page.slug, { ...draft, version })
+    if (!current()) return
     const updated = ((res as any).data || res) as WikiPage
-    // Updates omit the display-only titles; retain the current detail map.
-    selectedPage.value = { ...selectedPage.value, ...updated }
-    editingPage.value = false
-    editConflictVersion.value = null
-    updateSidebarPageTitle(slug, updated.title)
+    if (updated.id && updated.id !== page.id) return
+    ++refreshSeq
+    selectedPage.value = { ...selectedPage.value!, ...updated }
+    cancelEditPage()
+    updateSidebarPageTitle(page.slug, updated.title)
     MessagePlugin.success(t('knowledgeEditor.wikiBrowser.editSaveSuccess'))
   } catch (e: any) {
-    // The request interceptor rejects with a flattened { status, message,
-    // ...body } object, so the conflict payload sits on `e` directly.
-    if (e?.status === 409) {
-      editConflictVersion.value = e?.current_version ?? 0
+    if (!current()) return
+    if ((e?.status ?? e?.response?.status) === 409) {
+      editConflictVersion.value = e?.current_version ?? e?.response?.data?.current_version ?? 0
     } else {
       MessagePlugin.error(e?.message || t('knowledgeEditor.wikiBrowser.editSaveFailed'))
     }
   } finally {
-    savingPage.value = false
+    if (current()) savingPage.value = false
   }
-}
-
-// overwriteSavePage resolves an edit conflict by re-saving on top of the
-// server's current version (last write wins, but the loser's version stays
-// in the revision history, so nothing is destroyed).
-async function overwriteSavePage() {
-  if (!selectedPage.value) return
-  try {
-    const res = await getWikiPage(props.knowledgeBaseId, selectedPage.value.slug)
-    const latest = ((res as any).data || res) as WikiPage
-    await savePageEdit(latest.version)
-  } catch (e) {
-    console.error('Failed to fetch latest version for overwrite save:', e)
-    MessagePlugin.error(t('knowledgeEditor.wikiBrowser.editSaveFailed'))
-  }
-}
-
-// reloadLatestIntoEditor resolves an edit conflict by discarding the local
-// draft and re-opening the editor on the server's current content.
-async function reloadLatestIntoEditor() {
-  await refreshSelectedPage()
-  startEditPage()
 }
 
 async function confirmDeletePage() {
-  if (!props.canDelete) return
-  if (!selectedPage.value) return
-  const slug = selectedPage.value.slug
+  const page = selectedPage.value
+  if (!props.canDelete || !page) return
+  const session = scope
+  const visit = navigation
   try {
-    await deleteWikiPage(props.knowledgeBaseId, slug)
+    await deleteWikiPage(props.knowledgeBaseId, page.slug)
+    if (session !== scope) return
+    deletedPages.add(page.id)
+    const keep = (item: WikiPage) => item.id !== page.id
+    navHistory.value = navHistory.value.filter(keep)
+    pages.value = pages.value.filter(keep)
+    if (searchResults.value) searchResults.value = searchResults.value.filter(keep)
+    for (const bucket of Object.values(pagesByType.value)) {
+      bucket.items = bucket.items.filter(keep)
+      bucket.flatItems = bucket.flatItems.filter(keep)
+    }
+    if (graphDrawerPage.value?.id === page.id) graphDrawerVisible.value = false
+    if (currentPage(page)) {
+      selectedPage.value = null
+      pageIssues.value = []
+      showIssuesBox.value = false
+      if (visit === navigation) activeSystemView.value = 'index'
+    }
     MessagePlugin.success(t('knowledgeEditor.wikiBrowser.deletePageSuccess'))
-    selectedPage.value = null
-    editingPage.value = false
-    loadPages()
+    void loadPages()
   } catch (e: any) {
-    MessagePlugin.error(e?.message || t('knowledgeEditor.wikiBrowser.deletePageFailed'))
+    if (session === scope) MessagePlugin.error(e?.message || t('knowledgeEditor.wikiBrowser.deletePageFailed'))
   }
 }
 
@@ -3185,6 +3281,8 @@ function openRevisionDrawer() {
 }
 
 function onPageReverted(page: WikiPage) {
+  if (!currentPage(page) || !props.canEdit) return
+  ++refreshSeq
   selectedPage.value = page
   editingPage.value = false
   updateSidebarPageTitle(page.slug, page.title)
@@ -3246,8 +3344,9 @@ async function submitCreatePage() {
 // updateSidebarPageTitle patches the already-loaded sidebar entries in place
 // after a rename so the tree reflects the edit without a full reload.
 function updateSidebarPageTitle(slug: string, title: string) {
-  for (const p of pages.value) {
+  for (const p of [...pages.value, ...(searchResults.value ?? []), ...navHistory.value]) {
     if (p.slug === slug) p.title = title
+    if (p.in_link_titles && Object.prototype.hasOwnProperty.call(p.in_link_titles, slug)) p.in_link_titles[slug] = title
   }
   for (const bucket of Object.values(pagesByType.value)) {
     for (const p of bucket.items) {
@@ -3291,24 +3390,22 @@ function editSourceIcon(source?: string): string {
 
 // Refresh the currently selected page's content without touching navigation history
 async function refreshSelectedPage() {
-  if (!selectedPage.value) return
-  const slug = selectedPage.value.slug
+  const page = selectedPage.value
+  if (!page) return
+  const seq = ++refreshSeq
+  const visit = navigation
   try {
-    const res = await getWikiPage(props.knowledgeBaseId, slug)
-    selectedPage.value = (res as any).data || res as any
-    await loadPageIssues(slug)
+    const res = await getWikiPage(props.knowledgeBaseId, page.slug)
+    const detail = ((res as any).data || res) as WikiPage
+    if (seq !== refreshSeq || visit !== navigation || !currentPage(page)) return
+    if (!validDetail(detail, page.slug) || detail.id !== page.id) return
+    selectedPage.value = detail
+    await loadPageIssues(page.slug)
   } catch (e) {
-    console.error(`Failed to refresh wiki page ${slug}:`, e)
+    if (seq === refreshSeq && visit === navigation) console.error('Failed to refresh wiki page:', e)
   }
 }
 
-// graphFilterTypesToArray returns the active allow-list as an array, or
-// `undefined` when every known type is selected (in which case we want
-// the backend to rank over the full page population, not a subset).
-// Callers must check for "no types selected at all" separately and avoid
-// the fetch — passing an empty string list to the backend is ambiguous
-// there (empty == no filter == return everything, the opposite of what
-// the user meant).
 function graphFilterTypesToArray(): string[] | undefined {
   const all = ['summary', 'entity', 'concept', 'synthesis', 'comparison', 'index']
   if (all.every(t => graphFilterTypes.value.has(t))) {
@@ -3322,6 +3419,8 @@ function graphFilterSelectsNothing(): boolean {
 }
 
 async function loadGraph() {
+  if (props.view !== 'graph') return
+  const current = beginGraphRequest()
   graphLoading.value = true
   graphReady.value = false
   graphMode.value = 'overview'
@@ -3331,8 +3430,9 @@ async function loadGraph() {
     // hitting the backend.
     graphData.value = { nodes: [], edges: [], meta: { mode: 'overview', total: 0, returned: 0, truncated: false } }
     await nextTick()
+    if (!current()) return
     renderGraph()
-    graphLoading.value = false
+    if (current()) graphLoading.value = false
     return
   }
   try {
@@ -3341,6 +3441,7 @@ async function loadGraph() {
       limit: GRAPH_OVERVIEW_LIMIT,
       types: graphFilterTypesToArray(),
     })
+    if (!current()) return
     graphData.value = (res as any).data || res as any
     // Seed the search dropdown's empty-state with this overview snapshot
     // so opening the select without typing shows the top-500 by link_count
@@ -3353,17 +3454,24 @@ async function loadGraph() {
     // dive should start fresh rather than inherit an orphan generation map.
     resetBloomGenerations(graphData.value?.nodes)
     await nextTick()
+    if (!current()) return
     renderGraph()
     if (route.query.slug && typeof route.query.slug === 'string') {
       graphSelectedSlug.value = null // reset first to ensure watch triggers
-      setTimeout(() => {
-        handleGraphSearchSelect(route.query.slug as string)
+      const slug = route.query.slug
+      const selected = graphSelection
+      positionTimer = setTimeout(() => {
+        if (current() && selected === graphSelection && route.query.slug === slug) void handleGraphSearchSelect(slug)
       }, 300)
     }
   } catch (e) {
+    if (!current()) return
+    graphFailed.value = true
+    graphData.value = null
+    disposeCanvas()
     console.error('Failed to load graph:', e)
   } finally {
-    graphLoading.value = false
+    if (current()) graphLoading.value = false
   }
 }
 
@@ -3375,6 +3483,8 @@ async function loadGraph() {
 async function loadEgoGraph(slug: string, depth = GRAPH_EGO_DEFAULT_DEPTH) {
   if (!slug) return
   showUnlinkedNodes.value = true
+  if (props.view !== 'graph') return
+  const current = beginGraphRequest()
   graphLoading.value = true
   graphReady.value = false
   if (graphFilterSelectsNothing()) {
@@ -3383,8 +3493,9 @@ async function loadEgoGraph(slug: string, depth = GRAPH_EGO_DEFAULT_DEPTH) {
     graphCenter.value = slug
     resetBloomGenerations(graphData.value.nodes)
     await nextTick()
+    if (!current()) return
     renderGraph()
-    graphLoading.value = false
+    if (current()) graphLoading.value = false
     return
   }
   try {
@@ -3395,6 +3506,7 @@ async function loadEgoGraph(slug: string, depth = GRAPH_EGO_DEFAULT_DEPTH) {
       limit: GRAPH_EGO_LIMIT,
       types: graphFilterTypesToArray(),
     })
+    if (!current()) return
     graphData.value = (res as any).data || res as any
     graphMode.value = 'ego'
     graphCenter.value = slug
@@ -3406,14 +3518,18 @@ async function loadEgoGraph(slug: string, depth = GRAPH_EGO_DEFAULT_DEPTH) {
     graphSelectedSlug.value = slug
     graphHighlightSlug.value = null
     await nextTick()
+    if (!current()) return
     renderGraph()
   } catch (e) {
+    if (!current()) return
+    graphFailed.value = true
     console.error(`Failed to load ego graph for ${slug}:`, e)
     // Keep showing the previous graph; the caller still opens the page.
     await nextTick()
+    if (!current()) return
     renderGraph()
   } finally {
-    graphLoading.value = false
+    if (current()) graphLoading.value = false
   }
 }
 
@@ -3458,6 +3574,8 @@ async function loadBloomNeighbors(anchorSlug: string, depth = GRAPH_EGO_DEFAULT_
     await loadEgoGraph(anchorSlug, depth)
     return
   }
+  if (props.view !== 'graph') return
+  const current = beginGraphRequest()
   graphLoading.value = true
   try {
     const res = await getWikiGraph(props.knowledgeBaseId, {
@@ -3467,6 +3585,7 @@ async function loadBloomNeighbors(anchorSlug: string, depth = GRAPH_EGO_DEFAULT_
       limit: GRAPH_EGO_LIMIT,
       types: graphFilterTypesToArray(),
     })
+    if (!current()) return
     const incoming = (res as any).data || res as any
     if (!incoming || !Array.isArray(incoming.nodes)) return
 
@@ -3485,11 +3604,14 @@ async function loadBloomNeighbors(anchorSlug: string, depth = GRAPH_EGO_DEFAULT_
 
     graphData.value = merged
     await nextTick()
+    if (!current()) return
     renderGraph({ preserveLayout: true })
   } catch (e) {
+    if (!current()) return
+    graphFailed.value = true
     console.error(`Failed to bloom neighbors for ${anchorSlug}:`, e)
   } finally {
-    graphLoading.value = false
+    if (current()) graphLoading.value = false
   }
 }
 
@@ -3638,6 +3760,8 @@ async function growFrontier() {
   }
   if (frontier.length === 0) return
 
+  if (props.view !== 'graph') return
+  const current = beginGraphRequest()
   graphLoading.value = true
   try {
     // Concurrency-limited fan-out. We collect responses in order of
@@ -3647,7 +3771,7 @@ async function growFrontier() {
     const responses: WikiGraphData[] = []
     let cursor = 0
     async function worker() {
-      while (cursor < frontier.length) {
+      while (current() && cursor < frontier.length) {
         const idx = cursor++
         const slug = frontier[idx]
         try {
@@ -3658,6 +3782,7 @@ async function growFrontier() {
             limit: GRAPH_EGO_LIMIT,
             types: graphFilterTypesToArray(),
           })
+          if (!current()) return
           const data = (res as any).data || res as any
           if (data?.nodes) responses.push(data)
         } catch (e) {
@@ -3670,7 +3795,7 @@ async function growFrontier() {
     for (let i = 0; i < workerCount; i++) workers.push(worker())
     await Promise.all(workers)
 
-    if (responses.length === 0) return
+    if (!current() || responses.length === 0) return
 
     // All new arrivals belong to a single bloom generation — the user
     // performed one logical action, so LRU should evict them together.
@@ -3691,82 +3816,73 @@ async function growFrontier() {
     // Place each new node near an existing neighbor, retaining the old layout.
     renderGraph({ preserveLayout: true })
   } finally {
-    graphLoading.value = false
+    if (current()) graphLoading.value = false
   }
 }
 
 async function loadPageIssues(slug: string) {
+  const page = selectedPage.value
+  if (!page || page.slug !== slug) return
+  const seq = ++issueSeq
+  const visit = navigation
+  const current = () => seq === issueSeq && visit === navigation && currentPage(page)
   try {
     const res = await listWikiIssues(props.knowledgeBaseId, slug, 'pending')
-    pageIssues.value = (res as any).data || res as any || []
-    showIssuesBox.value = false
+    if (current()) pageIssues.value = (res as any).data || res || []
   } catch (e) {
+    if (!current()) return
     console.error('Failed to load wiki issues:', e)
     pageIssues.value = []
-    showIssuesBox.value = false
   }
 }
 
-async function selectPage(page: WikiPage) {
-  try {
-    if (selectedPage.value && selectedPage.value.id !== page.id) {
-      navHistory.value.push(selectedPage.value)
-    } else if (!selectedPage.value && activeSystemView.value) {
-      // Jumping out of a system view (Index / Log) onto a page.
-      // navHistory only holds WikiPages, so we stash the origin
-      // system view separately; goBack restores it when the history
-      // stack is empty.
-      navFromSystemView.value = activeSystemView.value
-    }
-    activeSystemView.value = ''
-    const res = await getWikiPage(props.knowledgeBaseId, page.slug)
-    selectedPage.value = (res as any).data || res as any
-    await loadPageIssues(page.slug)
-  } catch (e) {
-    console.error('Failed to load wiki page:', e)
-  }
+function selectPage(page: WikiPage) {
+  return openPage(page.slug, page.id)
+}
+function navigateToSlug(slug: string) {
+  return openPage(slug)
 }
 
-async function navigateToSlug(slug: string) {
+async function openPage(slug: string, expectedId?: string, showIssues = false) {
+  const visit = ++navigation
+  const kb = props.knowledgeBaseId
   try {
-    if (selectedPage.value && selectedPage.value.slug !== slug) {
-      navHistory.value.push(selectedPage.value)
-    } else if (!selectedPage.value && activeSystemView.value) {
-      // Clicking a [[slug]] from inside Index / Log — same rationale
-      // as selectPage above: record the system-view origin so the
-      // reader's back arrow can return to it.
-      navFromSystemView.value = activeSystemView.value
-    }
+    const res = await getWikiPage(kb, slug)
+    const page = ((res as any).data || res) as WikiPage
+    if (visit !== navigation || kb !== props.knowledgeBaseId || !validDetail(page, slug)) return
+    if (expectedId && expectedId !== page.id) return
+    if (selectedPage.value && !currentPage(page)) navHistory.value.push(selectedPage.value)
+    else if (!selectedPage.value && activeSystemView.value) navFromSystemView.value = activeSystemView.value
     activeSystemView.value = ''
-    const res = await getWikiPage(props.knowledgeBaseId, slug)
-    selectedPage.value = (res as any).data || res as any
+    selectedPage.value = page
+    pageIssues.value = []
+    showIssuesBox.value = showIssues
     await loadPageIssues(slug)
   } catch (e) {
-    console.error(`Failed to navigate to ${slug}:`, e)
+    if (visit !== navigation) return
+    console.error('Failed to load wiki page:', e)
+    MessagePlugin.error(t('common.operationFailed'))
   }
 }
 
 function goBack() {
+  ++navigation
   const prev = navHistory.value.pop()
   if (prev) {
     selectedPage.value = prev
-    loadPageIssues(prev.slug)
-    return
-  }
-  // History stack is empty but we remember the page was opened from
-  // a system view — restore that instead of leaving the reader empty.
-  if (navFromSystemView.value) {
-    const view = navFromSystemView.value
-    navFromSystemView.value = ''
-    selectedPage.value = null
-    if (view === 'index') openIndexView()
+    pageIssues.value = []
+    showIssuesBox.value = false
+    void loadPageIssues(prev.slug)
+  } else if (navFromSystemView.value === 'index') {
+    void openIndexView()
   }
 }
 
 async function handleIssueIgnore(issueId: string) {
+  const visit = navigation
   try {
     await updateWikiIssueStatus(props.knowledgeBaseId, issueId, 'ignored')
-    if (selectedPage.value) {
+    if (visit === navigation && selectedPage.value) {
       await loadPageIssues(selectedPage.value.slug)
     }
   } catch (e) {
@@ -3776,23 +3892,29 @@ async function handleIssueIgnore(issueId: string) {
 
 
 async function doSearch() {
-  if (!searchQuery.value.trim()) {
+  if (searchTimer) clearTimeout(searchTimer)
+  const seq = ++searchSeq
+  const query = searchQuery.value.trim()
+  searching.value = !!query
+  if (!query) {
     searchResults.value = null
     return
   }
-  loading.value = true
   try {
-    const res = await searchWikiPages(props.knowledgeBaseId, searchQuery.value)
+    const res = await searchWikiPages(props.knowledgeBaseId, query)
+    if (seq !== searchSeq) return
     const hits: WikiPage[] = (res as any).data?.pages || (res as any).pages || []
-    searchResults.value = hits
-    // Also seed `pages.value` with hits so slugDisplayName / navigation
-    // heuristics keep resolving titles correctly without re-fetching.
+    searchResults.value = hits.filter(p => !deletedPages.has(p.id))
     const seen = new Set(pages.value.map(p => p.id))
-    for (const p of hits) {
-      if (!seen.has(p.id)) pages.value.push(p)
-    }
-  } catch (e) { console.error('Wiki search failed:', e) }
-  finally { loading.value = false }
+    for (const p of searchResults.value) if (!seen.has(p.id)) pages.value.push(p)
+  } catch (e) {
+    if (seq !== searchSeq) return
+    console.error('Wiki search failed:', e)
+    searchResults.value = []
+    MessagePlugin.error(t('common.operationFailed'))
+  } finally {
+    if (seq === searchSeq) searching.value = false
+  }
 }
 
 function toggleArrows() {
@@ -3916,14 +4038,12 @@ interface RenderGraphOpts {
   preserveLayout?: boolean
 }
 
-function renderGraph(opts: RenderGraphOpts = {}) {
-  const container = graphRef.value
-  const data = graphData.value
-  if (!container) return
+const canvasCleanups: Array<() => void> = []
+function disposeCanvas() {
+  for (const cleanup of canvasCleanups.splice(0)) cleanup()
+  graphSvg?.remove()
   if (graphAnimFrame) { cancelAnimationFrame(graphAnimFrame); graphAnimFrame = 0 }
   if (graphHoverLeaveTimer) { clearTimeout(graphHoverLeaveTimer); graphHoverLeaveTimer = null }
-  const previousViewport = opts.preserveLayout && graphPanZoomRef
-    ? { scale: graphPanZoomRef.getScale(), ...graphPanZoomRef.getTranslate() } : undefined
   disposeGraphPanZoom()
   refreshGraphLabels = () => {}
   graphPanZoomRef = null
@@ -3942,12 +4062,24 @@ function renderGraph(opts: RenderGraphOpts = {}) {
   // The old SVG elements are about to be discarded; never trust their cached
   // highlight state when the rebuilt graph is first painted.
   graphHighlightState = null
+  disposeGraphPanZoom = () => {}
+  graphNodeElsRef = []
+  graphEdgeElsRef = []
+  graphNodes = []
+  graphImportantSlugs.clear()
+  graphAdjacencyRef.clear()
+}
+
+function renderGraph(opts: RenderGraphOpts = {}) {
+  const container = graphRef.value
+  const data = graphData.value
+  if (!container) return
+  const previousViewport = opts.preserveLayout && graphPanZoomRef
+    ? { scale: graphPanZoomRef.getScale(), ...graphPanZoomRef.getTranslate() } : undefined
+  const previousNodes = graphNodes
+  disposeCanvas()
   if (!data || !data.nodes?.length) {
     container.innerHTML = ''
-    graphNodes = []
-    graphNodeElsRef = []
-    graphEdgeElsRef = []
-    graphAdjacencyRef = new Map()
     if (graphMode.value === 'overview') {
       graphDetailClusters.value = []
       graphDetailPlacements.value = new Map()
@@ -3966,7 +4098,7 @@ function renderGraph(opts: RenderGraphOpts = {}) {
   // an incremental bloom.
   const priorCoords = new Map<string, { x: number; y: number; pinned: boolean }>()
   if (opts.preserveLayout) {
-    for (const n of graphNodes) {
+    for (const n of previousNodes) {
       priorCoords.set(n.slug, { x: n.x, y: n.y, pinned: n.pinned })
     }
   }
@@ -4509,7 +4641,11 @@ function renderGraph(opts: RenderGraphOpts = {}) {
     })
 
     // Drag support
-    setupDrag(g, n, nodeMap, edgeEls, nodeRadius)
+    const releaseDrag = setupDrag(g, n, nodeMap, edgeEls, nodeRadius)
+    canvasCleanups.push(() => {
+      if (pendingSingleClick) clearTimeout(pendingSingleClick)
+      releaseDrag()
+    })
 
     nodeG.appendChild(g)
     nodeEls.push({ g, circle, text, activeRing, node: n })
@@ -4700,9 +4836,15 @@ function setupDrag(
   }
 
   g.addEventListener('mousedown', onStart)
-  g.addEventListener('click', e => {
+  const suppressClick = (e: MouseEvent) => {
     if (moved) { e.preventDefault(); e.stopImmediatePropagation(); moved = false }
-  }, true)
+  }
+  g.addEventListener('click', suppressClick, true)
+  return () => {
+    if (dragging) onEnd()
+    g.removeEventListener('mousedown', onStart)
+    g.removeEventListener('click', suppressClick, true)
+  }
 }
 
 // ─── Pan & Zoom ───
@@ -5122,8 +5264,9 @@ const graphSearchDefaultOptions = ref<{ label: string; value: string }[]>([])
 // open (before the user types) renders the snapshot immediately. Using a
 // computed keeps graphSearchOptions.value representing "current keyword
 // results" without having to remember which list is active.
+const graphQuery = ref('')
 const graphSearchEffectiveOptions = computed(() => {
-  return graphSearchOptions.value.length > 0
+  return graphQuery.value
     ? graphSearchOptions.value
     : graphSearchDefaultOptions.value
 })
@@ -5135,6 +5278,8 @@ function setGraphSearchDefaultFromNodes(nodes: { slug: string; title: string }[]
 
 async function handleGraphRemoteSearch(keyword: string) {
   const q = (keyword || '').trim()
+  graphQuery.value = q
+  const seq = ++graphSearchSeq
   if (graphSearchDebounce) {
     clearTimeout(graphSearchDebounce)
     graphSearchDebounce = null
@@ -5147,10 +5292,7 @@ async function handleGraphRemoteSearch(keyword: string) {
     return
   }
   graphSearchLoading.value = true
-  // Snapshot a monotonic sequence number so stale responses (user kept
-  // typing while an earlier request was still in flight) don't overwrite
-  // newer results with older ones.
-  const seq = ++graphSearchSeq
+  graphSearchOptions.value = []
   graphSearchDebounce = setTimeout(async () => {
     try {
       const res = await searchWikiPages(props.knowledgeBaseId, q, 20)
@@ -5182,7 +5324,16 @@ let graphAdjacencyRef = new Map<string, Set<string>>()
 // navigable link can actually reach its destination regardless of where
 // the target sits in the link_count ranking.
 async function handleGraphSearchSelect(value: string) {
-  if (!value) return
+  if (!value || props.view !== 'graph') return
+  const selected = ++graphSelection
+  ++drawerRequest
+  clearTimeout(positionTimer)
+  clearTimeout(searchResetTimer)
+  const resetSelection = () => {
+    searchResetTimer = setTimeout(() => {
+      if (selected === graphSelection) graphSearchValue.value = ''
+    }, 300)
+  }
   // A search result must remain reachable even when its shelf was collapsed.
   const revealUnlinked = !showUnlinkedNodes.value && graphUnlinkedSlugs.value.has(value)
   if (revealUnlinked) showUnlinkedNodes.value = true
@@ -5209,6 +5360,7 @@ async function handleGraphSearchSelect(value: string) {
     // Target is outside the current subgraph — pivot to an ego view.
     // loadEgoGraph repopulates graphNodes as a side effect.
     await loadEgoGraph(value)
+    if (selected !== graphSelection) return
     node = graphNodes.find(n => n.slug === value)
     if (!node) {
       // The slug truly does not exist in the KB (e.g. stale URL, deleted
@@ -5216,7 +5368,7 @@ async function handleGraphSearchSelect(value: string) {
       // console; still open the drawer so the user sees the not-found
       // page body rather than a silent no-op.
       openGraphDrawer(value)
-      setTimeout(() => { graphSearchValue.value = '' }, 300)
+      resetSelection()
       return
     }
   }
@@ -5250,7 +5402,7 @@ async function handleGraphSearchSelect(value: string) {
   openGraphDrawer(value)
 
   // Clear search input after selection to be ready for next search
-  setTimeout(() => { graphSearchValue.value = '' }, 300)
+  resetSelection()
 }
 
 async function handleGraphSearchEnter(context: { inputValue: string }) {
@@ -5272,7 +5424,10 @@ async function handleGraphSearchEnter(context: { inputValue: string }) {
   // network still pending). Run a one-shot search so Enter still navigates
   // somewhere useful rather than silently doing nothing.
   try {
+    const seq = graphSearchSeq
+    const selected = graphSelection
     const res = await searchWikiPages(props.knowledgeBaseId, value, 1)
+    if (selected !== graphSelection || seq !== graphSearchSeq) return
     const pages: WikiPage[] = (res as any)?.data?.pages || (res as any)?.pages || []
     if (pages.length > 0) {
       handleGraphSearchSelect(pages[0].slug)
@@ -5288,29 +5443,96 @@ async function handleGraphSearchEnter(context: { inputValue: string }) {
 // anything — the buckets still hold whatever the user scrolled in before
 // they started searching.
 let searchTimer: ReturnType<typeof setTimeout> | null = null
-watch(searchQuery, (val) => {
+watch(searchQuery, value => {
+  ++searchSeq
   if (searchTimer) clearTimeout(searchTimer)
-  searchTimer = setTimeout(() => {
-    if (!val || !val.trim()) {
-      searchResults.value = null
-    } else {
-      doSearch()
-    }
-  }, 300)
-})
+  searching.value = !!value.trim()
+  searchResults.value = searching.value ? [] : null
+  if (searching.value) searchTimer = setTimeout(doSearch, 300)
+}, { flush: 'sync' })
 
-watch(() => props.view, (v) => {
-  if (v === 'graph') {
-    loadGraph()
-  } else if (v === 'browser') {
-    nextTick(async () => {
-      if (readerBodyRef.value && renderedContent.value) {
-        await hydrateProtectedFileImages(readerBodyRef.value, kbFileAccess.value)
-        await renderWikiMermaid(readerBodyRef.value)
-      }
-    })
-  }
-})
+function leaveGraph() {
+  ++graphEpoch
+  ++graphSelection
+  ++drawerRequest
+  ++graphSearchSeq
+  if (graphSearchDebounce) clearTimeout(graphSearchDebounce)
+  clearTimeout(positionTimer)
+  clearTimeout(searchResetTimer)
+  graphQuery.value = ''
+  graphSearchValue.value = ''
+  graphSearchOptions.value = []
+  graphSearchDefaultOptions.value = []
+  graphSearchLoading.value = false
+  graphDrawerVisible.value = false
+  graphDrawerPage.value = null
+  graphData.value = null
+  graphLoading.value = false
+  graphFailed.value = false
+  graphSelectedSlug.value = null
+  graphHighlightSlug.value = null
+  graphDetailClusters.value = []
+  graphDetailPlacements.value = new Map()
+  bloomGenerations.clear()
+  disposeCanvas()
+}
+
+function invalidateRequests() {
+  ++scope
+  ++navigation
+  ++draftEpoch
+  ++globalIssueSeq
+  ++searchSeq
+  ++directorySeq
+  ++indexSeq
+  ++statsSeq
+  ++sourceRefTitleRequestSeq
+  if (searchTimer) clearTimeout(searchTimer)
+  if (statsTimer) clearInterval(statsTimer)
+  statsTimer = null
+  leaveGraph()
+}
+
+watch(() => props.knowledgeBaseId, () => {
+  invalidateRequests()
+  deletedPages.clear()
+  for (const id of Object.keys(sourceRefTitleCache)) delete sourceRefTitleCache[id]
+  selectedPage.value = null
+  navHistory.value = []
+  navFromSystemView.value = ''
+  activeSystemView.value = ''
+  pageIssues.value = []
+  showIssuesBox.value = false
+  showGlobalIssuesDrawer.value = false
+  showDocuments.value = false
+  globalIssues.value = []
+  showCreatePageDialog.value = false
+  closeImagePreview()
+  activeTab.value = ''
+  initialSidebarLoad = true
+  pagesByType.value = {}
+  pages.value = []
+  collapsedDirectories.value.clear()
+  touchedDirectories.value.clear()
+  searchQuery.value = ''
+  searchResults.value = null
+  indexMarkdown.value = ''
+  indexLoading.value = false
+  indexAvailable.value = false
+  indexFailed.value = false
+  stats.value = null
+  if (!props.knowledgeBaseId) return
+  void loadPages()
+  void loadStats()
+  if (props.view === 'graph') void loadGraph()
+}, { flush: 'sync' })
+
+watch(() => props.view, view => {
+  if (view === 'graph') {
+    ++navigation
+    void loadGraph()
+  } else leaveGraph()
+}, { flush: 'sync' })
 
 watch(() => route.query.slug, (newSlug) => {
   if (newSlug && typeof newSlug === 'string') {
@@ -5339,18 +5561,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  disposeGraphPanZoom()
-  if (statsTimer) {
-    clearInterval(statsTimer)
-  }
-  if (graphHoverLeaveTimer) {
-    clearTimeout(graphHoverLeaveTimer)
-    graphHoverLeaveTimer = null
-  }
-  if (graphAnimFrame) {
-    cancelAnimationFrame(graphAnimFrame)
-    graphAnimFrame = 0
-  }
+  invalidateRequests()
   if (groupSentinelObserver) {
     groupSentinelObserver.disconnect()
     groupSentinelObserver = null
@@ -5360,14 +5571,29 @@ onUnmounted(() => {
     loadMoreObserver = null
   }
 })
-watch(effectiveTheme, () => {
-  for (const root of [drawerBodyRef.value, readerBodyRef.value, indexBodyRef.value]) {
-    if (root) void renderWikiMermaid(root, true)
-  }
-}, { flush: 'post' })
 </script>
 
 <style scoped lang="less">
+.wiki-document-button {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 4px;
+  border: 0;
+  color: var(--td-text-color-secondary);
+  background: transparent;
+  cursor: pointer;
+  &:hover { color: var(--td-brand-color); }
+}
+.wiki-source-notes {
+  margin-top: 24px;
+  border-top: 1px solid var(--td-component-stroke);
+  summary { padding: 14px 0; cursor: pointer; }
+  button { padding: 0; background: none; border: 0; cursor: pointer; }
+}
+
 .wiki-browser {
   container: wiki / inline-size;
   display: flex;

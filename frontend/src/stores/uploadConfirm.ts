@@ -21,7 +21,7 @@ export interface UploadConfirmReparseSource {
 
 export interface UploadConfirmResult {
   detection?: DetectionOptions
-  processConfig: KnowledgeProcessOverrides
+  processConfig?: KnowledgeProcessOverrides
   mode: UploadConfirmMode
   tagIds?: string[]
   files?: File[]

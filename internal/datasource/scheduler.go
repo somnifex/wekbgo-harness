@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/hibiken/asynq"
+	"github.com/redis/go-redis/v9"
 	"github.com/robfig/cron/v3"
 	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/runtime"
@@ -47,8 +48,12 @@ type Scheduler struct {
 	syncLogRepo  interfaces.SyncLogRepository
 	taskEnqueuer interfaces.TaskEnqueuer
 
-	mu      sync.Mutex
-	entries map[string]cron.EntryID // dataSourceID → cron entry ID
+	client   *redis.Client
+	cancel   context.CancelFunc
+	stopped  bool
+	revision map[string]uint64
+	mu       sync.Mutex
+	entries  map[string]cron.EntryID // dataSourceID → cron entry ID
 }
 
 // NewScheduler creates a new Scheduler.
@@ -64,7 +69,7 @@ func NewScheduler(
 		dsRepo:       dsRepo,
 		syncLogRepo:  syncLogRepo,
 		taskEnqueuer: taskEnqueuer,
-		entries:      make(map[string]cron.EntryID),
+		entries:      make(map[string]cron.EntryID), revision: make(map[string]uint64),
 	}
 }
 
@@ -94,7 +99,12 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	}
 
 	s.cron.Start()
-	logger.Infof(ctx, "[Scheduler] started with %d cron entries", len(s.entries))
+	if s.client != nil {
+		var subCtx context.Context
+		subCtx, s.cancel = context.WithCancel(ctx)
+		go s.watchChanges(subCtx)
+	}
+	logger.Infof(ctx, "[Scheduler] started with %d cron entries", s.EntryCount())
 	return nil
 }
 
@@ -115,54 +125,66 @@ func (s *Scheduler) Stop() {
 // finish. A positive timeout lets shutdown continue so one long sync cannot
 // hold every later cleanup hook, including child-process reaping.
 func (s *Scheduler) StopWithin(timeout time.Duration) {
+	if done := s.BeginStop(); done == nil || runtime.WaitFor(done, timeout) {
+		return
+	}
+	logger.Warnf(context.Background(), "[Scheduler] in-flight sync still running after %s; continuing shutdown", timeout)
+}
+
+func (s *Scheduler) BeginStop() <-chan struct{} {
 	if s == nil || s.cron == nil {
-		return
+		return nil
 	}
-	if runtime.WaitFor(s.cron.Stop().Done(), timeout) {
-		return
+	s.mu.Lock()
+	s.stopped = true
+	if s.cancel != nil {
+		s.cancel()
 	}
-	logger.Warnf(context.Background(),
-		"[Scheduler] in-flight sync still running after %s; continuing shutdown", timeout)
+	s.mu.Unlock()
+	return s.cron.Stop().Done()
 }
 
 // AddOrUpdate registers (or re-registers) a cron entry for the given data source.
 func (s *Scheduler) AddOrUpdate(ds *types.DataSource) error {
-	// Reject an invalid replacement before removing the working entry. Inactive
-	// sources must still be removable even if their stored schedule is invalid.
-	if ds.Status == types.DataSourceStatusActive {
+	if err := s.addEntry(ds); err != nil {
+		return err
+	}
+	s.publish(ds.ID, "update")
+	return nil
+}
+func (s *Scheduler) Remove(id string) {
+	_ = s.addEntry(&types.DataSource{ID: id})
+	s.publish(id, "remove")
+}
+
+func (s *Scheduler) addEntry(ds *types.DataSource) error {
+	if ds == nil || ds.ID == "" {
+		return ErrDataSourceInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.revision[ds.ID]++
+	return s.replaceLocked(ds)
+}
+func scheduled(ds *types.DataSource) bool {
+	return ds != nil && ds.Status == types.DataSourceStatusActive && ds.SyncSchedule != "" && ds.SyncMode != "manual"
+}
+func (s *Scheduler) replaceLocked(ds *types.DataSource) error {
+	if s.stopped {
+		return nil
+	}
+	if scheduled(ds) {
 		if err := ValidateSyncSchedule(ds.SyncSchedule); err != nil {
 			return err
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if entryID, ok := s.entries[ds.ID]; ok {
-		s.cron.Remove(entryID)
+	if id, ok := s.entries[ds.ID]; ok {
+		s.cron.Remove(id)
 		delete(s.entries, ds.ID)
 	}
-
-	if ds.Status != types.DataSourceStatusActive || ds.SyncSchedule == "" {
+	if !scheduled(ds) {
 		return nil
 	}
-
-	return s.addEntryLocked(ds)
-}
-
-// Remove removes the cron entry for a data source.
-func (s *Scheduler) Remove(dataSourceID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if entryID, ok := s.entries[dataSourceID]; ok {
-		s.cron.Remove(entryID)
-		delete(s.entries, dataSourceID)
-	}
-}
-
-func (s *Scheduler) addEntry(ds *types.DataSource) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.addEntryLocked(ds)
 }
 
@@ -192,13 +214,13 @@ func (s *Scheduler) triggerSync(dataSourceID string) {
 	ctx := context.Background()
 
 	ds, err := s.dsRepo.FindByID(ctx, dataSourceID)
-	if err != nil || ds == nil || ds.Status != types.DataSourceStatusActive {
+	if err != nil || !scheduled(ds) {
 		logger.Infof(ctx, "[Scheduler] skipping sync for ds=%s (not active or not found)", dataSourceID)
 		return
 	}
 
 	// Layer 1: prevent overlap with a still-running sync
-	if running, _ := s.syncLogRepo.HasRunningSync(ctx, dataSourceID); running {
+	if running, err := s.syncLogRepo.HasRunningSync(ctx, dataSourceID); err != nil || running {
 		logger.Infof(ctx, "[Scheduler] skipping sync for ds=%s (previous sync still running)", dataSourceID)
 		return
 	}
@@ -241,7 +263,7 @@ func (s *Scheduler) triggerSync(dataSourceID string) {
 			now := time.Now().UTC()
 			syncLog.FinishedAt = &now
 			syncLog.ErrorMessage = "deduplicated: another instance enqueued first"
-			_ = s.syncLogRepo.Update(ctx, syncLog)
+			_, _ = s.syncLogRepo.FinishUnqueuedSync(ctx, syncLog, ds)
 			return
 		}
 		logger.Errorf(ctx, "[Scheduler] failed to enqueue sync task for ds=%s: %v", dataSourceID, err)
@@ -249,7 +271,7 @@ func (s *Scheduler) triggerSync(dataSourceID string) {
 		now := time.Now().UTC()
 		syncLog.FinishedAt = &now
 		syncLog.ErrorMessage = fmt.Sprintf("enqueue failed: %v", err)
-		_ = s.syncLogRepo.Update(ctx, syncLog)
+		_, _ = s.syncLogRepo.FinishUnqueuedSync(ctx, syncLog, ds)
 		return
 	}
 

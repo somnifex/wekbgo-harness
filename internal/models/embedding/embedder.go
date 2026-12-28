@@ -93,6 +93,7 @@ type EmbedderType string
 
 // Config represents the embedder configuration
 type Config struct {
+	Billing                   api.Billing       `json:"-"`
 	Source                    types.ModelSource `json:"source"`
 	BaseURL                   string            `json:"base_url"`
 	ModelName                 string            `json:"model_name"`
@@ -122,6 +123,7 @@ func ConfigFromModel(m *types.Model) Config {
 		BaseURL:                   m.Parameters.BaseURL,
 		APIKey:                    m.Parameters.APIKey,
 		ModelID:                   m.ID,
+		Billing:                   api.Billing{ChannelID: m.ChannelID},
 		ModelName:                 m.Name,
 		Dimensions:                m.Parameters.EmbeddingParameters.Dimension,
 		SupportsDimensionOverride: m.Parameters.EmbeddingParameters.SupportsDimensionOverride,

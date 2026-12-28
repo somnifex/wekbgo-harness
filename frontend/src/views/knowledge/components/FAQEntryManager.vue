@@ -40,7 +40,7 @@
             </h2>
             <div class="kb-title-actions">
               <KBInfoPopover
-                v-if="kbInfo && !authStore.isLiteMode"
+                v-if="kbInfo && !authStore.isHarnessMode"
                 :kb-info="kbInfo"
               />
               <t-tooltip v-if="canManage" :content="$t('knowledgeBase.settings')" placement="top">
@@ -51,16 +51,16 @@
               <!-- 导入结果：默认仅图标，hover / 点击展开详情 -->
               <t-popup v-if="showImportResultBadge" v-model:visible="importResultExpanded" trigger="hover"
                 attach="body" placement="bottom-left" :overlay-inner-style="{ padding: 0 }">
-                <button type="button" class="faq-import-trigger"
+                <button type="button" class="faq-import-trigger" :class="recentOutcome.level"
                   :aria-label="$t('faqManager.import.recentResult')"
                   @click.stop="importResultExpanded = true" @focus="importResultExpanded = true"
                   @keydown.esc="importResultExpanded = false">
-                  <AppIcon name="check-circle-filled" size="16px" />
+                  <AppIcon :name="recentOutcome.icon" size="16px" />
                 </button>
                 <template #content>
                   <div class="faq-import-strip faq-import-strip--result faq-import-strip--panel">
                     <span class="faq-import-strip__text">{{ importResultSummary }}</span>
-                    <t-tag size="small" variant="light"
+                    <t-tag v-if="importResult!.import_mode" size="small" variant="light"
                       :theme="importResult!.import_mode === 'append' ? 'primary' : 'warning'">
                       {{ importResult!.import_mode === 'append' ? $t('faqManager.import.appendMode') :
                         $t('faqManager.import.replaceMode') }}
@@ -147,7 +147,8 @@
                 <t-tooltip :content="$t('knowledgeEditor.faq.createGroup')" placement="top">
                   <t-dropdown :options="faqCreateOptions" trigger="click" placement="bottom-right"
                     @click="handleFaqAction">
-                    <t-button variant="text" theme="default" class="content-bar-icon-btn" size="small">
+                    <t-button variant="text" theme="default" class="content-bar-icon-btn" size="small"
+                      :aria-label="$t('knowledgeEditor.faq.createGroup')">
                       <template #icon><AppIcon name="add" size="16px" /></template>
                     </t-button>
                   </t-dropdown>
@@ -418,7 +419,7 @@
                 </div>
               </div>
             </template>
-            <template v-else-if="!loading">
+            <template v-else-if="!loading && !loadFailed">
               <div class="faq-empty-state">
                 <div class="empty-content">
                   <AppIcon :name="canEdit ? 'file-add' : 'file'" size="48px" class="empty-icon" />
@@ -427,10 +428,13 @@
                 </div>
               </div>
             </template>
+            <div v-if="loadFailed" class="faq-load-more">
+              <t-button variant="text" @click="loadEntries(entries.length > 0)">{{ $t('common.retry') }}</t-button>
+            </div>
             <div v-if="loadingMore" class="faq-load-more">
               <t-loading size="small" :text="$t('common.loading')" />
             </div>
-            <div v-if="hasMore === false && entries.length > 0" class="faq-no-more">
+            <div v-if="!loadFailed && hasMore === false && entries.length > 0" class="faq-no-more">
               {{ $t('common.noMoreData') }}
             </div>
           </div>
@@ -1051,6 +1055,16 @@ let currentPage = 1
 // 请求代次：搜索词/标签/kb 变化触发重置加载后，仍在途的旧分页响应落地时必须丢弃，
 // 否则会污染新过滤结果并错误推进 currentPage（与 getKnowled/loadRuns 等模块同款防护）。
 let loadRequestSeq = 0
+let fillTimer: ReturnType<typeof setTimeout> | undefined
+let disposed = false
+const loadFailed = ref(false)
+function scheduleFill(seq = loadRequestSeq) {
+  clearTimeout(fillTimer)
+  if (disposed || loadFailed.value || !hasMore.value) return
+  fillTimer = setTimeout(() => {
+    if (!disposed && seq === loadRequestSeq) checkAndLoadMore()
+  }, 350)
+}
 const entrySearchKeyword = ref('')
 let entrySearchDebounce: number | null = null
 
@@ -1204,33 +1218,31 @@ const isImportInProgress = computed(() => {
   return canViewTasks.value && !!importState.taskId && (status === 'running' || status === 'pending')
 })
 
-const importResultSummary = computed(() => {
-  const result = importResult.value
-  if (!result) return ''
-  if (result.message?.trim()) {
-    return result.message.trim()
+function importOutcome(stats: Partial<FAQImportResultView> & { total?: number }) {
+  const total = stats.total_entries ?? stats.total ?? 0
+  const merged = stats.merged_count ?? 0
+  const added = stats.added_count ?? 0
+  const success = stats.success_count ?? added + merged
+  const failed = stats.failed_count ?? 0
+  const partial = stats.partial_failed_count ?? 0
+  const anySuccess = success > 0 || merged > 0 || added > 0
+  const level = failed && !anySuccess ? 'error' : failed || partial ? 'warning' : anySuccess ? 'success' : 'info'
+  const icon = level === 'success' ? 'check-circle-filled' : level === 'info' ? 'info-circle' : 'error-circle-filled'
+  const counts: Array<[string, number]> = [['totalData', total], ['success', success]]
+  if (merged) {
+    if (added) counts.push(['added', added])
+    counts.push(['merged', merged])
   }
-  const parts: string[] = []
-  parts.push(`${t('faqManager.import.totalData')} ${result.total_entries}`)
-  if (result.merged_count > 0) {
-    if (result.added_count > 0) {
-      parts.push(`${t('faqManager.import.added')} ${result.added_count}`)
-    }
-    parts.push(`${t('faqManager.import.merged')} ${result.merged_count}`)
-  } else if (result.success_count > 0) {
-    parts.push(`${t('faqManager.import.success')} ${result.success_count}`)
-  }
-  if (result.partial_failed_count > 0) {
-    parts.push(`${t('faqManager.import.partialFailed')} ${result.partial_failed_count}`)
-  }
-  if (result.failed_count > 0) {
-    parts.push(`${t('faqManager.import.failed')} ${result.failed_count}`)
-  }
-  if (result.skipped_count > 0) {
-    parts.push(`${t('faqManager.import.skipped')} ${result.skipped_count}`)
-  }
-  return parts.join(' · ')
-})
+  if (partial) counts.push(['partialFailed', partial])
+  if (failed) counts.push(['failed', failed])
+  if (stats.skipped_count) counts.push(['skipped', stats.skipped_count])
+  return { level, icon, counts } as const
+}
+
+const outcomeText = (result: ReturnType<typeof importOutcome>) =>
+  result.counts.map(([key, value]) => t('faqManager.import.' + key) + ' ' + value).join(' · ')
+const recentOutcome = computed(() => importOutcome(importResult.value ?? {}))
+const importResultSummary = computed(() => outcomeText(recentOutcome.value))
 
 const importProgressTitle = computed(() => {
   const status = importState.taskStatus?.status
@@ -1438,7 +1450,10 @@ const editorRules: FormRules<FAQEntryPayload> = {
 }
 
 const loadEntries = async (append = false) => {
-  if (!props.kbId) return
+  if (!props.kbId || disposed) return
+  clearTimeout(fillTimer)
+  loadFailed.value = false
+  let success = false
   const seq = ++loadRequestSeq
   if (append) {
     loadingMore.value = true
@@ -1493,14 +1508,16 @@ const loadEntries = async (append = false) => {
       entries.value = newEntries
     }
     // 判断是否还有更多数据
-    hasMore.value = entries.value.length < (pageData.total || 0)
+    hasMore.value = newEntries.length > 0 && entries.value.length < (pageData.total || 0)
     currentPage++
+    success = true
 
     // 等待 DOM 更新后重新布局
     await nextTick()
-    arrangeCards()
+    if (seq === loadRequestSeq) arrangeCards()
   } catch (error: any) {
     if (seq === loadRequestSeq) {
+      loadFailed.value = true
       MessagePlugin.error(error?.message || t('common.operationFailed'))
     }
   } finally {
@@ -1509,16 +1526,12 @@ const loadEntries = async (append = false) => {
     loading.value = false
     loadingMore.value = false
 
-    // 检查是否需要继续加载以填满可视区域
-    // 延迟执行以确保 arrangeCards 的 requestAnimationFrame 完成
-    setTimeout(() => {
-      checkAndLoadMore()
-    }, 350)
+    if (success) scheduleFill(seq)
   }
 }
 
 const handleScroll = () => {
-  if (!scrollContainer.value || loadingMore.value || !hasMore.value) return
+  if (loading.value || loadFailed.value || !scrollContainer.value || loadingMore.value || !hasMore.value) return
 
   const container = scrollContainer.value
   const scrollTop = container.scrollTop
@@ -1533,6 +1546,7 @@ const handleScroll = () => {
 
 // 检查内容是否填满可视区域，如果没有且还有更多数据，继续加载
 const checkAndLoadMore = () => {
+  if (disposed || loadFailed.value) return
   if (!scrollContainer.value) return
   if (loadingMore.value || loading.value) return
   if (!hasMore.value) return
@@ -1878,7 +1892,7 @@ const parseCSVFile = async (file: File): Promise<FAQEntryPayload[]> => {
             const record: Record<string, string> = {}
             // 将行数据转换为记录对象
             Object.keys(row).forEach((key) => {
-              record[key] = String(row[key] || '').trim()
+              record[key] = String(row[key] ?? '').trim()
             })
 
             const isDisabled = parseBooleanField(record['是否停用'], false)
@@ -1930,7 +1944,7 @@ const parseExcelFile = async (file: File): Promise<FAQEntryPayload[]> => {
       // 对于中文字段名，不转换为小写；对于英文字段名，转换为小写
       const finalKey = /[\u4e00-\u9fa5]/.test(normalizedKey) ? normalizedKey : normalizedKey.toLowerCase()
       // 确保值是字符串类型
-      normalizedRow[finalKey] = String(row[key] || '').trim()
+      normalizedRow[finalKey] = String(row[key] ?? '').trim()
     })
 
     const isDisabled = parseBooleanField(normalizedRow['是否停用'], false)
@@ -2050,7 +2064,7 @@ const startPolling = (taskId: string) => {
         }
 
         // 进度更新时刷新FAQ列表（每增加一些条目就刷新一次）
-        if (processed > lastProcessed) {
+        if (status === 'running' && processed > lastProcessed) {
           lastProcessed = processed
           await loadEntries()
           if (!current()) return
@@ -2060,14 +2074,15 @@ const startPolling = (taskId: string) => {
 
         // 任务完成或失败，停止轮询（但不自动关闭进度条，让用户手动关闭）
         if (['success', 'failed', 'cancelled', 'canceled'].includes(status)) {
-          stopPolling()
+          importState.pollingInterval = null
           clearTaskIdFromStorage()
           if (status === 'success') {
             // 保存已完成的 taskId 用于后续加载结果
             if (importState.taskId) {
               saveLastCompletedTaskId(importState.taskId)
             }
-            MessagePlugin.success(progressData.message || t('knowledgeEditor.faqImport.importSuccess'))
+            const outcome = importOutcome(progressData)
+            MessagePlugin[outcome.level](outcomeText(outcome))
             // 清除筛选条件，确保用户能看到所有新导入的数据
             selectedTagIds.value = []
             tagFilterCleared.value = false
@@ -2075,11 +2090,13 @@ const startPolling = (taskId: string) => {
             entrySearchKeyword.value = ''
             overallFAQTotal.value = 0  // Reset to trigger re-fetch
             await loadEntries()
+            if (!current()) return
             await loadTags(true)
+            if (!current()) return
             await loadImportResult() // 加载最新的导入结果统计
             // 任务完成后，3秒后自动关闭进度条
             setTimeout(() => {
-              if (importState.taskId === taskId && importState.taskStatus?.status === 'success') {
+              if (current() && importState.taskId === taskId && importState.taskStatus?.status === 'success') {
                 handleCloseProgress()
               }
             }, 3000)
@@ -2087,6 +2104,7 @@ const startPolling = (taskId: string) => {
             MessagePlugin.error(error || t('common.operationFailed'))
             // 失败时不自动关闭，让用户看到错误信息
           }
+          return
         }
       }
     } catch (error: any) {
@@ -2262,6 +2280,7 @@ const loadImportResult = async () => {
     const res: any = await getFAQImportProgress(lastTaskId)
     if (generation !== infoGeneration || !canViewTasks.value) return
     const data = res?.data
+    if (lastTaskId !== getLastCompletedTaskId()) return
     if (data && data.status === 'completed') {
       // 检查后端返回的 display_status，如果是 close 则不显示
       if (data.display_status === 'close') {
@@ -2271,14 +2290,14 @@ const loadImportResult = async () => {
       // Map progress fields to importResult format
       importResult.value = {
         total_entries: data.total,
-        success_count: data.success_count || 0,
+        success_count: data.success_count ?? (data.added_count || 0) + (data.merged_count || 0),
         failed_count: data.failed_count || 0,
         skipped_count: data.skipped_count || 0,
         partial_failed_count: data.partial_failed_count || 0,
         merged_count: data.merged_count || 0,
         added_count: data.added_count || 0,
         message: data.message || '',
-        import_mode: data.import_mode || 'append',
+        import_mode: data.import_mode === 'append' || data.import_mode === 'replace' ? data.import_mode : '',
         imported_at: data.imported_at,
         task_id: data.task_id,
         failed_entries_url: data.failed_entries_url,
@@ -2323,13 +2342,10 @@ const downloadFailedEntries = () => {
 
 // 格式化导入时间
 const formatImportTime = (timeStr?: string) => {
-  if (!timeStr) return ''
-  try {
-    const date = new Date(timeStr)
-    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
-  } catch (e) {
-    return timeStr
-  }
+  if (!timeStr || timeStr.startsWith('0001-')) return ''
+  const date = new Date(timeStr)
+  if (!Number.isFinite(date.getTime())) return ''
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
 }
 
 const handleImport = async () => {
@@ -2403,6 +2419,11 @@ const handleImport = async () => {
 
 // 组件卸载时清理轮询
 onUnmounted(() => {
+  disposed = true
+  ++loadRequestSeq
+  clearTimeout(fillTimer)
+  if (entrySearchDebounce) clearTimeout(entrySearchDebounce)
+  if (tagSearchDebounce) clearTimeout(tagSearchDebounce)
   infoGeneration++
   stopPolling()
 })
@@ -2554,6 +2575,12 @@ const handleExportJSON = () => handleExportFAQ('json')
 watch(
   [() => props.kbId, () => authStore.currentUserId],
   async ([newKbId]) => {
+    ++loadRequestSeq
+    clearTimeout(fillTimer)
+    entries.value = []
+    loading.value = false
+    loadingMore.value = false
+    loadFailed.value = false
     handleCancelImport()
     importResult.value = null
     importResultExpanded.value = false
@@ -2778,9 +2805,7 @@ const handleResize = () => {
   resizeTimer = setTimeout(() => {
     arrangeCards()
     // 窗口变大时可能需要加载更多，延迟执行确保布局完成
-    setTimeout(() => {
-      checkAndLoadMore()
-    }, 350)
+    scheduleFill()
     resizeTimer = null
   }, 150)
 }
@@ -2823,7 +2848,7 @@ watch(viewMode, async (mode) => {
   scrollContainer.value?.scrollTo({ top: 0 })
   arrangeCards()
   // 等待瀑布流布局完成后检查是否需要补齐当前视区。
-  setTimeout(checkAndLoadMore, 350)
+  scheduleFill()
 })
 
 // 监听条目数量变化，重新布局。
@@ -3405,6 +3430,9 @@ watch(() => entries.value.map(e => ({
 
 // 导入结果入口：默认仅图标，hover / 点击展开浮层
 .faq-import-trigger {
+  &.error { color: var(--td-error-color); }
+  &.warning { color: var(--td-warning-color); }
+  &.info { color: var(--td-text-color-secondary); }
   display: inline-flex;
   align-items: center;
   justify-content: center;

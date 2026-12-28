@@ -185,14 +185,15 @@ type ConversationConfig struct {
 	GenerateKBDescriptionPromptID string `yaml:"generate_kb_description_prompt_id" json:"generate_kb_description_prompt_id"` //nolint:lll // one-line struct tag
 
 	// Resolved prompt text fields (populated by backfill, not from YAML)
-	FallbackPrompt             string `yaml:"-" json:"fallback_prompt"`
-	RewritePromptSystem        string `yaml:"-" json:"rewrite_prompt_system"`
-	RewritePromptUser          string `yaml:"-" json:"rewrite_prompt_user"`
-	GenerateSessionTitlePrompt string `yaml:"-" json:"generate_session_title_prompt"`
-	GenerateSummaryPrompt      string `yaml:"-" json:"generate_summary_prompt"`
-	ExtractEntitiesPrompt      string `yaml:"-" json:"extract_entities_prompt"`
-	ExtractRelationshipsPrompt string `yaml:"-" json:"extract_relationships_prompt"`
-	GenerateQuestionsPrompt    string `yaml:"-" json:"generate_questions_prompt"`
+	FallbackPrompt              string `yaml:"-" json:"fallback_prompt"`
+	RewritePromptSystem         string `yaml:"-" json:"rewrite_prompt_system"`
+	RewritePromptUser           string `yaml:"-" json:"rewrite_prompt_user"`
+	GenerateSessionTitlePrompt  string `yaml:"-" json:"generate_session_title_prompt"`
+	GenerateSummaryOutputFormat string `yaml:"-" json:"-"`
+	GenerateSummaryPrompt       string `yaml:"-" json:"generate_summary_prompt"`
+	ExtractEntitiesPrompt       string `yaml:"-" json:"extract_entities_prompt"`
+	ExtractRelationshipsPrompt  string `yaml:"-" json:"extract_relationships_prompt"`
+	GenerateQuestionsPrompt     string `yaml:"-" json:"generate_questions_prompt"`
 
 	// GenerateKBDescriptionPrompt is the resolved knowledge-base description template text.
 	GenerateKBDescriptionPrompt string `yaml:"-" json:"generate_kb_description_prompt"`
@@ -328,6 +329,7 @@ type PromptTemplateI18n struct {
 //   - user:    用户侧 Prompt（仅在需要 system+user 配对的模板中使用，如 rewrite、keywords_extraction）
 //   - i18n:    多语言 name/description，键为 locale（如 "zh-CN"、"en-US"、"ko-KR"），后端根据请求语言替换 Name/Description 再返回
 type PromptTemplate struct {
+	OutputFormat     string                        `yaml:"output_format,omitempty" json:"output_format,omitempty"`
 	ID               string                        `yaml:"id"                 json:"id"`
 	Name             string                        `yaml:"name"               json:"name"`
 	Description      string                        `yaml:"description"        json:"description"`
@@ -889,9 +891,11 @@ func backfillConversationDefaults(cfg *Config) {
 			fmt.Printf("Warning: generate_session_title_prompt_id %q not found\n", conv.GenerateSessionTitlePromptID)
 		}
 	}
+	conv.GenerateSummaryOutputFormat = ""
 	if conv.GenerateSummaryPromptID != "" {
 		if t := FindTemplateByID(pt, conv.GenerateSummaryPromptID); t != nil {
 			conv.GenerateSummaryPrompt = t.Content
+			conv.GenerateSummaryOutputFormat = t.OutputFormat
 		} else {
 			fmt.Printf("Warning: generate_summary_prompt_id %q not found\n", conv.GenerateSummaryPromptID)
 		}

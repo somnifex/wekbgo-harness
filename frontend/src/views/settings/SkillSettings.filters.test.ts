@@ -110,7 +110,7 @@ test('skill search matches names and descriptions without changing order or row 
 })
 
 for (const host of [false, true]) {
-  test(`skill search updates on catalog reload (${host ? 'Lite' : 'Standard'})`, async () => {
+  test(`skill search updates on catalog reload (${host ? 'Harness' : 'Standard'})`, async () => {
     const f = await fixture([item('report'), item('other')], host)
     try {
       f.vm.query = 'report'

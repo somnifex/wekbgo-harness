@@ -18,6 +18,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/somnifex/wekbgo/internal/config"
+	"github.com/somnifex/wekbgo/internal/infrastructure/docparser"
 	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/models/limiter"
 	"github.com/somnifex/wekbgo/internal/types"
@@ -190,6 +191,10 @@ var registry = map[string]settingSpec{
 			"Wiki 生成以合成大模型调用为主，独立并发预算可避免上传高峰期被解析任务饿死，" +
 			"同时不会因 Wiki 洪峰拖慢用户面解析。修改后需重启服务进程方可生效。",
 	},
+	"docparse.max_concurrency": {
+		Type: "int", EnvName: "WEKBGO_DOCPARSE_MAX_CONCURRENCY", Default: int64(docparser.DefaultParseMaxConcurrency), Category: "worker",
+		Description: "每个直连解析服务的并发上限，0 或负数关闭限制。",
+	},
 	// model.max_concurrency is the DEFAULT per-model cap on concurrent
 	// background (ingestion/enrichment) LLM/embedding/VLM calls, keyed by
 	// model ID and shared across replicas. Read at every gated call via the
@@ -292,6 +297,7 @@ func (s *systemSettingService) preload(ctx context.Context) {
 	// Add new bridges here as more env vars get migrated.
 	s.applySSRFWhitelist(ctx)
 	s.applyModelMaxConcurrency(ctx)
+	s.applyParseMaxConcurrency(ctx)
 }
 
 // encodeDefault produces the JSONB encoding for a spec's built-in
@@ -380,6 +386,8 @@ func (s *systemSettingService) dispatchSideEffects(ctx context.Context, changedK
 	switch changedKey {
 	case "ssrf.whitelist":
 		s.applySSRFWhitelist(ctx)
+	case "docparse.max_concurrency":
+		s.applyParseMaxConcurrency(ctx)
 	case "model.max_concurrency":
 		s.applyModelMaxConcurrency(ctx)
 	}
@@ -408,6 +416,11 @@ func (s *systemSettingService) applySSRFWhitelist(ctx context.Context) {
 	utils.SetSSRFWhitelistFromRaw(merged)
 	logger.Infof(ctx, "[system_settings] SSRF whitelist applied (%d primary entries, extra=%v)",
 		len(list), extra != "")
+}
+
+func (s *systemSettingService) applyParseMaxConcurrency(ctx context.Context) {
+	n := s.GetInt(ctx, "docparse.max_concurrency", "WEKBGO_DOCPARSE_MAX_CONCURRENCY", docparser.DefaultParseMaxConcurrency)
+	docparser.SetParseMaxConcurrency(int(n))
 }
 
 // applyModelMaxConcurrency resolves model.max_concurrency via the 3-tier

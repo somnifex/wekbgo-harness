@@ -59,7 +59,7 @@ class StdMarkitdownParser(BaseParser):
         pptx_bytes: bytes | None = None
         ole_et_bytes: bytes | None = None
         preprocess_started = time.monotonic()
-        if ft == "wps":
+        if ft == "wps" or (ft == "doc" and content.startswith((bytes.fromhex("d0cf11e0a1b11ae1"), b"{\\rtf"))):
             if content.startswith(b"PK\x03\x04"):
                 ext = ".docx"
                 ft = "docx"
@@ -67,7 +67,7 @@ class StdMarkitdownParser(BaseParser):
                 from docreader.parser.doc_parser import DocParser
 
                 converted = DocParser(
-                    file_name=self.file_name, file_type="wps"
+                    file_name=self.file_name, file_type=ft
                 ).convert_bytes_to_docx(content)
                 if not converted:
                     raise ValueError(
@@ -77,14 +77,14 @@ class StdMarkitdownParser(BaseParser):
                 content = converted
                 ext = ".docx"
                 ft = "docx"
-        elif ft == "et":
+        elif ft in ("et", "ods", "xls", "xlsx"):
             detected = detect_excel_format(content)
-            if detected is None:
-                content = normalize_excel_bytes(content, file_type="et")
+            if detected in ("ods", "xlsb") or (detected is None and ft in ("et", "ods")):
+                content = normalize_excel_bytes(content, file_type=ft)
                 detected = detect_excel_format(content) or "xlsx"
-            elif detected == "xls":
+            elif detected == "xls" and ft == "et":
                 ole_et_bytes = content
-            ext = ".xlsx" if detected == "xlsx" else ".xls"
+            ext = "." + (detected or ft)
             ft = ext.lstrip(".")
         xlsx = ft in ("xlsx", "xlsm")
         if ft in ("ppt", "pptx", "dps"):

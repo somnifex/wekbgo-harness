@@ -54,3 +54,9 @@ test('allowedToolsInclude matches by current or retired name', () => {
   assert.equal(allowedToolsInclude([], 'search_knowledge'), false)
   assert.equal(allowedToolsInclude(undefined, 'search_knowledge'), false)
 })
+
+test('database_query is retired without changing data_analysis', () => {
+  assert.deepEqual(normalizeLegacyToolNames(['database_query']), [])
+  assert.deepEqual(normalizeLegacyToolNames(['database_query', 'data_analysis']), ['data_analysis'])
+  assert.equal(allowedToolsInclude(['database_query'], 'database_query'), false)
+})

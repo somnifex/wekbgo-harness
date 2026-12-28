@@ -112,6 +112,7 @@ func (d *DocumentInfo) UnmarshalJSON(data []byte) error {
 }
 
 type RerankerConfig struct {
+	Billing     api.Billing `json:"-"`
 	APIKey      string
 	BaseURL     string
 	ModelName   string
@@ -134,6 +135,7 @@ func ConfigFromModel(m *types.Model, appSecret string) *RerankerConfig {
 	}
 	return &RerankerConfig{
 		ModelID:       m.ID,
+		Billing:       api.Billing{ChannelID: m.ChannelID},
 		APIKey:        m.Parameters.APIKey,
 		BaseURL:       m.Parameters.BaseURL,
 		ModelName:     m.Name,
@@ -185,6 +187,7 @@ func newReranker(config *RerankerConfig) (Reranker, error) {
 	vendor := resolved.Vendor
 	endpoint, err := resolved.Endpoint(types.ModelTypeRerank, modelruntime.Connection{
 		ModelID:     config.ModelID,
+		Billing:     config.Billing,
 		Credentials: api.Credentials{APIKey: config.APIKey},
 		Headers:     config.CustomHeaders,
 		Extra:       config.ExtraConfig,

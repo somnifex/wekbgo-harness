@@ -1,0 +1,196 @@
+// 先执行 npm pack，再用已安装的 DeepSeek Harness 桌面版离线验证插件。
+import { spawnSync, spawn } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+import { dirname, join } from 'node:path'
+import assert from 'node:assert/strict'
+
+if (process.versions.electron) {
+  assert.equal(process.env.DSH_HOME, process.cwd())
+  assert.equal(dirname(process.cwd()), import.meta.dirname)
+  await boot(process.argv[2])
+  console.log('ok')
+  process.exit(0)
+}
+
+const host = process.env.DSH_DESKTOP || join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness')
+const cliPath = join(host, 'resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js')
+const pkg = JSON.parse(readFileSync(join(import.meta.dirname, '../package.json')))
+const tarball = join(import.meta.dirname, '..', pkg.name + '-' + pkg.version + '.tgz')
+const dir = mkdtempSync(join(import.meta.dirname, 'profile-'))
+const env = {
+  ...Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(path|pathext|systemroot|windir|comspec|programfiles|processor_architecture)$/i.test(k))),
+  ELECTRON_RUN_AS_NODE: '1', DSH_HOME: dir, DSH_TELEMETRY_DISABLED: '1', HOME: dir, USERPROFILE: dir,
+  APPDATA: dir, LOCALAPPDATA: dir, PNPM_HOME: dir, TEMP: dir, TMP: dir, TMPDIR: dir,
+  XDG_DATA_HOME: dir, XDG_CACHE_HOME: dir, XDG_CONFIG_HOME: dir, npm_config_cache: join(dir, 'npm-cache'),
+  npm_config_store_dir: join(dir, 'store'), npm_config_offline: 'true', npm_config_update_notifier: 'false',
+}
+function electron(...args) {
+  const run = spawnSync(join(host, 'DeepSeek Harness.exe'), ['--expose-internals', ...args], {
+    cwd: dir, env, windowsHide: true, encoding: 'utf8', timeout: ['vision','pdf'].includes(args[1]) ? 420000 : 30000, maxBuffer: 8 << 20,
+  })
+  if (run.error) throw run.error
+  assert.equal(run.status, 0, run.stderr.slice(-3300) + run.stdout.slice(args[1] === 'vision' ? -6500 : -1500))
+  return run.stdout
+}
+const cli = (...args) => electron(cliPath, ...args)
+async function boot(mode) {
+  const anchor = pathToFileURL(join(dirname(process.execPath), 'resources/app.asar/dsh/node_modules/@deepseek-ai')).href
+  const { runProfile } = await import(anchor + '/dsh/lib/profile-boot.js')
+  const { loadLayeredEnv } = await import(anchor + '/dsh-app-boot/lib/index.js')
+  const { ctx } = await runProfile({ profile: 'smoke', args: [], patchFiles: [], environment: loadLayeredEnv('dsh') })
+  try {
+    const tools = ctx.get('tools')
+    const names = ['kb_search', 'kb_list', 'kb_save', 'kb_update', 'kb_read', 'kb_inspect', 'kb_import', 'kb_reindex']
+    for (const name of names) assert.equal(tools.getRegistration(name)?.name, mode === 'disabled' ? undefined : name)
+    const skills = ctx.get('skills')
+    for (const name of ['wekbgo-document-parser', 'wekbgo-organize']) {
+      const skill = await skills.get(name)
+      if (mode === 'disabled') assert.equal(skill, undefined)
+      else assert.ok(skill?.content.length > 100, name)
+    }
+    if (mode === 'disabled') return
+    if (mode === 'rollback') {
+      // 只在隔离档案的测试进程内让写入后的首次重载失败，交由真实配置编辑器回滚。
+      const editor = ctx.get('configEditor'), settings = ctx.get('settings')
+      const file = join(process.cwd(), 'profiles/smoke/cordis.patch.yml')
+      const before = readFileSync(file, 'utf8')
+      const ns = 'wekbgo-harness'
+      const revision = settings.describe().find(row => row.ns === ns).revision
+      const original = editor.reconcile
+      let rejected = false, restored = false
+      editor.reconcile = async function (patches, required) {
+        if (!rejected && required?.includes(ns)) {
+          rejected = readFileSync(file, 'utf8').includes('rollback-target')
+          throw new Error('测试重载失败')
+        }
+        await original.call(this, patches, required)
+        if (rejected) restored = true
+      }
+      try {
+        const op = { op: 'set', path: ['root'], value: join(process.cwd(), 'rollback-target') }
+        await assert.rejects(settings.mutate(ns, [op], revision))
+        assert.ok(rejected && restored, '未触发宿主回滚')
+        assert.equal(readFileSync(file, 'utf8'), before)
+      } finally { editor.reconcile = original }
+      return
+    }
+    if (mode === 'pdf') {
+      const { testPdfRoutes } = await import('./vision-host.mjs')
+      return await testPdfRoutes(ctx, anchor, process.argv[3])
+    }
+    const { agent } = await ctx.get('agents').create({
+      sessionId: 'session-' + crypto.randomUUID(), meta: { cwd: process.cwd() },
+      agentOptions: { ...ctx.get('agentDefaultModel').currentSelection() },
+    })
+    await agent.whenIdle()
+    if (mode === 'vision') {
+      const { testVision } = await import('./vision-host.mjs')
+      return await testVision(ctx, agent, anchor, process.argv[3])
+    }
+    const run = async (name, args) => JSON.parse(await tools.getRegistration(name).execute(args, {
+      agent, signal: AbortSignal.timeout(10000), callId: crypto.randomUUID(),
+    }))
+    const path = '收件箱/设备检查.md'
+    const payload = { path, content: '检验压力保护设备' }
+    if (mode === 'restart') {
+      for (const [method, jobId] of Object.entries(JSON.parse(readFileSync('jobs.json', 'utf8')))) {
+        const job = await run('kb_inspect', { jobId })
+        assert.equal(job.state, '已完成')
+        assert.equal(job.method, method)
+        assert.equal(job.report.indexed, 1)
+      }
+      assert.equal((await run('kb_list', {})).total, 1)
+      assert.equal((await run('kb_search', { query: '压力保护' })).results[0].path, path)
+      return
+    }
+    // 用宿主审批服务和真实会话日志，仅模拟用户的拒绝与批准选择。
+    let decision = 'rejected'
+    const approvals = []
+    ctx.on('approval/request', async req => {
+      approvals.push(req.toolName)
+      return decision
+    })
+    agent.session.append('turn/start', { turn: 1 })
+    try {
+      await assert.rejects(run('kb_save', payload), /未获批准/)
+      assert.equal((await run('kb_list', {})).total, 0)
+      decision = 'allowed-once'
+      const saved = await run('kb_save', payload)
+      assert.ok(saved.indexed)
+      assert.equal((await run('kb_read', { path })).revision, saved.revision)
+      const updated = await run('kb_update', { path, mode: 'append', content: '复核完成', expectedHash: saved.revision })
+      const imported = await run('kb_import', { path })
+      const rebuilt = await run('kb_reindex', {})
+      assert.ok(updated.jobId && updated.revision !== saved.revision)
+      assert.ok(imported.jobId && rebuilt.jobId && imported.jobId !== rebuilt.jobId)
+      writeFileSync('jobs.json', JSON.stringify({ kb_update: updated.jobId, kb_import: imported.jobId, kb_reindex: rebuilt.jobId }))
+      assert.deepEqual(approvals, ['kb_save', 'kb_save', 'kb_update', 'kb_import', 'kb_reindex'])
+      assert.equal((await run('kb_inspect', {})).notes, 1)
+      assert.equal((await run('kb_search', { query: '压力保护' })).results[0].path, path)
+    } finally {
+      agent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    }
+  } finally {
+    await ctx.fiber.dispose()
+  }
+}
+try {
+  const initial = cli('--profile', 'smoke', '--from-default-profile', 'headless', '--dump-config')
+  assert.doesNotMatch(initial, /^- id: wekbgo-harness\s*$/m)
+  const invalid = join(dir, 'invalid.tgz')
+  writeFileSync(invalid, 'invalid archive')
+  assert.throws(() => cli('plugin', '--profile', 'smoke', 'add', invalid))
+  assert.doesNotMatch(cli('--profile', 'smoke', '--dump-config'), /^- id: wekbgo-harness\s*$/m)
+  cli('plugin', '--profile', 'smoke', 'add', tarball)
+  const loaded = cli('--profile', 'smoke', '--dump-config')
+  assert.equal(loaded.match(/^- id: wekbgo-harness\s*$/gm)?.length, 1)
+  const patch = join(dir, 'profiles/smoke/cordis.patch.yml')
+  const base = '- id: headless-runner\n  disabled: true\n- id: headless-startup\n  disabled: true\n'
+  writeFileSync(patch, base + '- id: wekbgo-harness\n  config:\n    root: ' + JSON.stringify(join(dir, 'vault')) + '\n')
+  function launch(mode) {
+    assert.match(electron(import.meta.filename, mode), /^ok$/m)
+  }
+  if (process.env.WEKBGO_VISION_FIXTURES) {
+    if (process.env.WEKBGO_PYTHON) env.WEKBGO_PYTHON = process.env.WEKBGO_PYTHON
+    const isolated = readFileSync(patch, 'utf8')
+    writeFileSync(patch, isolated.replace('- id: headless-startup\n  disabled: true\n', ''))
+    console.log(electron(import.meta.filename, 'vision', process.env.WEKBGO_VISION_FIXTURES, process.env.WEKBGO_VISION_LIVE || 'offline'))
+    if (env.WEKBGO_PYTHON) {
+      if (process.env.WEKBGO_TEST_OCR === '1') env.WEKBGO_TEST_OCR = '1'
+      writeFileSync(patch, base + '- id: wekbgo-harness\n  config:\n    root: ' + JSON.stringify(join(dir, 'pdf-vault')) + '\n    parser: vlm\n    parseAll: true\n')
+      console.log(electron(import.meta.filename, 'pdf', process.env.WEKBGO_VISION_FIXTURES))
+    }
+    writeFileSync(patch, isolated)
+  }
+  launch('install')
+  launch('rollback')
+  launch('restart')
+  writeFileSync(patch, base + '- id: wekbgo-harness\n  disabled: true\n')
+  launch('disabled')
+  writeFileSync(patch, base)
+  cli('plugin', '--profile', 'smoke', 'remove', pkg.name)
+  const removed = cli('--profile', 'smoke', '--dump-config')
+  assert.doesNotMatch(removed, /^- id: wekbgo-harness\s*$/m)
+  assert.ok(!JSON.parse(readFileSync(join(dir, 'profiles/smoke/package.json'))).dependencies?.[pkg.name])
+  const note = readFileSync(join(dir, 'vault', '收件箱', '设备检查.md'), 'utf8')
+  assert.match(note, /检验压力保护设备/)
+  assert.match(note, /复核完成/)
+  if (process.argv.includes('--web')) {
+    const { webSmoke } = await import('./web-smoke.mjs')
+    cli('--profile', 'smoke', '--from-default-profile', 'web', '--dump-config')
+    cli('plugin', '--profile', 'smoke', 'add', tarball)
+    writeFileSync(patch, '- id: wekbgo-harness\n  config:\n    root: ' + JSON.stringify(join(dir, 'web-vault')) + '\n')
+    if (process.env.WEKBGO_PYTHON) env.WEKBGO_PYTHON = process.env.WEKBGO_PYTHON
+    if (process.env.WEKBGO_TEST_MINERU_PDF && process.env.MINERU_MODEL_BASE_DIR) env.MINERU_MODEL_BASE_DIR = process.env.MINERU_MODEL_BASE_DIR
+    const web = spawn(join(host, 'DeepSeek Harness.exe'), [
+      '--expose-internals', cliPath, '--profile', 'smoke', '--no-open', '--host', '127.0.0.1', '--port', '0',
+    ], { cwd: dir, env, windowsHide: true })
+    await webSmoke(web, dir)
+    cli('plugin', '--profile', 'smoke', 'remove', pkg.name)
+    assert.match(readFileSync(join(dir, 'web-vault/资料/样本.md'), 'utf8'), /超压报警/)
+  }
+  console.log('DSH 临时配置安装、八个工具、两份技能、授权、检索、重载失败回滚、重启、禁用和卸载后保留原文均通过')
+} finally {
+  rmSync(dir, { recursive: true, force: true, maxRetries: 8 })
+}

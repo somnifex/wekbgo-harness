@@ -11,7 +11,7 @@
             存在自动判断（保留向后兼容）。
 
     认证相关：
-        GRPC_AUTH_TOKEN: 认证 Token，如果设置则启用认证
+        GRPC_AUTH_TOKEN: 显式令牌优先，可使用 DOCREADER_TOKEN_FILE 或双向 TLS
 
 注意：当 GRPC_TLS_ENABLED=true 但任何 TLS 配置项缺失或加载失败时，
 本模块会抛出异常以触发 fail-fast，避免静默降级到明文。
@@ -20,6 +20,8 @@
 import hmac
 import logging
 import os
+import ssl
+from pathlib import Path
 from typing import Optional
 
 import grpc
@@ -36,6 +38,31 @@ def _env_bool(name: str, default: bool = False) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() in ("true", "1", "yes", "on")
+
+
+def requires_client_certificate() -> bool:
+    return _env_bool("GRPC_TLS_ENABLED") and _env_bool(
+        "GRPC_MTLS_REQUIRE_CLIENT_CERT", default=bool(os.getenv("GRPC_TLS_CA"))
+    )
+
+
+def server_token() -> str:
+    token = os.getenv("GRPC_AUTH_TOKEN", "").strip()
+    if token or requires_client_certificate():
+        return token
+    path = os.getenv("DOCREADER_TOKEN_FILE")
+    if path:
+        try:
+            token = Path(path).read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError) as exc:
+            raise TLSConfigError("Cannot read DOCREADER_TOKEN_FILE") from exc
+        if not token:
+            raise TLSConfigError("Empty DOCREADER_TOKEN_FILE")
+        return token
+    if not _env_bool("DOCREADER_ALLOW_UNAUTHENTICATED"):
+        raise TLSConfigError("DocReader requires a token or mutual TLS")
+    logger.warning("Unauthenticated access enabled for isolated development")
+    return ""
 
 
 def load_tls_credentials() -> Optional[grpc.ServerCredentials]:
@@ -66,10 +93,7 @@ def load_tls_credentials() -> Optional[grpc.ServerCredentials]:
         raise TLSConfigError(f"failed to read TLS cert/key: {e}") from e
 
     ca_path = os.getenv("GRPC_TLS_CA")
-    require_client_auth = _env_bool(
-        "GRPC_MTLS_REQUIRE_CLIENT_CERT",
-        default=bool(ca_path),
-    )
+    require_client_auth = requires_client_certificate()
 
     if require_client_auth and not ca_path:
         raise TLSConfigError(
@@ -78,6 +102,7 @@ def load_tls_credentials() -> Optional[grpc.ServerCredentials]:
 
     if ca_path:
         try:
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_verify_locations(cafile=ca_path)
             with open(ca_path, "rb") as f:
                 ca_cert = f.read()
         except OSError as e:
@@ -157,7 +182,7 @@ class AuthInterceptor(grpc.ServerInterceptor):
     """Token 认证拦截器
 
     环境变量配置：
-        GRPC_AUTH_TOKEN: 认证 Token，如果设置则启用认证
+        GRPC_AUTH_TOKEN: 显式令牌优先，可使用 DOCREADER_TOKEN_FILE 或双向 TLS
 
     客户端需要在 metadata 中传递 Token：
         - key: "authorization"
@@ -165,7 +190,7 @@ class AuthInterceptor(grpc.ServerInterceptor):
     """
 
     def __init__(self) -> None:
-        token = os.getenv("GRPC_AUTH_TOKEN") or ""
+        token = server_token()
         self.auth_token: Optional[bytes] = token.encode("utf-8") if token else None
         if self.auth_token:
             if len(self.auth_token) < 16:
@@ -174,7 +199,7 @@ class AuthInterceptor(grpc.ServerInterceptor):
                 )
             logger.info("Token authentication enabled")
         else:
-            logger.warning("Token authentication disabled (GRPC_AUTH_TOKEN not set)")
+            logger.info("Bearer authentication disabled")
 
     def intercept_service(self, continuation, handler_call_details):
         if not self.auth_token:

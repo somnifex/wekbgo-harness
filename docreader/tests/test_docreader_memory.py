@@ -6,10 +6,12 @@ import io
 import logging
 import multiprocessing
 import os
+import secrets
 import sys
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from unittest.mock import patch
 
 import grpc
@@ -28,11 +30,11 @@ def _anonymous_bytes():
         )
 
 
-def _serve(control):
+def _serve(control, token):
     os.environ["DOCREADER_PDF_RENDER_PARALLELISM"] = "1"
     # The 64 MiB fixture must fit both the raw-file and transport budgets.
     os.environ["DOCREADER_GRPC_MAX_FILE_SIZE_MB"] = "80"
-    os.environ["GRPC_AUTH_TOKEN"] = ""
+    os.environ["GRPC_AUTH_TOKEN"] = token
     os.environ["GRPC_TLS_ENABLED"] = "false"
     from docreader import main
 
@@ -40,7 +42,6 @@ def _serve(control):
     real_server = grpc.server
 
     def create_server(pool, **kwargs):
-        kwargs["options"] = [("grpc.max_receive_message_length", 80 * 1024 * 1024)]
         server = real_server(pool, **kwargs)
         add_port = server.add_insecure_port
         port = None
@@ -119,7 +120,9 @@ class DocReaderMemoryTest(unittest.TestCase):
     def test_large_pdf_buffers_are_released_after_rpc(self):
         ctx = multiprocessing.get_context("spawn")
         control, child_control = ctx.Pipe()
-        process = ctx.Process(target=_serve, args=(child_control,))
+        token = secrets.token_hex(32)
+        metadata = (("authorization", f"Bearer {token}"),)
+        process = ctx.Process(target=_serve, args=(child_control, token))
         process.start()
         child_control.close()
         channel = None
@@ -132,10 +135,11 @@ class DocReaderMemoryTest(unittest.TestCase):
             )
             grpc.channel_ready_future(channel).result(timeout=10)
             stub = rpc.DocReaderStub(channel)
+            read_stream = partial(stub.ReadStream, metadata=metadata)
             small = pb.ReadRequest(
                 file_content=_scanned_pdf(), file_name="scan.pdf", file_type="pdf"
             )
-            self.assertEqual(len(list(stub.ReadStream(small, timeout=10))), 2)
+            self.assertEqual(len(list(read_stream(small, timeout=10))), 2)
 
             def memory():
                 control.send("memory")
@@ -165,7 +169,7 @@ class DocReaderMemoryTest(unittest.TestCase):
             for method in ("ReadStream", "Read", "ReadStream", "invalid PDF"):
                 with self.subTest(method=method):
                     if method == "Read":
-                        result = stub.Read(large, timeout=20)
+                        result = stub.Read(large, timeout=20, metadata=metadata)
                         self.assertFalse(result.error)
                         self.assertEqual(len(result.image_refs), 1)
                     else:
@@ -175,7 +179,7 @@ class DocReaderMemoryTest(unittest.TestCase):
                                 file_content=b"not a PDF" + b"A" * (64 * 1024 * 1024),
                                 file_name="broken.pdf", file_type="pdf",
                             )
-                        frames = list(stub.ReadStream(request, timeout=20))
+                        frames = list(read_stream(request, timeout=20))
                         if method == "invalid PDF":
                             self.assertTrue(frames[0].meta.error)
                         else:
@@ -185,13 +189,13 @@ class DocReaderMemoryTest(unittest.TestCase):
                     assert_reclaimed(method)
             with ThreadPoolExecutor(max_workers=2) as clients:
                 calls = [
-                    clients.submit(lambda: list(stub.ReadStream(large, timeout=20)))
+                    clients.submit(lambda: list(read_stream(large, timeout=20)))
                     for _ in range(2)
                 ]
                 for call in calls:
                     self.assertEqual(len(call.result()), 2)
             assert_reclaimed("concurrent ReadStream")
-            self.assertEqual(len(list(stub.ReadStream(small, timeout=10))), 2)
+            self.assertEqual(len(list(read_stream(small, timeout=10))), 2)
         finally:
             if channel is not None:
                 channel.close()

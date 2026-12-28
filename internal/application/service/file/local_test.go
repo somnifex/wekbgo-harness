@@ -2,6 +2,7 @@ package file
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -17,6 +18,31 @@ func TestLocalGetFileURL_NoExternalURL(t *testing.T) {
 	got, err := svc.GetFileURL(context.Background(), "local://1/abc/img.png")
 	require.NoError(t, err)
 	assert.Equal(t, "local://1/abc/img.png", got)
+}
+
+func TestLocalDeleteFileChecksProviderAndBackend(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	path := filepath.Join(root, "7", "kb", "source.pdf")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
+	require.NoError(t, os.WriteFile(path, []byte("original"), 0600))
+	local := NewLocalFileService(root, "")
+	scoped := NewBackendScopedFileService("primary", local)
+	for _, handle := range []string{
+		"minio://7/kb/source.pdf",
+		"storage://primary/minio://7/kb/source.pdf",
+		"storage://other/local://7/kb/source.pdf",
+	} {
+		require.Error(t, scoped.DeleteFile(ctx, handle), handle)
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, "original", string(data))
+	}
+	require.NoError(t, scoped.DeleteFile(ctx, "local://7/kb/source.pdf"))
+	require.NoFileExists(t, path)
+	require.NoError(t, os.WriteFile(path, []byte("second"), 0600))
+	require.NoError(t, scoped.DeleteFile(ctx, "storage://primary/local://7/kb/source.pdf"))
+	require.NoFileExists(t, path)
 }
 
 func TestLocalDeleteFileIsIdempotent(t *testing.T) {

@@ -92,3 +92,71 @@ func TestSearchNodeIntegration(t *testing.T) {
 		})
 	}
 }
+
+func TestGraphSourceIsolationIntegration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	uri := os.Getenv("WEKBGO_NEO4J_TEST_URI")
+	if uri == "" {
+		t.Skip("requires a disposable Neo4j with APOC")
+	}
+	driver, err := neo4j.NewDriver(uri, neo4j.NoAuth())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, driver.Close(ctx)) }()
+	require.NoError(t, driver.VerifyConnectivity(ctx))
+	repo := NewNeo4jRepository(driver).(*Neo4jRepository)
+	kb := fmt.Sprintf("qa_%d", time.Now().UnixNano())
+	a := types.NameSpace{KnowledgeBase: kb, Knowledge: "doc_A"}
+	b := types.NameSpace{KnowledgeBase: kb + "_b", Knowledge: "doc_A"}
+	c := types.NameSpace{KnowledgeBase: kb, Knowledge: "doc_B"}
+	defer func() { require.NoError(t, repo.DelGraph(ctx, []types.NameSpace{a, b, c})) }()
+	add := func(ns types.NameSpace, chunk string) {
+		t.Helper()
+		g := &types.GraphData{
+			Node: []*types.GraphNode{
+				{Name: "Alpha", Chunks: []string{chunk}},
+				{Name: "Beta", Chunks: []string{chunk}},
+			},
+			Relation: []*types.GraphRelation{{Node1: "Alpha", Node2: "Beta", Type: "OWNS"}},
+		}
+		require.NoError(t, repo.AddGraph(ctx, ns, []*types.GraphData{g}))
+	}
+	check := func(ns types.NameSpace, want ...string) {
+		t.Helper()
+		g, e := repo.SearchNode(ctx, ns, []string{"Alpha"})
+		require.NoError(t, e)
+		if len(want) == 0 {
+			if g != nil {
+				require.Empty(t, g.Node)
+				require.Empty(t, g.Relation)
+			}
+			return
+		}
+		require.NotNil(t, g)
+		require.Len(t, g.Node, 2)
+		require.Len(t, g.Relation, 1)
+		for _, n := range g.Node {
+			require.ElementsMatch(t, want, n.Chunks)
+		}
+	}
+	add(a, "chunk1")
+	add(a, "chunk2")
+	add(a, "chunk2")
+	add(b, "chunk3")
+	add(c, "chunk4")
+	check(a, "chunk1", "chunk2")
+	check(types.NameSpace{KnowledgeBase: b.KnowledgeBase}, "chunk3")
+	check(c, "chunk4")
+	require.NoError(t, repo.RemoveGraphChunk(ctx, a, "chunk1"))
+	check(a, "chunk2")
+	require.NoError(t, repo.RemoveGraphChunk(ctx, a, "chunk2"))
+	check(a)
+	check(b, "chunk3")
+	check(c, "chunk4")
+	add(a, "rebuilt")
+	check(a, "rebuilt")
+	require.NoError(t, repo.DelGraph(ctx, []types.NameSpace{a}))
+	check(a)
+	check(b, "chunk3")
+	check(c, "chunk4")
+}

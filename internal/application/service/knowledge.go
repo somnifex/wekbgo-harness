@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/somnifex/wekbgo/internal/application/access"
@@ -81,7 +82,8 @@ type knowledgeService struct {
 	taskPendingRepo interfaces.TaskPendingOpsRepository
 
 	// In-memory fallbacks for Lite mode (no Redis)
-	memFAQProgress      sync.Map // taskID -> *types.FAQImportProgress
+	faqImportMu         sync.Mutex
+	memFAQProgress      sync.Map // taskID -> immutable JSON snapshot
 	memFAQRunningImport sync.Map // kbID -> *runningFAQImportInfo
 	wikiRepo            interfaces.WikiPageRepository
 	wikiService         interfaces.WikiPageService
@@ -821,7 +823,10 @@ func (s *knowledgeService) UpdateKnowledge(ctx context.Context, knowledge *types
 		return err
 	}
 	// if need other fields update, please add here
-	if knowledge.Title != "" {
+	if knowledge.Title != "" && record.Title != knowledge.Title {
+		if err := validateKnowledgeNames(knowledge.Title); err != nil {
+			return err
+		}
 		record.Title = knowledge.Title
 	}
 	if knowledge.DescriptionSpecified {
@@ -1178,4 +1183,15 @@ func (s *knowledgeService) SearchKnowledgeForScopes(ctx context.Context, scopes 
 		return nil, false, 0, nil
 	}
 	return s.repo.SearchKnowledgeInScopes(ctx, scopes, keyword, offset, limit, fileTypes)
+}
+
+const knowledgeNameTooLong = "knowledge_name_too_long"
+
+func validateKnowledgeNames(names ...string) error {
+	for _, name := range names {
+		if utf8.RuneCountInString(name) > 255 {
+			return werrors.NewValidationError("名称不能超过 255 个字符").WithDetails(knowledgeNameTooLong)
+		}
+	}
+	return nil
 }

@@ -74,6 +74,8 @@ type Chat interface {
 
 // ChatConfig is the operator-facing configuration of one chat model.
 type ChatConfig struct {
+	ModelType types.ModelType
+	Billing   api.Billing `json:"-"`
 	Source    types.ModelSource
 	BaseURL   string
 	ModelName string
@@ -99,7 +101,9 @@ func ConfigFromModel(m *types.Model) *ChatConfig {
 		return nil
 	}
 	return &ChatConfig{
+		ModelType:      m.Type,
 		ModelID:        m.ID,
+		Billing:        api.Billing{ChannelID: m.ChannelID},
 		APIKey:         m.Parameters.APIKey,
 		BaseURL:        m.Parameters.BaseURL,
 		ModelName:      m.Name,
@@ -109,7 +113,7 @@ func ConfigFromModel(m *types.Model) *ChatConfig {
 		ExtraConfig:    m.Parameters.ExtraConfig,
 		CustomHeaders:  m.Parameters.CustomHeaders,
 
-		Spec: m.Parameters.Spec,
+		Spec: m.Parameters.GenerationSpec(),
 	}
 }
 
@@ -140,7 +144,7 @@ func Resolve(config *ChatConfig) (*modelruntime.Resolved, error) {
 		Provider:  config.Provider,
 		Model:     config.ModelName,
 		BaseURL:   config.BaseURL,
-		ModelType: types.ModelTypeKnowledgeQA,
+		ModelType: config.kind(),
 		Extra:     config.ExtraConfig,
 		Override:  config.Spec,
 	})
@@ -173,8 +177,9 @@ func NewRemoteChat(config *ChatConfig) (Chat, error) {
 		}
 	}
 
-	endpoint, err := resolved.Endpoint(types.ModelTypeKnowledgeQA, modelruntime.Connection{
+	endpoint, err := resolved.Endpoint(config.kind(), modelruntime.Connection{
 		ModelID:     config.ModelID,
+		Billing:     config.Billing,
 		Credentials: api.Credentials{APIKey: config.APIKey},
 		Headers:     config.CustomHeaders,
 		Extra:       config.ExtraConfig,
@@ -215,4 +220,11 @@ func NewRemoteChat(config *ChatConfig) (Chat, error) {
 	default:
 		return nil, fmt.Errorf("unsupported chat api %q for provider %s", resolved.API, vendor.ID)
 	}
+}
+
+func (c *ChatConfig) kind() types.ModelType {
+	if c.ModelType != "" {
+		return c.ModelType
+	}
+	return types.ModelTypeKnowledgeQA
 }

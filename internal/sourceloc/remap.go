@@ -125,14 +125,55 @@ func RemapBlocks(blocks []types.SourceBlock, oldText, newText string) []types.So
 	// interpolation can manufacture a location for deleted or changed content.
 	oldRunes := []rune(oldText)
 	units := make([]Unit, 0, len(blocks))
+	var exact []types.SourceBlock
+	var shift func(types.SourceBlock) (types.SourceBlock, bool)
 	for _, b := range blocks {
 		if b.Start < 0 || b.End > len(oldRunes) || b.End <= b.Start {
+			continue
+		}
+		// 跨页表格中的短数字可能重复。只对完整且唯一的原行平移字符位置。
+		if strings.HasPrefix(b.Locator.SourceID, "mineru_compatible:") {
+			if shift == nil {
+				shift = exactTableLineShift(oldText, newText)
+			}
+			if mapped, ok := shift(b); ok {
+				exact = append(exact, mapped)
+			}
 			continue
 		}
 		text := normalizeMarkdown(string(oldRunes[b.Start:b.End])).text
 		units = append(units, Unit{Text: text, Locator: b.Locator})
 	}
-	return Align(newText, units)
+	aligned := Align(newText, units)
+	if len(exact) == 0 {
+		return aligned
+	}
+	aligned = append(aligned, exact...)
+	SortBlocks(aligned)
+	return aligned
+}
+
+func exactTableLineShift(before, after string) func(types.SourceBlock) (types.SourceBlock, bool) {
+	a, start, _ := splitLines(before)
+	b, end, _ := splitLines(after)
+	pair := matchLines(a, b)
+	counts := map[string]int{}
+	for _, lines := range [][]string{a, b} {
+		for _, line := range lines {
+			counts[line]++
+		}
+	}
+	return func(block types.SourceBlock) (types.SourceBlock, bool) {
+		i := sort.SearchInts(start, block.Start+1) - 1
+		j := pair[i]
+		if j < 0 || counts[a[i]] != 2 || a[i] != b[j] || block.End > start[i]+runeCount(a[i]) {
+			return block, false
+		}
+		delta := end[j] - start[i]
+		block.Start += delta
+		block.End += delta
+		return block, true
+	}
 }
 
 // splitLines returns each line's comparison key (without its line break or a

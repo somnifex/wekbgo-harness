@@ -5,7 +5,7 @@ function isLoopbackHostname(hostname: string): boolean {
 }
 
 // Native GetAPIBaseURL is the desktop listener. The page global is only a
-// fallback, because any script in the Lite window can overwrite it.
+// fallback, because any script in the Harness window can overwrite it.
 export function preferredDesktopAPIBase(nativeBase?: string | null, injectedBase?: string | null): string {
   const native = (nativeBase ?? '').trim()
   if (native) return native
@@ -13,7 +13,7 @@ export function preferredDesktopAPIBase(nativeBase?: string | null, injectedBase
 }
 
 // The pairing link is a WebSocket the Chrome extension dials. A normal site
-// uses the page origin so a proxy port is preserved. The Lite window is
+// uses the page origin so a proxy port is preserved. The Harness window is
 // wails://wails.localhost, which cannot become ws/wss, so a loopback desktop
 // API base supplies the origin instead.
 export function pairingPageOrigin(pageOrigin: string, apiBase?: string): string {

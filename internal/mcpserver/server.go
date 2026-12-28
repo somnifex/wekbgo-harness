@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -149,13 +150,38 @@ var toolActions = map[string]policy.Action{
 	types.MCPEndpointToolDeleteDocument:     policy.ContentDelete,
 }
 
-func toolAvailable(ctx context.Context, ep *types.MCPEndpoint, name string) bool {
+// Load once for a listing, and reload on each call to honor changed indexes.
+func (s *Server) endpointBases(ctx context.Context, ep *types.MCPEndpoint) []*types.KnowledgeBase {
+	if ep == nil || len(ep.KnowledgeBaseIDs) == 0 || s.kbService == nil {
+		return nil
+	}
+	bases, err := s.kbService.GetKnowledgeBasesByIDsOnly(ctx, ep.KnowledgeBaseIDs)
+	if err != nil {
+		return nil
+	}
+	return bases
+}
+
+func (s *Server) toolAvailable(ctx context.Context, ep *types.MCPEndpoint, bases []*types.KnowledgeBase, name string) bool {
 	action, ok := toolActions[name]
 	if !ok || !ep.HasTool(name) {
 		return false
 	}
-	for _, id := range ep.KnowledgeBaseIDs {
-		if allowed, err := access.CheckPolicy(ctx, id, action); err == nil && allowed {
+	for _, kb := range bases {
+		if kb == nil || !slices.Contains(ep.KnowledgeBaseIDs, kb.ID) {
+			continue
+		}
+		switch name {
+		case types.MCPEndpointToolSearchKnowledge, types.MCPEndpointToolGrepChunks:
+			if !kb.IsVectorEnabled() && !kb.IsKeywordEnabled() {
+				continue
+			}
+		case types.MCPEndpointToolWikiSearch, types.MCPEndpointToolWikiReadPage, types.MCPEndpointToolWikiIndex:
+			if !kb.IsWikiEnabled() {
+				continue
+			}
+		}
+		if allowed, err := access.CheckPolicy(ctx, kb.ID, action); err == nil && allowed {
 			return true
 		}
 	}
@@ -167,9 +193,10 @@ func (s *Server) filterTools(ctx context.Context, all []mcp.Tool) []mcp.Tool {
 	if err != nil {
 		return nil
 	}
+	bases := s.endpointBases(ctx, ep)
 	out := make([]mcp.Tool, 0, len(all))
 	for _, t := range all {
-		if toolAvailable(ctx, ep, t.Name) {
+		if s.toolAvailable(ctx, ep, bases, t.Name) {
 			out = append(out, t)
 		}
 	}
@@ -184,7 +211,7 @@ func (s *Server) guardTool(next server.ToolHandlerFunc) server.ToolHandlerFunc {
 		if err != nil {
 			return mcp.NewToolResultError("unauthorized"), nil
 		}
-		if !toolAvailable(ctx, ep, req.Params.Name) {
+		if !s.toolAvailable(ctx, ep, s.endpointBases(ctx, ep), req.Params.Name) {
 			return mcp.NewToolResultErrorf("tool %q is not enabled on this endpoint", req.Params.Name), nil
 		}
 		if !s.limiter.Allow(ctx, ep.ID, ep.RateLimitPerMinute) {

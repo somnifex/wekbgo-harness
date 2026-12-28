@@ -8,8 +8,8 @@
               <ResourceIcon type="knowledge" :size="24" />
               {{ $t('knowledgeBase.title') }}
             </h2>
-            <div class="header-actions" :class="{ 'header-actions-lite': authStore.isLiteMode }" style="--wails-draggable: no-drag">
-              <ResourceListToolbar v-if="authStore.isLiteMode" hide-scopes v-model="listScope" v-model:query="keyword" />
+            <div class="header-actions" :class="{ 'header-actions-harness': authStore.isHarnessMode }" style="--wails-draggable: no-drag">
+              <ResourceListToolbar v-if="authStore.isHarnessMode" hide-scopes v-model="listScope" v-model:query="keyword" />
               <ResourceSortControl v-model="selectedResourceSort" />
               <t-tooltip :content="$t('knowledgeList.create')" placement="bottom">
                  <t-button theme="primary" size="small" class="header-action-btn"
@@ -22,7 +22,7 @@
           </div>
         </div>
       </div>
-      <ResourceListToolbar v-if="!authStore.isLiteMode" v-model="listScope" v-model:query="keyword" :count-all="kbs.length"
+      <ResourceListToolbar v-if="!authStore.isHarnessMode" v-model="listScope" v-model:query="keyword" :count-all="kbs.length"
       :count-mine="created.length" :count-direct="direct.length" :count-favorites="kbFavoritesCount"
       :count-recents="kbRecentsCount" />
       <div class="kb-list-main">

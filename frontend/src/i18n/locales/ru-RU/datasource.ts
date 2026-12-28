@@ -431,6 +431,7 @@ export default {
     createAndSync: 'Создать и синхронизировать',
     createAndSyncSuccess: 'Источник данных создан, задача синхронизации поставлена в очередь',
     createButSyncFailed: 'Источник данных создан, но не удалось запустить синхронизацию',
+    settingsChanged: 'Источник данных изменён. Обновите страницу и повторите попытку.',
     updateSuccessSyncHint: 'Источник данных обновлён. Редактирование не запускает синхронизацию автоматически; нажмите «Синхронизировать», чтобы импортировать изменения.',
     saveFailed: 'Не удалось сохранить',
     syncHistory: 'История синхронизации',
@@ -575,7 +576,15 @@ export default {
       nextcloud: 'Синхронизация папок и файлов Nextcloud через WebDAV',
       seafile: 'Синхронизация папок и файлов из библиотек Seafile'
     },
+    wecom: {
+      botId: 'ID бота',
+      botSecret: 'Секрет бота',
+      spaces: 'Пространства',
+      selectionRequired: 'Выберите объекты синхронизации',
+      unavailable: 'Ресурс недоступен',
+    },
     connector: {
+      wecom_drive: 'Диск WeCom',
       feishu: 'Feishu (Фэйшу)',
       lark: 'Lark',
       feishu_drive: 'Feishu Drive',
@@ -650,6 +659,7 @@ export default {
       loadNotFoundHint: 'folder_token не существует или удалён. Проверьте токен, скопированный из URL папки Feishu Drive.'
     },
     syncError: {
+      wecom_drive_file_too_large: 'Файл превышает лимит загрузки',
       dingtalk_document_failed: 'Не удалось прочитать документ DingTalk. Проверьте права доступа и повторите синхронизацию.',
       dingtalk_document_too_large: 'Файл DingTalk превышает лимит загрузки 64 MiB и пропущен в этой синхронизации. Сожмите или разделите файл.',
       dingtalk_resource_failed: 'Ресурс DingTalk недоступен. Проверьте права доступа и выбранные ресурсы, затем повторите попытку.',

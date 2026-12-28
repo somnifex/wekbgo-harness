@@ -102,8 +102,8 @@ func isImageExt(ext string) bool {
 	}
 }
 
-func cloneChunkImageInfo(
-	ctx context.Context,
+func (s *knowledgeService) cloneChunkImageInfo(
+	ctx context.Context, sourceKB *types.KnowledgeBase,
 	dstSvc interfaces.FileService,
 	srcImageInfo string,
 
@@ -121,15 +121,19 @@ func cloneChunkImageInfo(
 	}
 
 	for _, img := range images {
-		if img == nil || img.URL == "" {
+		if img == nil || img.URL == "" || !isStoredImageURL(img.URL) {
 			continue
 		}
 		originalMatchedURL := img.OriginalURL == img.URL
 
 		newURL, cached := urlCache[img.URL]
 		if !cached {
+			srcSvc, err := s.resolveFileServiceForPath(ctx, sourceKB, img.URL)
+			if err != nil {
+				return "", copiedURLs, err
+			}
 			newURL, err = copyOwnedObject(
-				ctx, dstSvc, dstSvc, img.URL, knowledgeID,
+				ctx, srcSvc, dstSvc, img.URL, knowledgeID,
 				catalog, types.ResourceRelationExtractedImage)
 			if err != nil {
 				return "", copiedURLs, fmt.Errorf("failed to copy chunk image %q: %w", img.URL, err)
@@ -330,8 +334,8 @@ func (s *knowledgeService) CloneChunk(ctx context.Context, src, dst *types.Knowl
 		// the complete old->new mapping (image objects live in independent
 		// child chunks, so a parent text chunk's ![](url) reference cannot be
 		// rewritten until its child image chunk has been processed).
-		newImageInfo, copied, copyErr := cloneChunkImageInfo(
-			ctx, dstSvc, sourceChunk.ImageInfo, dst.ID, urlCache, s.resourceCatalog)
+		newImageInfo, copied, copyErr := s.cloneChunkImageInfo(
+			ctx, sourceKB, dstSvc, sourceChunk.ImageInfo, dst.ID, urlCache, s.resourceCatalog)
 		copiedURLs = append(copiedURLs, copied...)
 		if copyErr != nil {
 			err = fmt.Errorf("clone chunk image copy failed: %w", copyErr)
@@ -852,8 +856,8 @@ func (s *knowledgeService) cloneFAQKnowledgeBase(
 
 			// Deep-copy extracted images into objects owned by the destination
 			// FAQ knowledge so deleting the source never breaks this clone.
-			newImageInfo, copied, copyErr := cloneChunkImageInfo(
-				ctx, dstSvc, srcChunk.ImageInfo, dstKnowledge.ID, imageURLCache, s.resourceCatalog)
+			newImageInfo, copied, copyErr := s.cloneChunkImageInfo(
+				ctx, srcKB, dstSvc, srcChunk.ImageInfo, dstKnowledge.ID, imageURLCache, s.resourceCatalog)
 			copiedImageURLs = append(copiedImageURLs, copied...)
 			if copyErr != nil {
 				logger.Errorf(ctx, "Failed to copy FAQ chunk images: %v", copyErr)
@@ -1667,7 +1671,7 @@ func (s *knowledgeService) enqueueMovedKnowledge(
 		}
 
 		langfuse.InjectTracing(ctx, &taskPayload)
-		payloadBytes, err := json.Marshal(taskPayload)
+		payloadBytes, err := s.marshalDocumentTask(ctx, knowledge, &taskPayload)
 		if err != nil {
 			return fmt.Errorf("failed to marshal document process payload: %w", err)
 		}

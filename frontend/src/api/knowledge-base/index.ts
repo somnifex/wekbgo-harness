@@ -634,7 +634,7 @@ export function previewKnowledgeFile(id: string) {
   return getDown(`/api/v1/knowledge/${id}/preview`);
 }
 
-/** @param idsQueryString - query string with ids (e.g. ids=xxx&ids=yyy) */
+/** @param idsQueryString 已编码的查询串，每个资料 ID 对应一个 ids 参数。 */
 export function batchQueryKnowledge(idsQueryString: string, kbId?: string, agentId?: string) {
   let qs = idsQueryString;
   if (kbId) qs += `&kb_id=${encodeURIComponent(kbId)}`;
@@ -726,9 +726,9 @@ export function updateKnowledgeBaseTag(
   return put(`/api/v1/knowledge-bases/${kbId}/tags/${tagId}`, data);
 }
 
-export function deleteKnowledgeBaseTag(kbId: string, tagSeqId: number, params?: { force?: boolean }) {
+export function deleteKnowledgeBaseTag(kbId: string, tagId: string, params?: { force?: boolean }) {
   const forceQuery = params?.force ? '?force=true' : '';
-  return del(`/api/v1/knowledge-bases/${kbId}/tags/${tagSeqId}${forceQuery}`);
+  return del(`/api/v1/knowledge-bases/${kbId}/tags/${encodeURIComponent(tagId)}${forceQuery}`);
 }
 
 export function updateKnowledgeTagBatch(data: { updates: Record<string, string[]> }) {

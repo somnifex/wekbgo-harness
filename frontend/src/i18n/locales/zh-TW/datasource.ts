@@ -431,6 +431,7 @@ export default {
     createAndSync: '建立並立即同步',
     createAndSyncSuccess: '資料源建立成功，同步任務已提交',
     createButSyncFailed: '資料源已建立，但觸發同步失敗',
+    settingsChanged: '資料源已更新，請重新整理後再試',
     updateSuccessSyncHint: '資料源更新成功；編輯不會自動觸發同步，如需重新匯入請點擊「同步」。',
     saveFailed: '儲存失敗',
     syncHistory: '同步歷史',
@@ -575,7 +576,15 @@ export default {
       nextcloud: '透過 WebDAV 同步 Nextcloud 中的資料夾與檔案',
       seafile: '同步 Seafile 資料庫中的目錄與檔案'
     },
+    wecom: {
+      botId: '機器人 ID',
+      botSecret: '機器人金鑰',
+      spaces: '空間',
+      selectionRequired: '請選擇同步範圍',
+      unavailable: '資源無法使用',
+    },
     connector: {
+      wecom_drive: '企業微信微盤',
       feishu: '飛書',
       lark: 'Lark（飛書國際版）',
       feishu_drive: '飛書雲盤',
@@ -650,6 +659,7 @@ export default {
       loadNotFoundHint: 'folder_token 不存在或已刪除，請確認從飛書雲盤資料夾 URL 複製的 token 正確。'
     },
     syncError: {
+      wecom_drive_file_too_large: '微盤檔案超過上傳上限',
       dingtalk_document_failed: '無法讀取釘釘文件，請檢查存取權限後重試同步。',
       dingtalk_document_too_large: '釘釘檔案超過 64 MiB 下載上限，本次已略過，請壓縮或分割後再同步。',
       dingtalk_resource_failed: '釘釘資源不可用，請檢查存取權限和已選資源後重試。',

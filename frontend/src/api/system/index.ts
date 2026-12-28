@@ -110,6 +110,9 @@ export interface ParserEngineInfo {
 export type MinerUParseMethod = 'auto' | 'ocr' | 'txt'
 
 export interface ParserEngineConfig {
+  mineru_compatible_base_url?: string
+  mineru_compatible_model?: string
+  mineru_compatible_api_key?: string
   docreader_addr?: string
   docreader_transport?: string
   mineru_endpoint?: string
@@ -156,8 +159,8 @@ export function getParserEngines(): Promise<ParserEnginesResponse> {
 }
 
 /** 使用当前填写的参数检测引擎可用性（不保存），用于填写新参数后即时测试 */
-export function checkParserEngines(config: ParserEngineConfig): Promise<ParserEnginesResponse> {
-  return post('/api/v1/system/parser-engines/check', config)
+export function checkParserEngines(config: ParserEngineConfig, probe = false): Promise<ParserEnginesResponse> {
+  return post('/api/v1/system/parser-engines/check' + (probe ? '?probe=mineru_compatible' : ''), config)
 }
 
 export function getParserEngineConfig(): Promise<{ data: ParserEngineConfig }> {
@@ -490,7 +493,7 @@ export interface ModelRuntimeStat {
 }
 
 /**
- * Runtime queue dashboard payload. `available` is false in Lite mode
+ * Runtime queue dashboard payload. `available` is false in Harness mode
  * (no Redis/asynq) — render an "unavailable in this deployment" state
  * rather than an empty table. Each pool includes both configured per-process
  * concurrency and live cluster capacity/active workers aggregated from asynq

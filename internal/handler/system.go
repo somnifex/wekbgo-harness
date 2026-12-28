@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/hibiken/asynq"
 	"gorm.io/gorm"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	goruntime "runtime"
@@ -20,6 +22,7 @@ import (
 	"github.com/somnifex/wekbgo/internal/application/repository"
 	"github.com/somnifex/wekbgo/internal/application/service"
 	"github.com/somnifex/wekbgo/internal/application/service/file"
+	"github.com/somnifex/wekbgo/internal/application/service/retriever"
 	"github.com/somnifex/wekbgo/internal/config"
 	apperrors "github.com/somnifex/wekbgo/internal/errors"
 	"github.com/somnifex/wekbgo/internal/infrastructure/docparser"
@@ -64,6 +67,7 @@ type SystemHandler struct {
 	// records are removed, unlike a raw Redis deletion.
 	knowledgeSvc       runtimeKnowledgeCanceller
 	storageBackendRepo interfaces.StorageBackendRepository
+	retrieval          interfaces.RetrieveEngineRegistry
 	// startup snapshot for GET /system/capabilities; bound in router.NewRouter.
 	deploymentCapabilities DeploymentCapabilitiesData
 }
@@ -81,6 +85,7 @@ func NewSystemHandler(db *gorm.DB, settings interfaces.SystemSettingRepository, 
 	taskInspector interfaces.TaskInspector,
 	knowledgeSvc interfaces.KnowledgeService,
 	storageBackendRepo interfaces.StorageBackendRepository,
+	retrieval interfaces.RetrieveEngineRegistry,
 	documentProgress *service.DocumentProgressService,
 ) *SystemHandler {
 	return &SystemHandler{db: db, settings: settings, kbService: kb, modelService: models,
@@ -97,6 +102,7 @@ func NewSystemHandler(db *gorm.DB, settings interfaces.SystemSettingRepository, 
 		taskInspector:      taskInspector,
 		knowledgeSvc:       knowledgeSvc,
 		storageBackendRepo: storageBackendRepo,
+		retrieval:          retrieval,
 	}
 }
 
@@ -261,6 +267,9 @@ func (h *SystemHandler) emitAdminAudit(
 		Outcome:     types.AuditOutcomeSuccess,
 		Details:     detailsJSON,
 	}
+	if action == types.AuditActionSystemDocReaderReconnect {
+		entry.TargetType = "docreader"
+	}
 	if target != nil {
 		entry.TargetID = target.ID
 		entry.TargetUserID = target.ID
@@ -369,14 +378,22 @@ func (h *SystemHandler) GetSystemInfo(c *gin.Context) {
 	})
 }
 
-func (h *SystemHandler) getDocReaderConnInfo() (addr, transport string) {
-	addr = strings.TrimSpace(os.Getenv("DOCREADER_ADDR"))
-	transport = strings.TrimSpace(os.Getenv("DOCREADER_TRANSPORT"))
-	if transport == "" {
-		transport = "grpc"
+func (h *SystemHandler) getDocReaderConnInfo() (addr, transport string, connected bool) {
+	if h.documentReader != nil {
+		return h.documentReader.ConnectionInfo()
 	}
-	transport = strings.ToLower(transport)
-	return addr, transport
+	addr, transport, _ = docparser.NormalizeReaderAddress(os.Getenv("DOCREADER_ADDR"), os.Getenv("DOCREADER_TRANSPORT"))
+	return addr, transport, false
+}
+
+func docReaderAuditAddress(addr string) string {
+	if !strings.Contains(addr, "://") {
+		return addr
+	}
+	if u, err := url.Parse(addr); err == nil {
+		return u.Host
+	}
+	return ""
 }
 
 // ListParserEngines returns available document parser engines.
@@ -400,8 +417,7 @@ func (h *SystemHandler) ListParserEngines(c *gin.Context) {
 	overrides := cfg.ToOverridesMap()
 
 	reader := h.documentReader
-	docreaderAddr, docreaderTransport := h.getDocReaderConnInfo()
-	connected := reader != nil && reader.IsConnected()
+	docreaderAddr, docreaderTransport, connected := h.getDocReaderConnInfo()
 	remoteEngines := h.fetchRemoteEngines(c.Request.Context(), reader, overrides)
 	engines := docparser.ListAllEngines(connected, overrides, remoteEngines)
 	c.JSON(200, gin.H{"code": 0, "msg": "success", "data": engines, "docreader_addr": docreaderAddr, "docreader_transport": docreaderTransport, "connected": connected})
@@ -421,47 +437,53 @@ func (h *SystemHandler) ListParserEngines(c *gin.Context) {
 // @x-api-key {"scope":"platform","anyOf":["manage_vector_stores"]}
 // @Router       /system/docreader/reconnect [post]
 func (h *SystemHandler) ReconnectDocReader(c *gin.Context) {
+	ctx := c.Request.Context()
+	allowed := types.IsSystemAdminFromContext(ctx) && types.PrincipalAuthSourceFromContext(ctx) == types.AuthSourceWeb
+	scope, viaKey := types.APIKeyScopeFromContext(ctx)
+	if viaKey {
+		allowed = scope.IsPlatform() && scope.HasCapability(types.APIKeyCapabilityManageVectorStores)
+	}
+	if !allowed {
+		c.JSON(403, gin.H{"code": 1, "msg": "无权修改文档解析服务"})
+		return
+	}
 	var req struct {
 		Addr string `json:"addr" binding:"required"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(400, gin.H{"code": 1, "msg": "请提供 addr 参数"})
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Addr) == "" {
+		c.JSON(400, gin.H{"code": 1, "msg": "请输入文档解析服务地址"})
 		return
 	}
-	addr := strings.TrimSpace(req.Addr)
-	if addr == "" {
-		c.JSON(400, gin.H{"code": 1, "msg": "addr 不能为空"})
-		return
-	}
-
-	// SSRF validation for docreader address
-	if err := secutils.ValidateURLForSSRF(addr); err != nil {
-		logger.Warnf(c.Request.Context(), "SSRF validation failed for docreader addr: %v", err)
-		c.JSON(400, gin.H{"code": 1, "msg": secutils.FormatSSRFError("DocReader 地址", addr, err)})
-		return
-	}
-
 	if h.documentReader == nil {
-		c.JSON(500, gin.H{"code": 1, "msg": "document converter not initialized"})
+		c.JSON(500, gin.H{"code": 1, "msg": "文档解析服务未初始化"})
 		return
 	}
-
-	if err := h.documentReader.Reconnect(addr); err != nil {
-		logger.Errorf(c.Request.Context(), "Failed to reconnect docreader to %s: %v", addr, err)
-		c.JSON(200, gin.H{"code": 1, "msg": fmt.Sprintf("连接失败: %v", err)})
+	oldAddr, oldTransport, _ := h.getDocReaderConnInfo()
+	addr, _, err := docparser.NormalizeReaderAddress(req.Addr, oldTransport)
+	if err != nil || secutils.ValidateURLForSSRF(addr) != nil {
+		c.JSON(400, gin.H{"code": 1, "msg": "文档解析服务地址无效或未获授权"})
 		return
 	}
-
 	var cfg types.ParserEngineConfig
 	if !h.loadPreference(c, service.ParserConfigKey, &cfg) {
 		return
 	}
+	if err := h.documentReader.Reconnect(ctx, addr); err != nil {
+		c.JSON(200, gin.H{"code": 1, "msg": "连接失败", "connected": h.documentReader.IsConnected()})
+		return
+	}
+	current, transport, connected := h.getDocReaderConnInfo()
+	details := map[string]any{"old_addr": docReaderAuditAddress(oldAddr), "new_addr": docReaderAuditAddress(current), "old_transport": oldTransport, "new_transport": transport}
+	if viaKey {
+		details["api_key_id"] = scope.KeyID
+	}
+	h.emitAdminAudit(ctx, types.AuditActionSystemDocReaderReconnect, nil, details)
 	overrides := cfg.ToOverridesMap()
-	remoteEngines := h.fetchRemoteEngines(c.Request.Context(), h.documentReader, overrides)
-	engines := docparser.ListAllEngines(true, overrides, remoteEngines)
-
-	_, docreaderTransport := h.getDocReaderConnInfo()
-	c.JSON(200, gin.H{"code": 0, "msg": "连接成功", "data": engines, "docreader_addr": addr, "docreader_transport": docreaderTransport, "connected": true})
+	engineCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	remoteEngines := h.fetchRemoteEngines(engineCtx, h.documentReader, overrides)
+	engines := docparser.ListAllEngines(connected, overrides, remoteEngines)
+	c.JSON(200, gin.H{"code": 0, "msg": "连接成功", "data": engines, "docreader_addr": current, "docreader_transport": transport, "connected": connected})
 }
 
 // CheckParserEngines runs availability check with the given config overrides (e.g. current form values).
@@ -490,10 +512,16 @@ func (h *SystemHandler) CheckParserEngines(c *gin.Context) {
 	merged := types.MergeParserEngineConfigForUpdate(&body, existing)
 	overrides := merged.ToOverridesMap()
 	reader := h.documentReader
-	docreaderAddr, docreaderTransport := h.getDocReaderConnInfo()
-	connected := reader != nil && reader.IsConnected()
+	docreaderAddr, docreaderTransport, connected := h.getDocReaderConnInfo()
 	remoteEngines := h.fetchRemoteEngines(c.Request.Context(), reader, overrides)
 	engines := docparser.ListAllEngines(connected, overrides, remoteEngines)
+	if c.Query("probe") == docparser.MinerUCompatibleEngineName {
+		for i := range engines {
+			if engines[i].Name == docparser.MinerUCompatibleEngineName {
+				engines[i].Available, engines[i].UnavailableReason = docparser.ProbeMinerUCompatible(c.Request.Context(), merged)
+			}
+		}
+	}
 	c.JSON(200, gin.H{"code": 0, "msg": "success", "data": engines, "docreader_addr": docreaderAddr, "docreader_transport": docreaderTransport, "connected": connected})
 }
 
@@ -506,62 +534,28 @@ func (h *SystemHandler) fetchRemoteEngines(ctx context.Context, reader interface
 	}
 	engines, err := reader.ListEngines(ctx, overrides)
 	if err != nil {
-		logger.Warnf(ctx, "Failed to fetch remote engines from docreader: %v", err)
+		logger.Warnf(ctx, "Failed to fetch remote engines from docreader")
 		return nil
 	}
 	return engines
 }
 
-// getKeywordIndexEngine returns the keyword index engine name
 func (h *SystemHandler) getKeywordIndexEngine() string {
-	retrieveDriver := os.Getenv("RETRIEVE_DRIVER")
-	if retrieveDriver == "" {
-		return ""
-	}
-
-	drivers := strings.Split(retrieveDriver, ",")
-	// Filter out engines that support keyword retrieval
-	keywordEngines := []string{}
-	for _, driver := range drivers {
-		driver = strings.TrimSpace(driver)
-		if h.supportsRetrieverType(driver, types.KeywordsRetrieverType) {
-			keywordEngines = append(keywordEngines, driver)
-		}
-	}
-
-	if len(keywordEngines) == 0 {
-		return ""
-	}
-	return strings.Join(keywordEngines, ", ")
+	return h.activeEngines(types.KeywordsRetrieverType)
+}
+func (h *SystemHandler) getVectorStoreEngine() string {
+	return h.activeEngines(types.VectorRetrieverType)
 }
 
-// getVectorStoreEngine returns the vector store engine name
-func (h *SystemHandler) getVectorStoreEngine() string {
-	// First check config.yaml
-	if h.cfg != nil && h.cfg.VectorDatabase != nil && h.cfg.VectorDatabase.Driver != "" {
-		return h.cfg.VectorDatabase.Driver
-	}
-
-	// Fallback to RETRIEVE_DRIVER for vector support
-	retrieveDriver := os.Getenv("RETRIEVE_DRIVER")
-	if retrieveDriver == "" {
-		return ""
-	}
-
-	drivers := strings.Split(retrieveDriver, ",")
-	// Filter out engines that support vector retrieval
-	vectorEngines := []string{}
-	for _, driver := range drivers {
-		driver = strings.TrimSpace(driver)
-		if h.supportsRetrieverType(driver, types.VectorRetrieverType) {
-			vectorEngines = append(vectorEngines, driver)
+func (h *SystemHandler) activeEngines(kind types.RetrieverType) string {
+	var names []string
+	for _, store := range types.BuildEnvVectorStores(os.Getenv("RETRIEVE_DRIVER"), os.Getenv) {
+		c := retriever.StoreCapabilities(h.retrieval, &store)
+		if (kind == types.VectorRetrieverType && c.Vector) || (kind == types.KeywordsRetrieverType && c.Keyword) {
+			names = append(names, strings.TrimSuffix(strings.TrimPrefix(store.ID, "__env_"), "__"))
 		}
 	}
-
-	if len(vectorEngines) == 0 {
-		return ""
-	}
-	return strings.Join(vectorEngines, ", ")
+	return strings.Join(names, ", ")
 }
 
 // getGraphDatabaseEngine returns the graph database engine name
@@ -570,27 +564,6 @@ func (h *SystemHandler) getGraphDatabaseEngine() string {
 		return ""
 	}
 	return "Neo4j"
-}
-
-// supportsRetrieverType checks if a driver supports a specific retriever type
-// by looking up the retrieverEngineMapping from types package
-func (h *SystemHandler) supportsRetrieverType(driver string, retrieverType types.RetrieverType) bool {
-	// Get the mapping of all supported drivers and their capabilities
-	mapping := types.GetRetrieverEngineMapping()
-
-	// Check if the driver exists in the mapping
-	engines, exists := mapping[driver]
-	if !exists {
-		return false
-	}
-
-	// Check if any of the engine configurations support the requested retriever type
-	for _, engine := range engines {
-		if engine.RetrieverType == retrieverType {
-			return true
-		}
-	}
-	return false
 }
 
 func (h *SystemHandler) activeBackendProviders(c *gin.Context) map[string]bool {
@@ -1888,6 +1861,12 @@ func (h *SystemHandler) mutateRuntimeTask(c *gin.Context, action types.RuntimeTa
 		return
 	}
 
+	ctx := types.WithSelectedRuntimeTask(c.Request.Context(), *task)
+	current, available, err := inspector.GetRuntimeTask(ctx, queue, taskID)
+	if !available || err != nil || !task.SameTask(current) || !current.Allows(action) {
+		c.JSON(http.StatusConflict, gin.H{"error": "Task changed"})
+		return
+	}
 	var auditAction types.AuditAction
 	auditDetails := map[string]string{
 		"task_type":  task.Type,
@@ -1900,10 +1879,10 @@ func (h *SystemHandler) mutateRuntimeTask(c *gin.Context, action types.RuntimeTa
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Business cancellation is unavailable"})
 			return
 		}
-		cancelCtx := c.Request.Context()
+		cancelCtx := ctx
 		if _, err = h.knowledgeSvc.CancelKnowledgeParse(cancelCtx, task.KnowledgeID); err != nil {
 			if isKnowledgeGone(err) {
-				if h.purgeOrphanRuntimeTask(c.Request.Context(), inspector, queue, taskID, task.KnowledgeID) {
+				if h.purgeOrphanRuntimeTask(ctx, inspector, queue, taskID) {
 					logger.Warnf(c.Request.Context(),
 						"cancel runtime queue task queue=%s task=%s: knowledge gone, purged queue record",
 						queue, taskID)
@@ -1918,7 +1897,7 @@ func (h *SystemHandler) mutateRuntimeTask(c *gin.Context, action types.RuntimeTa
 		}
 		auditAction = types.AuditActionSystemQueueTaskCancelled
 	case types.RuntimeTaskActionRunNow:
-		available, err = inspector.RunRuntimeTask(c.Request.Context(), queue, taskID)
+		available, err = inspector.RunRuntimeTask(ctx, queue, taskID)
 		if !available {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Task queue is unavailable"})
 			return
@@ -1930,7 +1909,7 @@ func (h *SystemHandler) mutateRuntimeTask(c *gin.Context, action types.RuntimeTa
 		}
 		auditAction = types.AuditActionSystemQueueTaskRunNow
 	case types.RuntimeTaskActionDelete:
-		available, err = inspector.DeleteRuntimeTask(c.Request.Context(), queue, taskID)
+		available, err = inspector.DeleteRuntimeTask(ctx, queue, taskID)
 		if !available {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Task queue is unavailable"})
 			return
@@ -1963,26 +1942,28 @@ func isKnowledgeGone(err error) bool {
 func (h *SystemHandler) purgeOrphanRuntimeTask(
 	ctx context.Context,
 	inspector interfaces.RuntimeTaskInspector,
-	queue, taskID, knowledgeID string,
+	queue, taskID string,
 ) bool {
-	if h.taskInspector != nil && knowledgeID != "" {
-		if _, _, err := h.taskInspector.CancelTasksForKnowledge(ctx, knowledgeID); err != nil {
-			logger.Warnf(ctx, "purge orphan tasks for knowledge %s: %v", knowledgeID, err)
-		}
+	expected, ok := types.SelectedRuntimeTask(ctx)
+	if !ok {
+		return false
+	}
+	gone := func(err error) bool {
+		return errors.Is(err, asynq.ErrTaskNotFound) || errors.Is(err, asynq.ErrQueueNotFound)
+	}
+	task, available, err := inspector.GetRuntimeTask(ctx, queue, taskID)
+	if !available || err != nil || !expected.SameTask(task) {
+		return available && gone(err)
 	}
 	supported, err := inspector.ForceDeleteRuntimeTask(ctx, queue, taskID)
 	if !supported {
 		return false
 	}
-	if err == nil {
+	if err == nil || gone(err) {
 		return true
 	}
-	// The knowledge-wide sweep may have already removed this task ID.
-	if _, available, getErr := inspector.GetRuntimeTask(ctx, queue, taskID); available && getErr != nil {
-		return true
-	}
-	logger.Warnf(ctx, "force delete orphan task queue=%s task=%s: %v", queue, taskID, err)
-	return false
+	_, available, err = inspector.GetRuntimeTask(ctx, queue, taskID)
+	return available && gone(err)
 }
 
 // MutateRuntimeTask executes a backend-advertised action after re-reading the

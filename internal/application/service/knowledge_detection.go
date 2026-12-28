@@ -180,7 +180,7 @@ func (s *knowledgeService) prepareDetection(ctx context.Context, kb *types.Knowl
 func (s *knowledgeService) createWithDetection(ctx context.Context, k *types.Knowledge, j *detectionTask) (*types.Knowledge, error) {
 	var existing *types.Knowledge
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?,0))", j.KnowledgeBaseID+"/"+j.FileType+"/"+j.FileHash).Error; err != nil {
+		if err := lockDocument(tx, j.KnowledgeBaseID+"/"+j.FileType+"/"+j.FileHash); err != nil {
 			return err
 		}
 		var prior detectionTask
@@ -257,7 +257,7 @@ func insertDetections(db *gorm.DB, id string, d types.DocumentDetection, batch s
 		q = q.Where("id IN ?", d.KnowledgeIDs)
 	}
 	if d.Folder != nil && *d.Folder != "" {
-		q = q.Where("folder_path=? OR starts_with(folder_path,?)", *d.Folder, *d.Folder+"/")
+		q = q.Where("folder_path=? OR substr(folder_path,1,length(?))=?", *d.Folder, *d.Folder+"/", *d.Folder+"/")
 	}
 	if d.From != nil {
 		q = q.Where("created_at>=?", d.From)
@@ -274,9 +274,29 @@ func insertDetections(db *gorm.DB, id string, d types.DocumentDetection, batch s
 func (s *knowledgeService) DispatchDocumentDetections(ctx context.Context) {
 	db := s.db.WithContext(ctx)
 	var jobs []detectionTask
-	err := db.Raw(`WITH due AS (SELECT id FROM knowledge_detection_tasks WHERE status IN ('waiting','running') AND next_run_at<=now() ORDER BY next_run_at,id LIMIT 32 FOR UPDATE SKIP LOCKED)
+	var err error
+	if db.Dialector.Name() == "sqlite" {
+		err = db.Transaction(func(tx *gorm.DB) error {
+			now := time.Now().UTC()
+			if err := tx.Raw(`SELECT l.*,CASE WHEN l.target_id<>'' AND NOT EXISTS (SELECT 1 FROM knowledges t WHERE t.id=l.target_id AND t.knowledge_base_id=l.knowledge_base_id AND t.deleted_at IS NULL AND t.parse_status<>'deleting') THEN 'cancelled' ELSE k.parse_status END AS parse_status
+ FROM knowledge_detection_tasks l LEFT JOIN knowledges k ON k.id=l.knowledge_id AND k.knowledge_base_id=l.knowledge_base_id AND k.deleted_at IS NULL
+ WHERE l.status IN ('waiting','running') AND l.next_run_at<=? ORDER BY l.next_run_at,l.id LIMIT 32`, now).Scan(&jobs).Error; err != nil {
+				return err
+			}
+			if len(jobs) == 0 {
+				return nil
+			}
+			ids := make([]string, len(jobs))
+			for i := range jobs {
+				ids[i] = jobs[i].ID
+			}
+			return tx.Exec("UPDATE knowledge_detection_tasks SET next_run_at=? WHERE id IN ? AND status IN ('waiting','running') AND next_run_at<=?", now.Add(time.Minute), ids, now).Error
+		})
+	} else {
+		err = db.Raw(`WITH due AS (SELECT id FROM knowledge_detection_tasks WHERE status IN ('waiting','running') AND next_run_at<=now() ORDER BY next_run_at,id LIMIT 32 FOR UPDATE SKIP LOCKED)
  , leased AS (UPDATE knowledge_detection_tasks t SET next_run_at=now()+interval '1 minute' FROM due WHERE t.id=due.id RETURNING t.*)
- SELECT l.*,CASE WHEN l.target_id<>'' AND NOT EXISTS (SELECT FROM knowledges t WHERE t.id=l.target_id AND t.knowledge_base_id=l.knowledge_base_id AND t.deleted_at IS NULL AND t.parse_status<>'deleting') THEN 'cancelled' ELSE k.parse_status END AS parse_status FROM leased l LEFT JOIN knowledges k ON k.id=l.knowledge_id AND k.knowledge_base_id=l.knowledge_base_id AND k.deleted_at IS NULL`).Scan(&jobs).Error
+ SELECT l.*,CASE WHEN l.target_id<>'' AND NOT EXISTS (SELECT 1 FROM knowledges t WHERE t.id=l.target_id AND t.knowledge_base_id=l.knowledge_base_id AND t.deleted_at IS NULL AND t.parse_status<>'deleting') THEN 'cancelled' ELSE k.parse_status END AS parse_status FROM leased l LEFT JOIN knowledges k ON k.id=l.knowledge_id AND k.knowledge_base_id=l.knowledge_base_id AND k.deleted_at IS NULL`).Scan(&jobs).Error
+	}
 	if err != nil {
 		logger.Errorf(ctx, "document detection dispatch: %v", err)
 		return
@@ -285,39 +305,48 @@ func (s *knowledgeService) DispatchDocumentDetections(ctx context.Context) {
 		base := db.Model(&detectionTask{}).Where("id=? AND attempt=? AND status IN ('waiting','running')", j.ID, j.Attempt)
 		switch j.ParseStatus {
 		case types.ParseStatusCompleted:
-			res := base.Updates(map[string]any{"status": "running", "next_run_at": time.Now().Add(20 * time.Minute), "attempt": j.Attempt + 1})
+			res := base.Updates(map[string]any{"status": "running", "next_run_at": time.Now().UTC().Add(20 * time.Minute), "attempt": j.Attempt + 1})
 			if res.RowsAffected != 1 {
 				continue
 			}
 			data, _ := json.Marshal(detectionPayload{j.ID, j.Attempt + 1})
 			if _, err := s.task.Enqueue(asynq.NewTask(types.TypeDocumentDetection, data, asynq.Queue(types.QueueMaintenance), asynq.Timeout(15*time.Minute), asynq.MaxRetry(0))); err != nil {
-				db.Model(&detectionTask{}).Where("id=? AND attempt=? AND status='running'", j.ID, j.Attempt+1).Updates(map[string]any{"status": "waiting", "next_run_at": time.Now().Add(10 * time.Second)})
+				db.Model(&detectionTask{}).Where("id=? AND attempt=? AND status='running'", j.ID, j.Attempt+1).Updates(map[string]any{"status": "waiting", "next_run_at": time.Now().UTC().Add(10 * time.Second)})
 			}
 		case types.ParseStatusProcessing, types.ParseStatusPending, types.ParseStatusFinalizing:
-			base.Update("next_run_at", time.Now().Add(10*time.Second))
+			base.Update("next_run_at", time.Now().UTC().Add(10*time.Second))
 		case types.ParseStatusFailed:
-			base.Updates(map[string]any{"status": "failed", "error_message": "parse_failed", "updated_at": time.Now()})
+			base.Updates(map[string]any{"status": "failed", "error_message": "parse_failed", "updated_at": time.Now().UTC()})
 		default:
-			base.Updates(map[string]any{"status": "cancelled", "updated_at": time.Now()})
+			base.Updates(map[string]any{"status": "cancelled", "updated_at": time.Now().UTC()})
 		}
 	}
 }
 
 func (s *knowledgeService) recoverDocumentTasks(ctx context.Context) {
 	db := s.db.WithContext(ctx)
-	if err := db.Exec(`UPDATE knowledge_update_items i SET status=CASE WHEN k.parse_status IN ('pending','failed') THEN 'pending' ELSE 'independent' END,
-	 revision=revision+1 FROM knowledges k WHERE i.status='submitting' AND i.processed_at<now()-interval '20 minutes'
-	 AND k.id=i.target_id AND k.knowledge_base_id=i.knowledge_base_id`).Error; err != nil {
+	if err := db.Exec(`UPDATE knowledge_update_items AS i SET status=CASE WHEN k.parse_status IN ('pending','failed') THEN 'pending' ELSE 'independent' END,
+	 revision=revision+1 FROM knowledges k WHERE i.status='submitting' AND i.processed_at<?
+	 AND k.id=i.target_id AND k.knowledge_base_id=i.knowledge_base_id`, time.Now().UTC().Add(-20*time.Minute)).Error; err != nil {
 		logger.Warnf(ctx, "recover document copies: %v", err)
 	}
 	var rows []detectionTask
-	err := db.Raw(`WITH due AS (SELECT t.id FROM knowledge_detection_tasks t JOIN knowledges k
+	var err error
+	if db.Dialector.Name() == "sqlite" {
+		now := time.Now().UTC()
+		err = db.Raw(`UPDATE knowledge_detection_tasks SET status='cancelled',next_run_at=? WHERE id IN (
+ SELECT t.id FROM knowledge_detection_tasks t JOIN knowledges k ON k.id=t.knowledge_id AND k.knowledge_base_id=t.knowledge_base_id
+ AND k.version_stage AND k.deleted_at IS NULL WHERE t.target_id<>'' AND t.status IN ('cancelled','failed') AND t.next_run_at<=?
+ AND (t.status='cancelled' OR t.updated_at<?) AND k.parse_status NOT IN ('processing','finalizing') ORDER BY t.updated_at,t.id LIMIT 8) RETURNING *`, now.Add(20*time.Minute), now, now.Add(-7*24*time.Hour)).Scan(&rows).Error
+	} else {
+		err = db.Raw(`WITH due AS (SELECT t.id FROM knowledge_detection_tasks t JOIN knowledges k
 	 ON k.id=t.knowledge_id AND k.knowledge_base_id=t.knowledge_base_id AND k.version_stage AND k.deleted_at IS NULL
 	 WHERE t.target_id<>'' AND t.status IN ('cancelled','failed') AND t.next_run_at<=now()
 	 AND (t.status='cancelled' OR t.updated_at<now()-interval '7 days') AND k.parse_status NOT IN ('processing','finalizing')
 	 ORDER BY t.updated_at LIMIT 8 FOR UPDATE OF t SKIP LOCKED)
 	 UPDATE knowledge_detection_tasks t SET status='cancelled',next_run_at=now()+interval '20 minutes'
 	 FROM due WHERE t.id=due.id RETURNING t.*`).Scan(&rows).Error
+	}
 	if err != nil {
 		logger.Warnf(ctx, "find expired versions: %v", err)
 		return
@@ -358,7 +387,7 @@ func (s *knowledgeService) ProcessDocumentDetection(ctx context.Context, t *asyn
 		}
 		logger.Errorf(ctx, "detection %s: %v", j.ID, err)
 	}
-	return db.Model(&detectionTask{}).Where("id=? AND attempt=? AND status='running'", id, j.Attempt).Updates(map[string]any{"status": status, "error_message": j.Warning, "updated_at": time.Now()}).Error
+	return db.Model(&detectionTask{}).Where("id=? AND attempt=? AND status='running'", id, j.Attempt).Updates(map[string]any{"status": status, "error_message": j.Warning, "updated_at": time.Now().UTC()}).Error
 }
 
 func lockDetection(tx *gorm.DB, j detectionTask) error {

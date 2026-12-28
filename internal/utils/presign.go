@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"github.com/somnifex/wekbgo/internal/storagepath"
 	"net/url"
 	"os"
 	"strconv"
@@ -54,6 +55,9 @@ func signPayload(key []byte, filePath string, expires int64) string {
 //
 // Returns ("", error) if the signing key is not configured.
 func SignFileURL(baseURL, filePath string, ttl time.Duration) (string, error) {
+	if err := ValidateKBScopedStoragePath(filePath); err != nil {
+		return "", err
+	}
 	key := getPresignKey()
 	if key == nil {
 		return "", fmt.Errorf("presign: SYSTEM_AES_KEY not configured")
@@ -80,6 +84,9 @@ func SignFileURL(baseURL, filePath string, ttl time.Duration) (string, error) {
 // VerifyFileURLSig checks the HMAC signature and expiry of a presigned URL.
 // Returns true only if the signature is valid and the URL has not expired.
 func VerifyFileURLSig(filePath string, expiresStr, sig string) bool {
+	if ValidateKBScopedStoragePath(filePath) != nil {
+		return false
+	}
 	key := getPresignKey()
 	if key == nil {
 		return false
@@ -101,44 +108,8 @@ func VerifyFileURLSig(filePath string, expiresStr, sig string) bool {
 }
 
 func ValidateKBScopedStoragePath(filePath string) error {
-	if !validStorageKey(filePath) {
+	if !storagepath.ValidObject(filePath) {
 		return fmt.Errorf("invalid storage path")
 	}
 	return nil
-}
-
-// storageBackendScheme wraps a provider:// path with the concrete instance id:
-// storage://<backendID>/<provider>://...  It is duplicated here (rather than
-// reusing types.ParseStorageBackendPath) because internal/types already imports
-// internal/utils, so a reverse import would create a cycle.
-const storageBackendScheme = "storage://"
-
-// unwrapStorageBackendPath strips a leading storage://<backendID>/ wrapper and
-// returns the inner provider:// path. Non-wrapped paths are returned unchanged.
-func unwrapStorageBackendPath(filePath string) string {
-	if !strings.HasPrefix(filePath, storageBackendScheme) {
-		return filePath
-	}
-	rest := strings.TrimPrefix(filePath, storageBackendScheme)
-	parts := strings.SplitN(rest, "/", 2)
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return filePath
-	}
-	return parts[1]
-}
-func validStorageKey(filePath string) bool {
-	_, rest, ok := strings.Cut(unwrapStorageBackendPath(filePath), "://")
-	if !ok {
-		return false
-	}
-	parts := strings.Split(rest, "/")
-	if len(parts) < 2 {
-		return false
-	}
-	for _, part := range parts {
-		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "\\?#\x00") {
-			return false
-		}
-	}
-	return true
 }

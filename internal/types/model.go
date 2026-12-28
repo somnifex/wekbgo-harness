@@ -166,6 +166,28 @@ type ModelSpecOverride struct {
 	Compat map[string]any `yaml:"compat,omitempty" json:"compat,omitempty"`
 }
 
+// GenerationSpec keeps older row-level limits when no equivalent spec
+// override was supplied. The returned value never mutates the stored row.
+func (p ModelParameters) GenerationSpec() *ModelSpecOverride {
+	if p.ContextWindow <= 0 && p.MaxOutputTokens <= 0 && !p.SupportsVision {
+		return p.Spec
+	}
+	var spec ModelSpecOverride
+	if p.Spec != nil {
+		spec = *p.Spec
+	}
+	if spec.ContextWindow == 0 {
+		spec.ContextWindow = p.ContextWindow
+	}
+	if spec.MaxOutputTokens == 0 {
+		spec.MaxOutputTokens = p.MaxOutputTokens
+	}
+	if p.SupportsVision && len(spec.Input) == 0 {
+		spec.Input = []string{"text", "image"}
+	}
+	return &spec
+}
+
 // CompatJSON renders Compat for the catalog decoder; nil when unset.
 func (o *ModelSpecOverride) CompatJSON() json.RawMessage {
 	if o == nil || len(o.Compat) == 0 {

@@ -17,6 +17,7 @@ const SYSTEM_GLOBAL_AUDIT_ACTION_LABELS_EN: Record<string, string> = {
   'account.close': 'Account closed',
   'rbac.access_denied': 'Access denied',
   'system.setting_changed': 'System setting changed',
+  'system.docreader_reconnect': 'Reconnect document parser',
   'system.admin_promoted': 'System admin granted',
   'system.api_key_created': 'Platform API key created',
   'system.api_key_revoked': 'Platform API key revoked',

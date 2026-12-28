@@ -2,8 +2,10 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/somnifex/wekbgo/internal/application/access"
 	"github.com/somnifex/wekbgo/internal/application/access/policy"
@@ -179,8 +181,9 @@ func (h *DataSourceHandler) ListDataSources(c *gin.Context) {
 // @Produce json
 // @Param id path string true "Data source ID"
 // @Param request body types.DataSource true "Updated configuration"
-// @Success 200 {object} types.DataSource
+// @Success 200 {object} dto.DataSourceResponse
 // @Failure 400 {object} map[string]string
+// @Failure 409 {object} map[string]string "数据源已更新"
 // @Security Bearer
 // @Security ApiKeyAuth
 // @x-api-key {"scope":"application","anyOf":["manage_datasources"]}
@@ -206,6 +209,10 @@ func (h *DataSourceHandler) UpdateDataSource(c *gin.Context) {
 
 	req.KnowledgeBaseID = existing.KnowledgeBaseID
 	ds, err := h.service.UpdateDataSource(ctx, &req)
+	if errors.Is(err, types.ErrDataSourceSettingsConflict) {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -322,6 +329,10 @@ func (h *DataSourceHandler) ValidateCredentials(c *gin.Context) {
 // @Produce json
 // @Param id path string true "Data source ID" extensions(x-agent=data_source_id)
 // @Param parent_id query string false "Parent resource ExternalID; empty lists the top level" extensions(x-agent)
+// @Param page_size query int false "Page length, 1 to 100" minimum(1) maximum(100)
+// @Param cursor query string false "Opaque continuation token"
+// @Param query query string false "Drive search keywords"
+// @Description Requests with page_size, cursor or query return ResourcePage with resources and next_cursor.
 // @Success 200 {object} []types.Resource
 // @Failure 400 {object} map[string]string
 // @x-agent {"id":"data_source.list_resources","risk":"read","role":"admin","max_items":200}
@@ -341,6 +352,22 @@ func (h *DataSourceHandler) ListAvailableResources(c *gin.Context) {
 		return
 	}
 
+	params := c.Request.URL.Query()
+	if params.Has("page_size") || params.Has("cursor") || params.Has("query") {
+		size, err := strconv.Atoi(c.DefaultQuery("page_size", "100"))
+		cursor, query := c.Query("cursor"), c.Query("query")
+		if err != nil || size < 1 || size > 100 || len(parentID) > 520 || strings.TrimSpace(parentID) != parentID || len(cursor) > 4096 || strings.TrimSpace(cursor) != cursor || strings.ContainsAny(cursor, "\r\n\x00") || len(query) > 512 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid resource page"})
+			return
+		}
+		page, err := h.service.ListResourcePage(ctx, id, parentID, cursor, query, size)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Could not list resource page"})
+			return
+		}
+		c.JSON(http.StatusOK, page)
+		return
+	}
 	resources, err := h.service.ListAvailableResources(ctx, id, parentID)
 	if err != nil {
 		c.JSON(

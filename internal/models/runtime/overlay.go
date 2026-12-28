@@ -240,7 +240,7 @@ func applyOverlayProvider(v *Provider, p OverlayProvider, baseDir string) error 
 		for k, val := range p.Headers {
 			headers[k] = interpolateEnv(val)
 		}
-		v.Headers = headers
+		v.DeploymentHeaders = headers
 	}
 	if p.Auth != "" {
 		v.Auth = p.Auth
@@ -453,6 +453,37 @@ func upsertOverlayModel(target *[]models.ModelSpec, raw json.RawMessage, fresh b
 	}
 	if spec.ID == "" {
 		return fmt.Errorf("model without id")
+	}
+	for protocol, raw := range spec.AlternateCompat {
+		var dest any
+		switch protocol {
+		case api.APIOpenAICompletions:
+			dest = &api.OpenAICompletionsCompat{}
+		case api.APIOpenAIResponses:
+			dest = &api.OpenAIResponsesCompat{}
+		case api.APIAnthropicMessages:
+			dest = &api.AnthropicMessagesCompat{}
+		case api.APIGoogleGenerativeAI:
+			dest = &api.GoogleGenerativeAICompat{}
+		default:
+			return fmt.Errorf("model %s: unknown alternate_compat protocol %q", spec.ID, protocol)
+		}
+		if err := DecodeCompat(raw, dest); err != nil {
+			return fmt.Errorf("model %s alternate_compat.%s: %w", spec.ID, protocol, err)
+		}
+	}
+	if spec.Type == types.ModelTypeASR || spec.Type == types.ModelTypeEmbedding || spec.Type == types.ModelTypeRerank {
+		var overlay struct {
+			Path string `json:"path"`
+		}
+		if len(spec.Compat) > 0 {
+			if err := json.Unmarshal(spec.Compat, &overlay); err != nil {
+				return err
+			}
+			if err := validateProtocolPath(overlay.Path); err != nil {
+				return fmt.Errorf("model %s: %w", spec.ID, err)
+			}
+		}
 	}
 	if fresh {
 		entries = append(entries, spec)

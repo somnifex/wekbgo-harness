@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 )
 
 // A MinerU result package arrives over the network from a third-party parse API
@@ -33,6 +34,13 @@ const (
 // errResultPackageTooLarge marks a result package over one of the caps above.
 var errResultPackageTooLarge = errors.New("result package exceeds maximum size")
 
+func readProbeLimit(limit int64) int64 {
+	if limit == math.MaxInt64 {
+		return limit
+	}
+	return limit + 1
+}
+
 // readResultPackage reads a downloaded result package, refusing anything larger
 // than limit instead of buffering it. A non-positive limit falls back to
 // maxResultPackageBytes.
@@ -44,12 +52,12 @@ func readResultPackage(body io.Reader, limit int64) ([]byte, error) {
 	if limit <= 0 {
 		limit = maxResultPackageBytes
 	}
-	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	data, err := io.ReadAll(io.LimitReader(body, readProbeLimit(limit)))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w (%d bytes)", errResultPackageTooLarge, limit)
+		return nil, fmt.Errorf("%w (%d bytes, %s)", errResultPackageTooLarge, limit, mineruMaxZipBytesEnv)
 	}
 	return data, nil
 }
@@ -64,19 +72,19 @@ func readZipEntryCapped(f *zip.File, limit int64) ([]byte, error) {
 		limit = maxZipEntryBytes
 	}
 	if f.UncompressedSize64 > uint64(limit) {
-		return nil, fmt.Errorf("%w: entry %q declares %d bytes", errResultPackageTooLarge, f.Name, f.UncompressedSize64)
+		return nil, fmt.Errorf("%w ("+mineruMaxZipEntryBytesEnv+"): entry %q declares %d bytes", errResultPackageTooLarge, f.Name, f.UncompressedSize64)
 	}
 	rc, err := f.Open()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rc.Close() }()
-	data, err := io.ReadAll(io.LimitReader(rc, limit+1))
+	data, err := io.ReadAll(io.LimitReader(rc, readProbeLimit(limit)))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w: entry %q expands past %d bytes", errResultPackageTooLarge, f.Name, limit)
+		return nil, fmt.Errorf("%w ("+mineruMaxZipEntryBytesEnv+"): entry %q expands past %d bytes", errResultPackageTooLarge, f.Name, limit)
 	}
 	return data, nil
 }

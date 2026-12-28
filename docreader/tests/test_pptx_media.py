@@ -2,8 +2,10 @@ import base64
 import io
 import re
 import shutil
+import tempfile
 import unittest
 import zipfile
+from pathlib import Path
 from unittest.mock import patch
 
 from lxml import etree
@@ -113,7 +115,7 @@ class TestPptxMediaAssociation(unittest.TestCase):
         data = rewrite_archive(deck([RED, BLUE]), corrupt_first=True)
         # A missing converter is a supported deployment condition. The bad
         # PNG still exercises Pillow's actual decode failure.
-        with patch.object(pptx_media, "_find_convert", return_value=None):
+        with patch.object(pptx_media, "_rasterize_with_imagemagick", side_effect=AssertionError):
             markdown, images = fallback(data)
         self.assertEqual(image_colors(markdown, images), [None, BLUE])
 
@@ -277,7 +279,28 @@ class TestPptxMediaBrokenPictureRelationships(unittest.TestCase):
 
 
 class TestPptxMediaRealFallback(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("convert"), "ImageMagick is not installed")
+    @unittest.skipUnless(shutil.which("soffice") and shutil.which("convert"), "requires LibreOffice and ImageMagick")
+    def test_wmf_with_text_renders_to_png(self):
+        # Export a text-only slide so the WMF decoder must resolve its fallback font.
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp, "title.pptx")
+            deck = Presentation()
+            slide = deck.slides.add_slide(deck.slide_layouts[0])
+            slide.shapes.title.text = "OfficeMarker"
+            deck.save(source)
+            _, err, code = pptx_media.SandboxExecutor().execute_in_sandbox([
+                shutil.which("soffice"), "--headless", "-env:UserInstallation=" + Path(tmp, "profile").as_uri(),
+                "--convert-to", "wmf", "--outdir", tmp, str(source),
+            ])
+            self.assertEqual(code, 0, err)
+            png_data = pptx_media.rasterize_media_bytes("title.wmf", source.with_suffix(".wmf").read_bytes())
+            self.assertIsNotNone(png_data)
+            with Image.open(io.BytesIO(png_data)) as image:
+                self.assertEqual(image.format, "PNG")
+                low, high = image.convert("L").getextrema()
+                self.assertLess(low, high)
+
+    @unittest.skipUnless(shutil.which("rsvg-convert"), "rsvg-convert is not installed")
     def test_svg_fallback_preserves_picture_order(self):
         # SVG is valid Office media, but Pillow cannot identify it. That makes
         # pinned MarkItDown 0.1.3 naturally enter the actual fallback path.

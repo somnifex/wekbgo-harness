@@ -149,16 +149,19 @@ func (h *HousekeepingService) Stop() {
 
 // StopWithin is Stop with a bound. timeout <= 0 waits for the in-flight sweep.
 func (h *HousekeepingService) StopWithin(timeout time.Duration) {
+	if done := h.BeginStop(); done != nil && !runtime.WaitFor(done, timeout) {
+		logger.Warnf(context.Background(), "[Housekeeping] in-flight sweep still running after %s; continuing shutdown", timeout)
+	}
+}
+
+func (h *HousekeepingService) BeginStop() <-chan struct{} {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !h.started {
-		return
-	}
-	if !runtime.WaitFor(h.cron.Stop().Done(), timeout) {
-		logger.Warnf(context.Background(),
-			"[Housekeeping] in-flight sweep still running after %s; continuing shutdown", timeout)
+		return nil
 	}
 	h.started = false
+	return h.cron.Stop().Done()
 }
 
 // runSweep is exported on the type for testability — tests can drive a

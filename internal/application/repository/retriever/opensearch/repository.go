@@ -20,41 +20,18 @@ import (
 	"github.com/somnifex/wekbgo/internal/types/interfaces"
 )
 
-// EngineAwareNormalizer applies the documented per-engine cosine-score
-// formula. (Repository implements interfaces.RetrieveEngineRepository for
-// OpenSearch k-NN. Safe for concurrent use after construction: all fields
-// except the once / initErr maps are read-only after NewRepository returns;
-// per-dimension index initialization is guarded by sync.Once.
-//
-// Lifecycle: NewRepository validates connectivity + cluster version +
-// k-NN plugin, but does NOT create any index. Index creation happens
-// lazily on first Save / BatchSave / Retrieve once the embedding
-// dimension is known (see ensureReady — per-dimension index naming).
-//
-// Concurrency: A single Repository instance is shared across N goroutines
-// concurrently retrieving from the same store (the multi-store fan-out
-// dispatcher in the service layer). The struct is therefore designed to
-// be allocation-stable after construction; the only mutable state is the
-// sync.Once + initErr maps, each guarded by its own mutex.
-//
-// CRITICAL INVARIANT: initErr[dim] = err must be written INSIDE the
-// once.Do closure — moving it outside opens a TOCTOU where a concurrent
-// caller reads zero before the first caller persists.
+type indexAttempt struct {
+	once sync.Once
+	err  error
+}
+
+// Repository initializes alias-backed indices lazily, once per dimension.
 type Repository struct {
 	client    *osapi.Client
 	baseIndex string      // pre-suffix base name, e.g. "wekbgo_abcdef012345"
 	cfg       internalCfg // immutable after construction (value, not pointer)
 
-	// Per-dimension lazy initialization. ensureReady(ctx, dim) inserts an
-	// entry the first time dim is seen, runs the create-index work inside
-	// sync.Once, and persists any permanent error so subsequent callers
-	// see the same failure without re-attempting the PUT. Transient
-	// errors (ErrTransport, ErrCircuitBreaker) are NOT persisted — the
-	// next caller retries.
-	onceMu  sync.Mutex
-	once    map[int]*sync.Once
-	initMu  sync.Mutex
-	initErr map[int]error
+	attempts sync.Map // dimension -> *indexAttempt
 
 	// Lazy init state for the dim-less keyword-only index used by the
 	// no-embedding path (concurrentBatchSaveNoEmbedding in the service
@@ -142,8 +119,6 @@ func NewRepository(
 		client:    client,
 		baseIndex: base,
 		cfg:       icfg,
-		once:      make(map[int]*sync.Once),
-		initErr:   make(map[int]error),
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -153,25 +128,7 @@ func NewRepository(
 	return r, nil
 }
 
-// ensureReady creates the per-dimension index (alias-backed) the first
-// time a given embedding dimension is seen. Concurrent callers for the
-// same dim block on the same sync.Once.
-//
-// Transient vs permanent error handling:
-//   - PERMANENT failures (ErrConfigInvalid, ErrAuth, ErrVersionUnsupported,
-//     ErrDimensionMismatch) are persisted in initErr[dim] and re-served to
-//     all future callers without retry — caller must restart or fix config.
-//   - TRANSIENT failures (ErrTransport, ErrCircuitBreaker) are NOT
-//     persisted; the sync.Once is reset for that dim so the next caller
-//     can retry. This prevents a single cluster blip from permanently
-//     locking out a dim.
-//
-// Caller MUST pass a real ctx; nil is rejected. dim must be in (0, 16000]
-// (OpenSearch knn_vector hard limit).
-//
-// CRITICAL INVARIANT: initErr[dim] = err is written INSIDE the once.Do
-// closure. Moving it outside opens a TOCTOU where a concurrent caller
-// reads zero before the first caller persists.
+// All waiters see the same outcome. Only later callers retry transient failures.
 func (r *Repository) ensureReady(ctx context.Context, dim int) error {
 	if ctx == nil {
 		return fmt.Errorf("opensearch: ensureReady requires non-nil ctx")
@@ -181,35 +138,15 @@ func (r *Repository) ensureReady(ctx context.Context, dim int) error {
 			dim, ErrDimensionMismatch)
 	}
 
-	r.onceMu.Lock()
-	once, ok := r.once[dim]
-	if !ok {
-		once = &sync.Once{}
-		r.once[dim] = once
-	}
-	r.onceMu.Unlock()
-
-	once.Do(func() {
-		err := r.createIndexAndAlias(ctx, dim)
-		if err != nil && isTransientErr(err) {
-			// Do NOT persist transient errors. Reset the sync.Once so
-			// the next caller retries (requires once map mutation).
-			r.onceMu.Lock()
-			delete(r.once, dim)
-			r.onceMu.Unlock()
-			// Fall through — caller still sees this attempt's err.
+	entry, _ := r.attempts.LoadOrStore(dim, &indexAttempt{})
+	attempt := entry.(*indexAttempt)
+	attempt.once.Do(func() {
+		attempt.err = r.createIndexAndAlias(ctx, dim)
+		if isTransientErr(attempt.err) {
+			r.attempts.CompareAndDelete(dim, attempt)
 		}
-		r.initMu.Lock()
-		if err == nil || !isTransientErr(err) {
-			r.initErr[dim] = err // nil on success, persist permanent failures
-		}
-		r.initMu.Unlock()
 	})
-
-	r.initMu.Lock()
-	err := r.initErr[dim]
-	r.initMu.Unlock()
-	return err
+	return attempt.err
 }
 
 // indexAlias returns the alias name for a given dimension. All reads /

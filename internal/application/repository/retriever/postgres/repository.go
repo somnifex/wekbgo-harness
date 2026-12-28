@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/pgvector/pgvector-go"
 	"github.com/somnifex/wekbgo/internal/common"
 	"github.com/somnifex/wekbgo/internal/logger"
+	"github.com/somnifex/wekbgo/internal/searchutil"
 	"github.com/somnifex/wekbgo/internal/types"
 	"github.com/somnifex/wekbgo/internal/types/interfaces"
 	"gorm.io/gorm"
@@ -247,7 +249,7 @@ func (g *pgRepository) KeywordsRetrieve(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	conds := make([]clause.Expression, 0)
+	conds := []clause.Expression{clause.Expr{SQL: searchutil.LiveIndexRow("embeddings")}}
 
 	// KnowledgeBaseIDs and KnowledgeIDs use AND logic
 	// - If only KnowledgeBaseIDs: search entire knowledge bases
@@ -354,11 +356,21 @@ func (g *pgRepository) VectorRetrieve(ctx context.Context,
 		len(params.Embedding), params.TopK, params.Threshold)
 
 	dimension := len(params.Embedding)
+	// pgvector can store wider halfvec values than HNSW can index.
+	if dimension == 0 || dimension > 16000 {
+		return nil, fmt.Errorf("invalid PostgreSQL halfvec dimension %d", dimension)
+	}
+	for _, v := range params.Embedding {
+		// At 65520 rounding to the nearest half-precision value overflows.
+		if math.IsNaN(float64(v)) || math.Abs(float64(v)) >= 65520 {
+			return nil, errors.New("query vector contains a value outside the finite halfvec range")
+		}
+	}
 	g.ensureHNSWIndex(dimension)
 	queryVector := pgvector.NewHalfVector(params.Embedding)
 
 	// Build WHERE conditions for filtering
-	whereParts := make([]string, 0)
+	whereParts := []string{searchutil.LiveIndexRow("embeddings")}
 	allVars := make([]interface{}, 0)
 
 	// Add query vector first (used in ORDER BY for HNSW index)
@@ -810,10 +822,15 @@ func generatedQuestionExclusionClause(kbIDs []string) clause.Expression {
 	}
 	// ParadeDB can reject score-ordered BM25 queries with column comparisons
 	// in the filter. Use a prefix test for generated-question source IDs.
+	//
+	// The prefix is built with concat(), not the || operator: inside a BM25
+	// query ParadeDB parses || as its own "match any" operator, so
+	// `chunk_id || '-'` produced "Unsupported query shape (SQLSTATE XX000)"
+	// and took the whole keyword channel down with it.
 	return clause.Expr{
 		SQL: fmt.Sprintf(
 			"NOT (knowledge_base_id IN (%s) AND source_type = %d AND chunk_id <> '' "+
-				"AND starts_with(source_id, chunk_id || '-'))",
+				"AND starts_with(source_id, concat(chunk_id, '-')))",
 			strings.Join(placeholders, ", "),
 			types.ChunkSourceType,
 		),

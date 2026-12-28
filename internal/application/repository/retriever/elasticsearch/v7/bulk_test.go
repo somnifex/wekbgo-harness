@@ -60,7 +60,9 @@ func newBulkTestRepository(t *testing.T, body string) (interfaces.RetrieveEngine
 	)
 	require.NoError(t, err)
 
-	return NewElasticsearchEngineRepository(client, nil, nil), fake
+	repo, err := NewElasticsearchEngineRepository(context.Background(), client, nil, nil)
+	require.NoError(t, err)
+	return repo, fake
 }
 
 func bulkTestIndexInfos() []*typesLocal.IndexInfo {

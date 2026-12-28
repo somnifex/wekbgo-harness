@@ -202,7 +202,7 @@ export async function register(data: RegisterRequest): Promise<RegisterResponse>
 }
 
 /**
- * Lite 版自动初始化（创建默认用户 + 签发令牌）
+ * Harness 版自动初始化（创建默认用户 + 签发令牌）
  */
 let autoSetupPromise: Promise<LoginResponse> | null = null
 

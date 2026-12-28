@@ -14,6 +14,7 @@ import (
 	_ "github.com/mattn/go-sqlite3" // provides SQLite symbols for sqlite-vec
 	"github.com/somnifex/wekbgo/internal/common"
 	"github.com/somnifex/wekbgo/internal/logger"
+	"github.com/somnifex/wekbgo/internal/searchutil"
 	"github.com/somnifex/wekbgo/internal/types"
 	"github.com/somnifex/wekbgo/internal/types/interfaces"
 	"gorm.io/gorm"
@@ -41,41 +42,44 @@ type sqliteRepository struct {
 	db *gorm.DB
 	// vecMu guards vecTables: concurrent BatchSave and retrieval goroutines
 	// all consult it, and an unguarded map write is a fatal runtime error.
-	vecMu     sync.RWMutex
-	vecTables map[int]bool // tracks which vec0 tables have been created (keyed by dimension)
-	// ftsUnavailable records that the driver was built without the fts5 module
-	// (upstream test runs do not pass -tags sqlite_fts5). Keyword indexing
-	// cannot exist in such a build at all, so its writes are skipped instead of
-	// failing every ingestion; Lite release builds always pass the tag.
+	vecMu          sync.RWMutex
+	vecTables      map[int]bool // tracks which vec0 tables have been created (keyed by dimension)
+	checkOnly      bool
 	ftsUnavailable bool
 }
 
-func NewSQLiteRetrieveEngineRepository(db *gorm.DB) interfaces.RetrieveEngineRepository {
-	logger.GetLogger(context.Background()).Info("[SQLite] Initializing SQLite retriever engine repository with sqlite-vec")
-
-	if err := db.AutoMigrate(&sqliteEmbedding{}); err != nil {
-		logger.GetLogger(context.Background()).Errorf("[SQLite] Failed to auto-migrate lite_embeddings: %v", err)
+func NewSQLiteRetrieveEngineRepository(db *gorm.DB, initialize bool) (interfaces.RetrieveEngineRepository, error) {
+	if db.Dialector.Name() != "sqlite" {
+		return nil, errors.New("SQLite retrieval requires SQLite primary")
 	}
-
-	repo := &sqliteRepository{
-		db:        db,
-		vecTables: make(map[int]bool),
-	}
-
-	if err := repo.initFTS5(); err != nil {
-		if errors.Is(err, errFTS5ModuleMissing) {
-			repo.ftsUnavailable = true
-			logger.GetLogger(context.Background()).Warnf(
-				"[SQLite] Keyword index disabled, driver has no fts5 module: %v", err)
-		} else {
-			logger.GetLogger(context.Background()).Errorf("[SQLite] Failed to initialize FTS5 index: %v", err)
+	repo := &sqliteRepository{db: db, vecTables: make(map[int]bool), checkOnly: !initialize}
+	if initialize {
+		if err := db.AutoMigrate(&sqliteEmbedding{}); err != nil {
+			return nil, err
+		}
+		if err := repo.initFTS5(); err != nil {
+			return nil, err
+		}
+		if db.Migrator().HasTable("chunks") {
+			if err := enableImageChunkIndexes(db); err != nil {
+				return nil, err
+			}
 		}
 	}
-	enableImageChunkIndexes(db)
-
-	repo.ensureExistingVecTables()
-
-	return repo
+	var valid bool
+	if err := db.Raw(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='lite_embeddings_fts' AND lower(sql) LIKE '%using fts5%' AND sql LIKE '%contentless_delete=1%') AND EXISTS(SELECT 1 FROM pragma_index_list('lite_embeddings') WHERE name='idx_sqlite_emb_source' AND "unique")`).Scan(&valid).Error; err != nil {
+		return nil, err
+	}
+	if !valid {
+		return nil, errors.New("SQLite search schema incomplete: check AUTO_INIT_DB and sqlite_fts5")
+	}
+	if err := db.Exec("SELECT id,source_id,source_type,chunk_id,knowledge_id,knowledge_base_id,tag_id,content,dimension,is_enabled,vec_version() FROM lite_embeddings LIMIT 0").Error; err != nil {
+		return nil, err
+	}
+	if err := repo.ensureExistingVecTables(); err != nil {
+		return nil, err
+	}
+	return repo, nil
 }
 
 // enableImageChunkIndexes repairs image OCR/caption rows that were indexed
@@ -83,21 +87,13 @@ func NewSQLiteRetrieveEngineRepository(db *gorm.DB) interfaces.RetrieveEngineRep
 // Retrieval filters on is_enabled, so those rows were never searchable.
 // Only rows whose chunk is itself enabled are touched, which leaves chunks a
 // user disabled alone; after the first run the statement matches nothing.
-func enableImageChunkIndexes(db *gorm.DB) {
+func enableImageChunkIndexes(db *gorm.DB) error {
 	result := db.Exec(`UPDATE lite_embeddings SET is_enabled = 1
 		WHERE is_enabled = 0 AND chunk_id IN (
 			SELECT id FROM chunks
 			WHERE chunk_type IN (?, ?) AND is_enabled = 1
 		)`, string(types.ChunkTypeImageOCR), string(types.ChunkTypeImageCaption))
-	if result.Error != nil {
-		logger.GetLogger(context.Background()).Warnf(
-			"[SQLite] Failed to re-enable image chunk indexes: %v", result.Error)
-		return
-	}
-	if result.RowsAffected > 0 {
-		logger.GetLogger(context.Background()).Infof(
-			"[SQLite] Re-enabled %d image OCR/caption index rows", result.RowsAffected)
-	}
+	return result.Error
 }
 
 // errFTS5ModuleMissing reports a driver built without the fts5 module. The
@@ -210,7 +206,8 @@ func (r *sqliteRepository) unmarkVecTable(dim int) {
 // needed because CREATE VIRTUAL TABLE IF NOT EXISTS is a silent no-op when any
 // object already occupies the name, and a marker set from that no-op kept the
 // dimension unindexed for the rest of the process lifetime.
-func (r *sqliteRepository) verifyVecTable(tbl string) error {
+func (r *sqliteRepository) verifyVecTable(dim int) error {
+	tbl := vecTableName(dim)
 	var createSQL string
 	if err := r.db.Raw(
 		`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = ?`, tbl,
@@ -220,8 +217,10 @@ func (r *sqliteRepository) verifyVecTable(tbl string) error {
 	if createSQL == "" {
 		return fmt.Errorf("[SQLite] %s is missing after CREATE VIRTUAL TABLE", tbl)
 	}
-	if !strings.Contains(strings.ToLower(createSQL), "using vec0") {
-		return fmt.Errorf("[SQLite] %s exists but is not a vec0 table: %s", tbl, createSQL)
+	definition := strings.Join(strings.Fields(strings.ToLower(createSQL)), "")
+	want := fmt.Sprintf("usingvec0(embeddingfloat[%d]distance_metric=cosine)", dim)
+	if !strings.HasSuffix(definition, want) {
+		return fmt.Errorf("[SQLite] %s requires a vec0 cosine embedding of dimension %d", tbl, dim)
 	}
 	return nil
 }
@@ -237,6 +236,13 @@ func (r *sqliteRepository) ensureVecTable(dim int) error {
 		return nil
 	}
 	tbl := vecTableName(dim)
+	if r.checkOnly {
+		if err := r.verifyVecTable(dim); err != nil {
+			return fmt.Errorf("AUTO_INIT_DB=false: %w", err)
+		}
+		r.markVecTable(dim)
+		return nil
+	}
 	createSQL := fmt.Sprintf(
 		`CREATE VIRTUAL TABLE IF NOT EXISTS %s USING vec0(embedding float[%d] distance_metric=cosine)`,
 		tbl, dim,
@@ -244,28 +250,25 @@ func (r *sqliteRepository) ensureVecTable(dim int) error {
 	if err := r.db.Exec(createSQL).Error; err != nil {
 		return fmt.Errorf("[SQLite] failed to create vec0 table %s: %w", tbl, err)
 	}
-	if err := r.verifyVecTable(tbl); err != nil {
+	if err := r.verifyVecTable(dim); err != nil {
 		return err
 	}
 	r.markVecTable(dim)
 	return nil
 }
 
-func (r *sqliteRepository) ensureExistingVecTables() {
+func (r *sqliteRepository) ensureExistingVecTables() error {
 	var dims []int
 	if err := r.db.Model(&sqliteEmbedding{}).Distinct("dimension").
 		Where("dimension > 0").Pluck("dimension", &dims).Error; err != nil {
-		logger.GetLogger(context.Background()).Warnf(
-			"[SQLite] Failed to list indexed dimensions: %v", err)
-		return
+		return err
 	}
 	for _, dim := range dims {
-		// A failure here is not cached: the next write retries and reports it.
 		if err := r.ensureVecTable(dim); err != nil {
-			logger.GetLogger(context.Background()).Errorf(
-				"[SQLite] Failed to prepare vec0 table for dim %d: %v", dim, err)
+			return err
 		}
 	}
+	return nil
 }
 
 func (r *sqliteRepository) EngineType() types.RetrieverEngineType {
@@ -416,11 +419,7 @@ func (r *sqliteRepository) CopyIndices(ctx context.Context,
 		sourceChunkIDs = append(sourceChunkIDs, sourceChunkID)
 	}
 	const batchSize = 500
-	// A copied chunk is only usable when its row, keyword index row and vector
-	// row all land: retrieval joins both index tables on lite_embeddings.id, so
-	// a dropped write leaves a chunk neither path can find while the copy still
-	// reports success. Every failing row is collected and the loop keeps going,
-	// so the caller learns all the rows that were lost, not just the first.
+	// Every copied row and its keyword and vector indexes commit together.
 	var copyErrs []error
 	for start := 0; start < len(sourceChunkIDs); start += batchSize {
 		end := min(start+batchSize, len(sourceChunkIDs))
@@ -446,25 +445,23 @@ func (r *sqliteRepository) CopyIndices(ctx context.Context,
 				Dimension:       src.Dimension,
 				IsEnabled:       src.IsEnabled,
 			}
-			// The source and target chunk IDs locate the lost row without
-			// quoting its content into the error.
-			if err := r.db.WithContext(ctx).Create(&newRow).Error; err != nil {
-				copyErrs = append(copyErrs, fmt.Errorf(
-					"[SQLite] CopyIndices: failed to copy source %s (chunk %s -> %s): %w",
-					src.SourceID, src.ChunkID, targetChunkID, err))
-				continue
+			if err := r.ensureVecTable(src.Dimension); err != nil {
+				return err
 			}
-			if err := r.syncFTS5Insert(r.db.WithContext(ctx), &newRow); err != nil {
-				copyErrs = append(copyErrs, fmt.Errorf(
-					"[SQLite] CopyIndices: failed to copy keyword index of source %s (chunk %s -> %s): %w",
-					src.SourceID, src.ChunkID, targetChunkID, err))
-			}
-			if src.Dimension > 0 {
-				if err := r.copyVec(ctx, src.ID, newRow.ID, src.Dimension); err != nil {
-					copyErrs = append(copyErrs, fmt.Errorf(
-						"[SQLite] CopyIndices: failed to copy vector of source %s (chunk %s -> %s): %w",
-						src.SourceID, src.ChunkID, targetChunkID, err))
+			err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+				if err := tx.Create(&newRow).Error; err != nil {
+					return err
 				}
+				if err := r.syncFTS5Insert(tx, &newRow); err != nil {
+					return fmt.Errorf("keyword index: %w", err)
+				}
+				if src.Dimension > 0 {
+					return r.copyVec(tx, src.ID, newRow.ID, src.Dimension)
+				}
+				return nil
+			})
+			if err != nil {
+				copyErrs = append(copyErrs, fmt.Errorf("[SQLite] CopyIndices: source %s (chunk %s -> %s): %w", src.SourceID, src.ChunkID, targetChunkID, err))
 			}
 		}
 	}
@@ -582,6 +579,7 @@ func (r *sqliteRepository) keywordsRetrieve(ctx context.Context, params types.Re
 		AND (e.is_enabled IS NULL OR e.is_enabled = 1)
 	`
 
+	sql += " AND " + searchutil.LiveIndexRow("e")
 	args := []interface{}{ftsQuery}
 
 	for _, wp := range buildFilterWhere(params, "e") {
@@ -681,6 +679,7 @@ func (r *sqliteRepository) vectorRetrieve(ctx context.Context, params types.Retr
 	}
 
 	// 追加过滤条件
+	vecSQL += " AND " + searchutil.LiveIndexRow("filtered")
 	for _, wp := range buildFilterWhere(params, "filtered") {
 		vecSQL += " AND " + wp.clause
 		args = append(args, wp.args...)
@@ -827,12 +826,9 @@ func (r *sqliteRepository) deleteRowsAndVecs(db *gorm.DB, rows []sqliteEmbedding
 // copyVec duplicates a vector row for a copied chunk. It reports an error when
 // the destination table cannot be prepared or the source row has no vector
 // row, so a clone cannot silently end up without vectors.
-func (r *sqliteRepository) copyVec(ctx context.Context, srcID, dstID uint, dim int) error {
-	if err := r.ensureVecTable(dim); err != nil {
-		return err
-	}
+func (r *sqliteRepository) copyVec(tx *gorm.DB, srcID, dstID uint, dim int) error {
 	tbl := vecTableName(dim)
-	result := r.db.WithContext(ctx).Exec(fmt.Sprintf(
+	result := tx.Exec(fmt.Sprintf(
 		"INSERT INTO %s(rowid, embedding) SELECT ?, embedding FROM %s WHERE rowid = ?",
 		tbl, tbl,
 	), dstID, srcID)

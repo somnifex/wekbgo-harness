@@ -91,6 +91,36 @@ func TestResolveRemoteImages_MarkdownAndHTMLBothResolved(t *testing.T) {
 	}
 }
 
+func TestResolveRemoteImages_CountOnlySuccessfulDownloads(t *testing.T) {
+	allowLocalhost(t)
+	var hits atomic.Int32
+	png := createTestPNG(200, 200)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/missing.png" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(png)
+	}))
+	defer ts.Close()
+	var input strings.Builder
+	fmt.Fprintf(&input, "![broken](%s/missing.png)\n", ts.URL)
+	for i := 1; i <= 31; i++ {
+		fmt.Fprintf(&input, "![image](%s/%d.png)\n", ts.URL, i)
+	}
+	fmt.Fprintf(&input, "<img src=\"%s/1.png\">", ts.URL)
+	updated, images, files := resolve(t, input.String())
+	if len(images) != 30 || len(files.saved) != 30 || hits.Load() != 31 {
+		t.Fatalf("images=%d, saves=%d, requests=%d", len(images), len(files.saved), hits.Load())
+	}
+	if strings.Count(updated, ts.URL) != 2 || !strings.Contains(updated, ts.URL+"/missing.png") ||
+		!strings.Contains(updated, ts.URL+"/31.png") || strings.Count(updated, images[0].ServingURL) != 2 {
+		t.Fatalf("unexpected image references: %s", updated)
+	}
+}
+
 func TestResolveRemoteImages_IndependentBudgetPerSyntax(t *testing.T) {
 	allowLocalhost(t)
 	ts, _ := remoteImageServer(t)

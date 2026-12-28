@@ -173,11 +173,6 @@ func (s *knowledgeService) CreateFAQEntry(ctx context.Context,
 	if payload.IsEnabled != nil {
 		isEnabled = *payload.IsEnabled
 	}
-	// 默认可推荐
-	flags := types.ChunkFlagRecommended
-	if payload.IsRecommended != nil && !*payload.IsRecommended {
-		flags = 0
-	}
 
 	chunk := &types.Chunk{
 		ID: uuid.New().String(),
@@ -186,7 +181,7 @@ func (s *knowledgeService) CreateFAQEntry(ctx context.Context,
 		KnowledgeBaseID: kb.ID,
 		Content:         buildFAQChunkContent(meta, indexMode),
 		IsEnabled:       isEnabled,
-		Flags:           flags,
+		Flags:           faqInitialFlags(payload.IsRecommended),
 		ChunkType:       types.ChunkTypeFAQ,
 		TagID:           tagID, // 使用解析后的 TagID
 		Status:          int(types.ChunkStatusStored),
@@ -1553,6 +1548,13 @@ func (s *knowledgeService) ensureFAQKnowledge(
 // knowledge. The title is simply the knowledge base name (falling back to "FAQ"
 // when empty) — no suffix is appended, so a KB named "FAQ" stays "FAQ" instead
 // of becoming the redundant "FAQ - FAQ".
+func faqInitialFlags(recommended *bool) types.ChunkFlags {
+	if recommended != nil && !*recommended {
+		return 0
+	}
+	return types.ChunkFlagRecommended
+}
+
 func buildFAQKnowledgeTitle(kbName string) string {
 	name := strings.TrimSpace(kbName)
 	if name == "" {

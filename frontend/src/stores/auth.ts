@@ -35,7 +35,7 @@ export const useAuthStore = defineStore('auth', () => {
   const refreshToken = ref<string>('')
   const knowledgeBases = ref<KnowledgeBaseInfo[]>([])
   const currentKnowledgeBase = ref<KnowledgeBaseInfo | null>(null)
-  const isLiteMode = ref(false)
+  const isHarnessMode = ref(false)
   const iamSummary = ref<IAMSummary | null>(null)
   const isLoggedIn = computed(() => {
     return !!token.value && !!user.value
@@ -131,12 +131,12 @@ export const useAuthStore = defineStore('auth', () => {
     void refreshIAMSummary()
     return true
   }
-  const setLiteMode = (value: boolean) => {
-    isLiteMode.value = value
+  const setHarnessMode = (value: boolean) => {
+    isHarnessMode.value = value
     if (value) {
-      localStorage.setItem('wekbgo_lite_mode', 'true')
+      localStorage.setItem('wekbgo_harness_mode', 'true')
     } else {
-      localStorage.removeItem('wekbgo_lite_mode')
+      localStorage.removeItem('wekbgo_harness_mode')
     }
   }
 
@@ -153,23 +153,23 @@ export const useAuthStore = defineStore('auth', () => {
     knowledgeBases.value = []
     currentKnowledgeBase.value = null
     iamSummary.value = null
-    setLiteMode(false)
+    setHarnessMode(false)
     for (const key of ['wekbgo_user', 'wekbgo_token', 'wekbgo_refresh_token']) localStorage.removeItem(key)
-    sessionStorage.removeItem('wekbgo_lite_last_path')
+    sessionStorage.removeItem('wekbgo_harness_last_path')
     reloadUserPreferences()
   }
 
   const initFromStorage = () => {
     token.value = localStorage.getItem('wekbgo_token') || ''
     refreshToken.value = localStorage.getItem('wekbgo_refresh_token') || ''
-    isLiteMode.value = localStorage.getItem('wekbgo_lite_mode') === 'true'
+    isHarnessMode.value = localStorage.getItem('wekbgo_harness_mode') === 'true'
   }
   initFromStorage()
   return {
-    user, token, refreshToken, knowledgeBases, currentKnowledgeBase, isLiteMode, iamSummary,
+    user, token, refreshToken, knowledgeBases, currentKnowledgeBase, isHarnessMode, iamSummary,
     isLoggedIn, currentUserId, isSystemAdmin, canAccessIAM, setUser, setToken, setRefreshToken,
     setKnowledgeBases, setCurrentKnowledgeBase, ensureAuthMe, refreshFromAuthMe,
     ensureIAMSummary, refreshIAMSummary,
-    applyAuthMeResponse, setLiteMode, logout, initFromStorage,
+    applyAuthMeResponse, setHarnessMode, logout, initFromStorage,
   }
 })

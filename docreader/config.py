@@ -1,5 +1,6 @@
 import logging
 import os
+from urllib.parse import urlsplit
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Optional, Tuple
 
@@ -45,12 +46,20 @@ def _positive_int(key: str, default: int) -> int:
     return value
 
 
-def _mask_secret(v: str) -> str:
-    if not v:
-        return ""
-    if len(v) <= 6:
+def _mask_proxy(value: str) -> str:
+    if "@" not in value:
+        return value
+    try:
+        scheme = "://" in value
+        parsed = urlsplit(value if scheme or value.startswith("//") else "//" + value)
+        if not parsed.hostname or parsed.username is None:
+            return "***"
+        parsed.port  # validate the port before logging anything
+        host = parsed.netloc.rsplit("@", 1)[1]
+        masked = f"{parsed.username}:***" if parsed.password is not None else "***"
+        return value.replace(parsed.netloc, f"{masked}@{host}", 1)
+    except ValueError:
         return "***"
-    return f"{v[:2]}***{v[-2:]}"
 
 
 @dataclass(frozen=True)
@@ -64,6 +73,11 @@ class DocReaderConfig:
     docx_max_pages: int
     markitdown_max_workers: int
     odl_max_workers: int
+    odl_max_images: int
+    odl_max_image_mb: int
+    odl_max_total_image_mb: int
+    odl_repeat_image_threshold: int
+    odl_max_content_chars: int
     odl_hybrid: str
     odl_hybrid_url: str
     odl_hybrid_mode: str
@@ -165,6 +179,11 @@ def load_config() -> DocReaderConfig:
         docx_max_pages=docx_max_pages,
         markitdown_max_workers=markitdown_max_workers,
         odl_max_workers=odl_max_workers,
+        odl_max_images=_positive_int("DOCREADER_ODL_MAX_IMAGES", 500),
+        odl_max_image_mb=_positive_int("DOCREADER_ODL_MAX_IMAGE_MB", 10),
+        odl_max_total_image_mb=_positive_int("DOCREADER_ODL_MAX_TOTAL_IMAGE_MB", 100),
+        odl_repeat_image_threshold=max(0, _get_int(["DOCREADER_ODL_REPEAT_IMAGE_THRESHOLD"], 10)),
+        odl_max_content_chars=max(0, _get_int(["DOCREADER_ODL_MAX_CONTENT_CHARS"], 0)),
         odl_hybrid=odl_hybrid,
         odl_hybrid_url=odl_hybrid_url,
         odl_hybrid_mode=odl_hybrid_mode,
@@ -201,6 +220,11 @@ def dump_config(mask_secrets: bool = True) -> Dict[str, Any]:
         "DOCREADER_DOCX_MAX_PAGES": cfg.docx_max_pages,
         "DOCREADER_MARKITDOWN_MAX_WORKERS": cfg.markitdown_max_workers,
         "DOCREADER_ODL_MAX_WORKERS": cfg.odl_max_workers,
+        "DOCREADER_ODL_MAX_IMAGES": cfg.odl_max_images,
+        "DOCREADER_ODL_MAX_IMAGE_MB": cfg.odl_max_image_mb,
+        "DOCREADER_ODL_MAX_TOTAL_IMAGE_MB": cfg.odl_max_total_image_mb,
+        "DOCREADER_ODL_REPEAT_IMAGE_THRESHOLD": cfg.odl_repeat_image_threshold,
+        "DOCREADER_ODL_MAX_CONTENT_CHARS": cfg.odl_max_content_chars,
         "DOCREADER_ODL_HYBRID": cfg.odl_hybrid,
         "DOCREADER_ODL_HYBRID_URL": cfg.odl_hybrid_url,
         "DOCREADER_ODL_HYBRID_MODE": cfg.odl_hybrid_mode,
@@ -223,6 +247,9 @@ def dump_config(mask_secrets: bool = True) -> Dict[str, Any]:
         "DOCREADER_EXTERNAL_HTTPS_PROXY": cfg.external_https_proxy,
         "DOCREADER_IMAGE_OUTPUT_DIR": cfg.image_output_dir,
     }
+    if mask_secrets:
+        for key in ("DOCREADER_EXTERNAL_HTTP_PROXY", "DOCREADER_EXTERNAL_HTTPS_PROXY"):
+            d[key] = _mask_proxy(d[key])
     return d
 
 

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	modelapi "github.com/somnifex/wekbgo/internal/models/api"
 
 	apperrors "github.com/somnifex/wekbgo/internal/errors"
 	"github.com/somnifex/wekbgo/internal/logger"
@@ -117,6 +118,7 @@ func (s *knowledgeBaseService) HybridSearchWithRerank(ctx context.Context,
 	}
 	diag.CandidateCount = len(candidates)
 
+	ctx = modelapi.WithScope(ctx, modelapi.ModelScope{Source: "rerank", KB: id})
 	final := s.rerankCandidates(ctx, modelID, params.QueryText, candidates, threshold, topK,
 		reranking.ImageKeepScoreFor(params.VectorThreshold), diag)
 	diag.ResultCount = len(final)

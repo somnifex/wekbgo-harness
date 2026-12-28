@@ -26,6 +26,11 @@
           </t-popup>
         </div>
         <div class="model-header-actions">
+          <t-button v-if="authStore.isSystemAdmin" theme="default" variant="text" size="small"
+            class="model-header-action" @click="showUsage = true">
+            <template #icon><ChartNoAxesCombined /></template>
+            {{ $t('modelSettings.governance.title') }}
+          </t-button>
           <t-button
             v-if="authStore.isSystemAdmin"
             type="button"
@@ -112,7 +117,7 @@
                   <t-dropdown :options="getModelOptions(model._modelType, model)" placement="bottom-right" attach="body"
                     trigger="click"
                     @click="(data: any) => handleMenuAction({ value: data.value }, model._modelType, model)">
-                    <t-button variant="text" shape="square" size="small" class="model-card__action-btn model-card__more">
+                    <t-button variant="text" shape="square" size="small" class="model-card__action-btn model-card__more" :aria-label="$t('menu.moreActions')">
                       <AppIcon name="ellipsis" />
                     </t-button>
                   </t-dropdown>
@@ -131,6 +136,7 @@
                         variant="text"
                         size="small"
                         class="model-card__action-btn model-card__delete"
+                        :aria-label="$t('common.delete')"
                         @click.stop
                       >
                         <template #icon><AppIcon name="delete" /></template>
@@ -305,6 +311,7 @@
     <!-- 模型编辑器抽屉 -->
     <ModelEditorDialog v-model:visible="showDialog" :model-type="currentModelType" :model-data="editingModel"
       :draft="modelDraft" :save-model="handleModelSave" />
+    <ModelUsageDrawer v-if="authStore.isSystemAdmin && showUsage" v-model:visible="showUsage" :models="allModels" />
     <ModelDebugDrawer v-model:visible="showDebugDrawer" :models="allModels.filter(model => (!model.status || model.status === 'active') && model.channel?.status !== 'disabled')" />
 
   </div>
@@ -313,11 +320,12 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, onMounted, watch } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
-import { Plus as AddIcon, CirclePlay as PlayCircleIcon } from 'lucide-vue-next'
+import { Plus as AddIcon, CirclePlay as PlayCircleIcon, ChartNoAxesCombined } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import ModelEditorDialog from '@/components/ModelEditorDialog.vue'
 import ModelDebugDrawer from '@/components/ModelDebugDrawer.vue'
+import ModelUsageDrawer from './ModelUsageDrawer.vue'
 import {
   listModels,
   createModel,
@@ -351,6 +359,7 @@ import {
 
 const { t, locale } = useI18n()
 const authStore = useAuthStore()
+const showUsage = ref(false)
 const uiStore = useUIStore()
 const chatResources = useChatResourcesStore()
 const providersStore = useModelProvidersStore()
@@ -566,7 +575,7 @@ const openAddDialog = () => {
 
 // 只有系统管理员可以编辑模型，这条规则同时适用于内置模型和自定义模型。
 const canEditModel = (model: any) =>
-  model.isBuiltin ? authStore.isSystemAdmin : authStore.isSystemAdmin
+  authStore.isSystemAdmin
 
 const isModelCardClickable = (model: any) => canEditModel(model)
 
@@ -579,13 +588,13 @@ const canDeleteModel = (model: any) =>
 
 const onModelCardClick = (event: Event, type: ModelType, model: any) => {
   if (!isModelCardClickable(model)) return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('.model-card__actions')) return
   if (event.type === 'keydown') {
     const ke = event as KeyboardEvent
     if (ke.key !== 'Enter' && ke.key !== ' ') return
     ke.preventDefault()
   }
-  const target = event.target as HTMLElement | null
-  if (target?.closest('.model-card__actions')) return
   editModel(type, model)
 }
 

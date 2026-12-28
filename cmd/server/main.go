@@ -37,8 +37,10 @@ import (
 	"github.com/somnifex/wekbgo/internal/envfile"
 	"github.com/somnifex/wekbgo/internal/handler"
 	"github.com/somnifex/wekbgo/internal/logger"
+	"github.com/somnifex/wekbgo/internal/router"
 	"github.com/somnifex/wekbgo/internal/runtime"
 	"github.com/somnifex/wekbgo/internal/types/interfaces"
+	"github.com/somnifex/wekbgo/internal/utils"
 )
 
 func main() {
@@ -65,6 +67,10 @@ func main() {
 	// Print the env banner before container build so operators see what
 	// config landed even when DB / storage init fails.
 	runtime.LogStartupEnv(context.Background())
+	if _, err := utils.ParseAESKey(os.Getenv("SYSTEM_AES_KEY")); err != nil {
+		logger.Fatalf(context.Background(), "%v", err)
+		return
+	}
 	runtime.MarkServerStarted()
 
 	// Build dependency injection container
@@ -79,12 +85,15 @@ func main() {
 		cfg *config.Config,
 		router *gin.Engine,
 		resourceCleaner interfaces.ResourceCleaner,
+		workers *router.WorkerLifecycle,
 		systemSettingSvc interfaces.SystemSettingService,
 		modelCatalogSvc *service.ModelCatalogService,
 	) error {
 		// Create HTTP server
 		server := &http.Server{
-			Handler: router,
+			Handler:           router,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
 		}
 
 		addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
@@ -105,57 +114,62 @@ func main() {
 			logger.Warnf(ctx, "[system_settings] subscribe failed: %v", err)
 		}
 
-		signals := make(chan os.Signal, 1)
+		signals := make(chan os.Signal, 2)
 		signal.Notify(signals, shutdownSignals...)
-		go func() {
-			sig := <-signals
-			logger.Infof(context.Background(), "Received signal: %v, starting server shutdown...", sig)
+		defer signal.Stop(signals)
+		serveDone := make(chan error, 1)
+		runtime.LogGinRouteCount(ctx)
+		logger.Infof(ctx, "Server is running at %s", addr)
+		go func() { serveDone <- server.Serve(listener) }()
 
-			drainBudget, cleanupBudget := runtime.ShutdownBudgets(cfg.Server.ShutdownTimeout)
-			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), drainBudget)
-			defer shutdownCancel()
-
-			// Second signal → force close all connections immediately.
-			go func() {
-				sig := <-signals
-				logger.Warnf(context.Background(), "Received second signal: %v, forcing shutdown...", sig)
-				server.Close()
-			}()
-
-			// Do NOT close the listener manually before Shutdown. Serve would
-			// return the raw accept error ("use of closed network connection")
-			// instead of ErrServerClosed, and logger.Fatalf → os.Exit(1) would
-			// kill the process before ResourceCleaner runs. Shutdown closes
-			// listeners first, so the port is released before the drain.
-			if err := server.Shutdown(shutdownCtx); err != nil {
-				logger.Errorf(context.Background(), "Server forced to shutdown: %v", err)
-				server.Close()
+		var serveErr error
+		select {
+		case sig := <-signals:
+			logger.Infof(ctx, "Received signal: %v, starting server shutdown...", sig)
+		case err := <-serveDone:
+			if err != http.ErrServerClosed {
+				serveErr = err
 			}
-
-			logger.Info(context.Background(), "Cleaning up resources...")
-			// Fresh context sized from the reserved slice of ShutdownTimeout.
-			// Drain must not hand cleanup an already-expired context, and the
-			// two slices must still add up to one supervisor grace period.
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), cleanupBudget)
-			defer cleanupCancel()
-			errs := resourceCleaner.Cleanup(cleanupCtx)
-			if len(errs) > 0 {
-				logger.Errorf(context.Background(), "Errors occurred during resource cleanup: %v", errs)
-			}
-			logger.Info(context.Background(), "Server has exited")
-			done()
-		}()
-
-		runtime.LogGinRouteCount(context.Background())
-		logger.Infof(context.Background(), "Server is running at %s", addr)
-		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			return fmt.Errorf("server error: %v", err)
 		}
-
-		<-ctx.Done()
-		return nil
+		drainBudget, cleanupBudget := runtime.ShutdownBudgets(cfg.Server.ShutdownTimeout)
+		shutdownCtx, stopDrain := context.WithTimeout(context.Background(), drainBudget)
+		defer stopDrain()
+		go func() {
+			select {
+			case sig := <-signals:
+				logger.Warnf(ctx, "Received second signal: %v, forcing shutdown...", sig)
+				_ = server.Close()
+				stopDrain()
+			case <-shutdownCtx.Done():
+			}
+		}()
+		workers.Stop()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			logger.Errorf(ctx, "Server forced to shutdown: %v", err)
+			_ = server.Close()
+		}
+		stopDrain()
+		done()
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), cleanupBudget)
+		defer cleanupCancel()
+		if err := workers.WaitWithin(cleanupCtx); err != nil {
+			logger.Warnf(cleanupCtx, "Worker shutdown deadline reached: %v", err)
+		}
+		if errs := resourceCleaner.Cleanup(cleanupCtx); len(errs) > 0 {
+			logger.Errorf(cleanupCtx, "Errors occurred during resource cleanup: %v", errs)
+		}
+		logger.Info(context.Background(), "Server has exited")
+		return serveErr
 	})
 	if err != nil {
+		// Invoke may fail before entering the server callback (e.g. during
+		// router construction). Both wait and cleanup are safe to repeat.
+		_ = c.Invoke(func(workers *router.WorkerLifecycle, cleaner interfaces.ResourceCleaner) {
+			ctx, cancel := context.WithTimeout(context.Background(), runtime.CleanupBudget)
+			defer cancel()
+			_ = workers.WaitWithin(ctx)
+			cleaner.Cleanup(ctx)
+		})
 		logger.Fatalf(context.Background(), "Failed to run application: %v", err)
 	}
 }

@@ -36,7 +36,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     VERSION="${VERSION:-$(tr -d '\r\n' < VERSION)}" && \
     BUILD_TIME="${BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" && \
     PKG=github.com/somnifex/wekbgo/internal/handler && \
-    CGO_ENABLED=1 go build -ldflags "-X '$PKG.Version=$VERSION' -X '$PKG.CommitID=$COMMIT_ID' -X '$PKG.BuildTime=$BUILD_TIME'" -o wekbgo ./cmd/server
+    CGO_ENABLED=1 go build -tags sqlite_fts5 -ldflags "-X '$PKG.Version=$VERSION' -X '$PKG.CommitID=$COMMIT_ID' -X '$PKG.BuildTime=$BUILD_TIME'" -o wekbgo ./cmd/server
 
 RUN --mount=type=cache,target=/go/pkg/mod cp -r /go/pkg/mod/github.com/yanyiwu/ /app/yanyiwu/ || true
 
@@ -58,7 +58,7 @@ RUN if [ -n "$APK_MIRROR_ARG" ]; then \
     fi && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
-        tzdata sed curl bash libsqlite3-0 gosu ffmpeg qpdf && \
+        tzdata sed curl bash libsqlite3-0 gosu ffmpeg qpdf poppler-utils && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 

@@ -7,7 +7,10 @@ import io
 import logging
 import os
 import re
-import subprocess
+import shutil
+from pathlib import Path
+
+from .office_process import SandboxExecutor
 import tempfile
 import uuid
 import zipfile
@@ -18,48 +21,32 @@ logger = logging.getLogger(__name__)
 
 _MARKDOWN_IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 _RASTER_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
-_VECTOR_EXT = {".wmf", ".emf", ".svg"}
-
-
-def _find_convert() -> str | None:
-    for path in ("/usr/bin/convert", "/usr/local/bin/convert"):
-        if os.path.isfile(path):
-            return path
-    try:
-        result = subprocess.run(
-            ["which", "convert"], capture_output=True, text=True, check=False
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            return result.stdout.strip()
-    except OSError:
-        pass
-    return None
+_MAX_MEDIA_BYTES = 16 << 20
+_MAX_PIXELS = 32_000_000
 
 
 def _rasterize_with_imagemagick(data: bytes, suffix: str) -> bytes | None:
-    convert = _find_convert()
-    if not convert:
+    binary = shutil.which("rsvg-convert" if suffix == ".svg" else "convert")
+    if not binary:
         return None
-    with tempfile.TemporaryDirectory() as temp_dir:
-        src = os.path.join(temp_dir, f"input{suffix}")
-        dst = os.path.join(temp_dir, "output.png")
-        with open(src, "wb") as handle:
-            handle.write(data)
+    with tempfile.TemporaryDirectory(prefix="wekbgo-media-") as folder:
+        source = Path(folder) / ("input" + suffix)
+        dest = Path(folder) / "output.png"
+        source.write_bytes(data)
+        if suffix == ".svg":
+            command = [binary, "--format=png", "--output", str(dest), str(source)]
+        else:
+            command = [binary, "wmf:" + str(source), "png:" + str(dest)]
         try:
-            result = subprocess.run(
-                [convert, src, dst],
-                capture_output=True,
-                timeout=60,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            logger.warning("ImageMagick convert failed: %s", exc)
+            _, _, status = SandboxExecutor().execute_in_sandbox(command)
+            if status or not dest.is_file() or dest.is_symlink():
+                return None
+            with dest.open("rb") as image:
+                png = image.read(_MAX_MEDIA_BYTES + 1)
+            return png if len(png) <= _MAX_MEDIA_BYTES and png.startswith(b"\x89PNG") else None
+        except (RuntimeError, OSError) as exc:
+            logger.warning("Vector image conversion failed: %s", exc)
             return None
-        if result.returncode != 0 or not os.path.isfile(dst):
-            stderr = (result.stderr or b"").decode("utf-8", errors="ignore")
-            logger.warning("ImageMagick convert exit %s: %s", result.returncode, stderr)
-            return None
-        with open(dst, "rb") as handle:
-            return handle.read()
 
 
 def _rasterize_with_pillow(data: bytes) -> bytes | None:
@@ -68,7 +55,9 @@ def _rasterize_with_pillow(data: bytes) -> bytes | None:
     except ImportError:
         return None
     try:
-        img = Image.open(io.BytesIO(data))
+        img = Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "GIF", "WEBP", "BMP", "TIFF"))
+        if img.width * img.height > _MAX_PIXELS:
+            return None
         # These PNG-compatible modes retain alpha channels or palette transparency.
         if img.mode not in ("RGB", "RGBA", "L", "LA", "P"):
             img = img.convert("RGB")
@@ -82,13 +71,13 @@ def _rasterize_with_pillow(data: bytes) -> bytes | None:
 
 def rasterize_media_bytes(name: str, data: bytes) -> bytes | None:
     ext = os.path.splitext(name)[1].lower()
-    if ext in _RASTER_EXT:
-        png = _rasterize_with_pillow(data)
-        if png:
-            return png
-    if ext in _VECTOR_EXT or ext in _RASTER_EXT:
-        return _rasterize_with_imagemagick(data, ext or ".bin")
-    return _rasterize_with_imagemagick(data, ext or ".bin")
+    if not data or len(data) > _MAX_MEDIA_BYTES:
+        return None
+    if ext in _RASTER_EXT or ext in (".tif", ".tiff"):
+        return _rasterize_with_pillow(data)
+    if ext in (".svg", ".wmf"):
+        return _rasterize_with_imagemagick(data, ext)
+    return None
 
 
 def list_pptx_media(pptx_bytes: bytes) -> List[Tuple[str, bytes]]:

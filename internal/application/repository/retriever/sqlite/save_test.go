@@ -163,8 +163,6 @@ func TestCopyIndicesCopiesEveryRowOfAChunk(t *testing.T) {
 
 func TestEnableImageChunkIndexesRepairsOnlyEnabledImageChunks(t *testing.T) {
 	repository := newSQLiteRetrieverTestRepository(t)
-	require.NoError(t, repository.db.Exec(
-		`CREATE TABLE chunks (id TEXT PRIMARY KEY, chunk_type TEXT, is_enabled BOOLEAN)`).Error)
 	require.NoError(t, repository.db.Exec(`INSERT INTO chunks (id, chunk_type, is_enabled) VALUES
 		('ocr', 'image_ocr', 1), ('caption', 'image_caption', 1),
 		('ocr-off', 'image_ocr', 0), ('text-off', 'text', 1)`).Error)

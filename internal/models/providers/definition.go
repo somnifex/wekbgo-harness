@@ -205,7 +205,8 @@ type Definition struct {
 	Headers map[string]string
 	// DefaultAPIKey is a deployment-level key from config/models.json used
 	// when the model row stores none.
-	DefaultAPIKey string
+	DefaultAPIKey     string
+	DeploymentHeaders map[string]string
 }
 
 // Config is the operator-supplied configuration of one model row.

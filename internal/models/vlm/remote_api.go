@@ -61,10 +61,11 @@ func vlmMaxTokens() int {
 // dialect (max_tokens field, sampling restrictions, protocol) is resolved
 // exactly like it is for chat models.
 type RemoteAPIVLM struct {
-	modelName   string
-	modelID     string
-	chat        chat.Chat
-	temperature float64
+	modelName      string
+	modelID        string
+	chat           chat.Chat
+	temperature    float64
+	temperatureSet bool
 }
 
 // NewRemoteAPIVLM creates a remote-API backed VLM instance.
@@ -74,6 +75,7 @@ func NewRemoteAPIVLM(config *Config) (*RemoteAPIVLM, error) {
 	}
 
 	temp := float64(defaultTemp)
+	explicit := false
 	extra := make(map[string]string, len(config.Extra))
 	for k, v := range config.Extra {
 		if s, ok := v.(string); ok {
@@ -81,7 +83,8 @@ func NewRemoteAPIVLM(config *Config) (*RemoteAPIVLM, error) {
 		}
 	}
 	if raw, ok := extra["temperature"]; ok {
-		if f, err := strconv.ParseFloat(raw, 64); err == nil {
+		if f, err := strconv.ParseFloat(raw, 64); err == nil && f >= 0 && f <= 2 {
+			explicit = true
 			temp = f
 		}
 	}
@@ -92,6 +95,8 @@ func NewRemoteAPIVLM(config *Config) (*RemoteAPIVLM, error) {
 		ModelName:     config.ModelName,
 		APIKey:        config.APIKey,
 		ModelID:       config.ModelID,
+		Billing:       config.Billing,
+		ModelType:     types.ModelTypeVLLM,
 		Provider:      config.Provider,
 		ExtraConfig:   extra,
 		CustomHeaders: config.CustomHeaders,
@@ -102,10 +107,11 @@ func NewRemoteAPIVLM(config *Config) (*RemoteAPIVLM, error) {
 		return nil, err
 	}
 	return &RemoteAPIVLM{
-		modelName:   config.ModelName,
-		modelID:     config.ModelID,
-		chat:        client,
-		temperature: temp,
+		modelName:      config.ModelName,
+		modelID:        config.ModelID,
+		chat:           client,
+		temperature:    temp,
+		temperatureSet: explicit,
 	}, nil
 }
 
@@ -144,9 +150,14 @@ func (v *RemoteAPIVLM) PredictWithOptions(
 		v.modelName, len(imgBytesList), totalImageSize)
 
 	maxTokens := vlmMaxTokens()
+	if len(imgBytesList) > 0 && totalImageSize == 0 {
+		return "", fmt.Errorf("image input is empty")
+	}
 	chatOpts := &chat.ChatOptions{
-		Temperature: v.temperature,
-		MaxTokens:   maxTokens,
+		RequireImage:   totalImageSize > 0,
+		Temperature:    v.temperature,
+		TemperatureSet: v.temperatureSet,
+		MaxTokens:      maxTokens,
 	}
 	// Only an explicit preference is forwarded. The protocol layer skips the
 	// thinking fields entirely when nobody asked for a level, which is what

@@ -1,20 +1,15 @@
 package service
 
 import (
-	"bytes"
 	"context"
-	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
-	"github.com/shakinm/xlsReader/xls"
 	"github.com/somnifex/wekbgo/internal/application/access"
 	"github.com/somnifex/wekbgo/internal/application/repository"
 	"github.com/somnifex/wekbgo/internal/application/service/retriever"
@@ -22,10 +17,10 @@ import (
 	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/models/chat"
 	"github.com/somnifex/wekbgo/internal/models/embedding"
-	"github.com/somnifex/wekbgo/internal/tracing/langfuse"
 	"github.com/somnifex/wekbgo/internal/types"
 	"github.com/somnifex/wekbgo/internal/types/interfaces"
-	"github.com/xuri/excelize/v2"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -85,105 +80,9 @@ Please output in the following format (one paragraph per column):
 - Write descriptions in the same language as the data content`
 )
 
-// NewChunkExtractTask creates a new chunk extract task. It returns
-// (enqueued, err): enqueued is true only when a task was actually placed on
-// the queue. When NEO4J is disabled the call is a no-op and returns
-// (false, nil) — callers that seeded a pending-subtask counter for this chunk
-// MUST release that slot, otherwise the parent knowledge stays stuck in
-// "finalizing" forever (the graph subtask it's waiting on was never enqueued).
-func NewChunkExtractTask(
-	ctx context.Context,
-	client interfaces.TaskEnqueuer,
-
-	chunkID string,
-	modelID string,
-	knowledgeID string,
-	attempt int,
-	chunkIndex int,
-) (bool, error) {
-	if strings.ToLower(os.Getenv("NEO4J_ENABLE")) != "true" {
-		logger.Warn(ctx, "NEO4J is not enabled, skip chunk extract task")
-		return false, nil
-	}
-	taskPayload := types.ExtractChunkPayload{
-
-		ChunkID:     chunkID,
-		ModelID:     modelID,
-		KnowledgeID: knowledgeID,
-		Attempt:     attempt,
-		ChunkIndex:  chunkIndex,
-	}
-	langfuse.InjectTracing(ctx, &taskPayload)
-	payload, err := json.Marshal(taskPayload)
-	if err != nil {
-		return false, err
-	}
-	task := asynq.NewTask(types.TypeChunkExtract, payload,
-		asynq.Queue(types.QueueGraph), asynq.MaxRetry(3), asynq.Timeout(30*time.Minute))
-	info, err := client.Enqueue(task)
-	if err != nil {
-		logger.Errorf(ctx, "failed to enqueue task: %v", err)
-		return false, fmt.Errorf("failed to enqueue task: %v", err)
-	}
-	logger.Infof(ctx, "enqueued task: id=%s queue=%s chunk=%s", info.ID, info.Queue, chunkID)
-	return true, nil
-}
-
-// NewTableExtractTask creates a new table extract task
-func NewDataTableSummaryTask(
-	ctx context.Context,
-	client interfaces.TaskEnqueuer,
-
-	knowledgeID string,
-	summaryModel string,
-	embeddingModel string,
-) error {
-	taskPayload := DataTableSummaryPayload{
-
-		KnowledgeID:    knowledgeID,
-		SummaryModel:   summaryModel,
-		EmbeddingModel: embeddingModel,
-	}
-	langfuse.InjectTracing(ctx, &taskPayload)
-	payload, err := json.Marshal(taskPayload)
-	if err != nil {
-		return err
-	}
-	task := asynq.NewTask(types.TypeDataTableSummary, payload,
-		asynq.Queue(types.QueueSummary), asynq.MaxRetry(3), asynq.Timeout(30*time.Minute))
-	info, err := client.Enqueue(task)
-	if err != nil {
-		logger.Errorf(ctx, "failed to enqueue data table summary task: %v", err)
-		return fmt.Errorf("failed to enqueue data table summary task: %v", err)
-	}
-	logger.Infof(ctx, "enqueued data table summary task: id=%s queue=%s knowledge=%s",
-		info.ID, info.Queue, knowledgeID)
-	return nil
-}
-
-// enqueueDataTableSummaryIfNeeded enqueues table summary work for spreadsheet
-// imports. fileName is a fallback for older records whose FileType is empty.
-func enqueueDataTableSummaryIfNeeded(
-	ctx context.Context,
-	client interfaces.TaskEnqueuer,
-
-	knowledgeID string,
-	fileName, fileType, summaryModelID, embeddingModelID string,
-) {
-	ft := normalizeFileExtension(fileType)
-	if ft == "" && fileName != "" {
-		ft = getFileType(fileName)
-	}
-	if !isDataTableFileType(ft) {
-		return
-	}
-	if err := NewDataTableSummaryTask(ctx, client, knowledgeID, summaryModelID, embeddingModelID); err != nil {
-		logger.Warnf(ctx, "Failed to enqueue data table summary task for knowledge %s: %v", knowledgeID, err)
-	}
-}
-
 // ChunkExtractService is a service for extracting chunks
 type ChunkExtractService struct {
+	db                *gorm.DB
 	template          *types.PromptTemplateStructured
 	modelService      interfaces.ModelService
 	knowledgeBaseRepo interfaces.KnowledgeBaseRepository
@@ -197,7 +96,7 @@ type ChunkExtractService struct {
 }
 
 // NewChunkExtractService creates a new chunk extract service
-func NewChunkExtractService(
+func NewChunkExtractService(db *gorm.DB,
 	config *config.Config,
 	modelService interfaces.ModelService,
 	knowledgeBaseRepo interfaces.KnowledgeBaseRepository,
@@ -206,7 +105,7 @@ func NewChunkExtractService(
 	graphEngine interfaces.RetrieveGraphRepository,
 	spanTracker SpanTracker,
 ) interfaces.TaskHandler {
-	return &ChunkExtractService{
+	return &ChunkExtractService{db: db,
 		template:          config.ExtractManager.ExtractGraph,
 		modelService:      modelService,
 		knowledgeBaseRepo: knowledgeBaseRepo,
@@ -225,25 +124,61 @@ func (s *ChunkExtractService) tracker() SpanTracker {
 }
 
 // Handle handles the chunk extraction task
-func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
+func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) (retErr error) {
 	var p types.ExtractChunkPayload
 	if err := json.Unmarshal(t.Payload(), &p); err != nil {
 		logger.Errorf(ctx, "failed to unmarshal task payload: %v", err)
 		return err
 	}
+	if p.PendingOpID != 0 {
+		claim := p.DocumentClaim
+		finish, err := beginDocumentTask(ctx, s.db, claim, types.TypeChunkExtract, p.KnowledgeID, p.KnowledgeBaseID, p.Attempt, &p)
+		if err != nil || finish == nil {
+			return err
+		}
+		p.DocumentClaim = claim
+		defer finish(&retErr)
+	}
 	ctx = logger.WithRequestID(ctx, uuid.New().String())
 	ctx = logger.WithField(ctx, "extract", p.ChunkID)
 
-	// A newer attempt (re-upload / edit / reparse) has superseded this one:
-	// skip before opening the span or registering the FinalizeSubtask defer.
-	// The chunk this task references was deleted by the new attempt's cleanup,
-	// and decrementing here would drain the new attempt's counter.
-	if attemptSuperseded(ctx, s.tracker(), p.KnowledgeID, p.Attempt) {
-		logger.Infof(ctx, "graph extract: attempt %d superseded for %s, skipping stale enrichment",
-			p.Attempt, p.KnowledgeID)
+	// Legacy messages resolve the parent locally without acquiring a new counter.
+	id := p.KnowledgeID
+	var chunk *types.Chunk
+	var err error
+	if id == "" {
+		chunk, err = s.chunkRepo.GetChunkByID(ctx, p.ChunkID)
+		if documentMissing(err) {
+			return nil
+		}
+		if err != nil || chunk == nil {
+			return err
+		}
+		id = chunk.KnowledgeID
+	}
+	doc, err := s.knowledgeRepo.GetKnowledgeByIDOnly(ctx, id)
+	if documentMissing(err) {
 		return nil
 	}
-
+	if err != nil || doc == nil {
+		return err
+	}
+	if p.KnowledgeBaseID != "" && p.KnowledgeBaseID != doc.KnowledgeBaseID {
+		return nil
+	}
+	if ok, e := currentDocument(ctx, s.db, doc, p.Attempt); e != nil || !ok {
+		return e
+	}
+	if s.db == nil && attemptSuperseded(ctx, s.tracker(), id, p.Attempt) {
+		return nil
+	}
+	kb, err := s.knowledgeBaseRepo.GetKnowledgeBaseByID(ctx, doc.KnowledgeBaseID)
+	if documentMissing(err) {
+		return nil
+	}
+	if err != nil || kb == nil {
+		return err
+	}
 	// Open a postprocess subspan keyed by chunk ordinal so the trace
 	// shows real per-chunk graph extraction time. Skipped silently when
 	// upstream didn't pass the parent attempt (legacy in-flight tasks)
@@ -265,13 +200,13 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 	var handleErr error
 	graphOut := types.JSONMap{}
 	defer func() {
-		// Decrement the parent's enrichment counter on terminal exit so a
-		// completed (or terminally-failed) per-chunk extract releases its
-		// slot in pending_subtasks_count. KnowledgeID is the new (post-#? )
-		// payload field; legacy in-flight tasks without it are skipped.
-		finalizeSubtaskDetached(ctx, s.knowledgeRepo, p.KnowledgeID,
-			fmt.Sprintf("graph_chunk[%d]", p.ChunkIndex),
-			handleErr, false, isFinalAsynqAttempt(ctx), p.Attempt)
+		// Persisted tasks release their slot in finishDocumentWork. Only legacy tasks need separate finalization.
+
+		if p.PendingOpID == 0 {
+			finalizeSubtaskDetached(ctx, s.knowledgeRepo, p.KnowledgeID,
+				fmt.Sprintf("graph_chunk[%d]", p.ChunkIndex),
+				handleErr, false, isFinalAsynqAttempt(ctx), p.Attempt)
+		}
 		if gSpan == nil {
 			return
 		}
@@ -282,53 +217,26 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 		}
 	}()
 
-	// Short-circuit when the parent knowledge has been cancelled / deleted.
-	// Each graph extract is per-chunk and runs one LLM call — the most
-	// expensive enrichment fan-out in the pipeline. Skipping on cancel
-	// is the whole point of the finalizing-state machinery above.
-	if p.KnowledgeID != "" && s.knowledgeRepo != nil {
-		if k, kerr := s.knowledgeRepo.GetKnowledgeByIDOnly(ctx, p.KnowledgeID); kerr == nil && k != nil {
-			switch k.ParseStatus {
-			case types.ParseStatusCancelled, types.ParseStatusDeleting:
-				logger.Infof(ctx, "graph extract: knowledge %s aborted (%s), skipping chunk %s",
-					p.KnowledgeID, k.ParseStatus, p.ChunkID)
-				graphOut["skipped"] = "knowledge_" + k.ParseStatus
-				return nil
-			}
+	if chunk == nil {
+		chunk, err = s.chunkRepo.GetChunkByID(ctx, p.ChunkID)
+		if documentMissing(err) {
+			return nil
+		}
+		if err != nil {
+			handleErr = err
+			return err
 		}
 	}
-
-	chunk, err := s.chunkRepo.GetChunkByID(ctx, p.ChunkID)
+	if chunk == nil || chunk.KnowledgeID != id || chunk.KnowledgeBaseID != kb.ID {
+		return nil
+	}
+	graphOut["chunk_chars"] = len([]rune(chunk.Content))
+	cfg, err := resolveStoredProcessConfig(kb, doc)
 	if err != nil {
-		logger.Errorf(ctx, "failed to get chunk: %v", err)
 		handleErr = err
 		return err
 	}
-	// Capture chunk content shape on output — lets traces answer "WHAT
-	// did the LLM call see?" without joining back to the chunk store.
-	// Preview is truncated to keep span rows reasonable.
-	if gSpan != nil {
-		graphOut["chunk_chars"] = len([]rune(chunk.Content))
-		graphOut["chunk_preview"] = previewText(chunk.Content, 200)
-	}
-	kb, err := s.knowledgeBaseRepo.GetKnowledgeBaseByID(ctx, chunk.KnowledgeBaseID)
-	if err != nil {
-		logger.Errorf(ctx, "failed to get knowledge base: %v", err)
-		handleErr = err
-		return err
-	}
-
-	var processOverrides *types.KnowledgeProcessOverrides
-	knowledgeID := p.KnowledgeID
-	if knowledgeID == "" {
-		knowledgeID = chunk.KnowledgeID
-	}
-	if knowledgeID != "" && s.knowledgeRepo != nil {
-		if k, kerr := s.knowledgeRepo.GetKnowledgeByIDOnly(ctx, knowledgeID); kerr == nil && k != nil {
-			processOverrides, _ = k.ProcessOverrides()
-		}
-	}
-	extractCfg := ResolveProcessConfig(kb, processOverrides).ExtractConfig
+	extractCfg := cfg.ExtractConfig
 	if !extractCfg.Enabled {
 		logger.Warnf(ctx, "extract config not enabled")
 		graphOut["skipped"] = "extract_disabled"
@@ -369,13 +277,47 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 		return err
 	}
 
-	chunk, err = s.chunkRepo.GetChunkByID(ctx, p.ChunkID)
-	if err != nil {
-		logger.Warnf(ctx, "graph ignore chunk %s: %v", p.ChunkID, err)
-		graphOut["skipped"] = "chunk_disappeared"
-		return nil
+	valid := func() (bool, error) {
+		if ok, e := currentDocument(ctx, s.db, doc, p.Attempt); e != nil || !ok {
+			return false, e
+		}
+		fresh, e := s.chunkRepo.GetChunkByID(ctx, p.ChunkID)
+		if documentMissing(e) {
+			return false, nil
+		}
+		if e != nil {
+			return false, e
+		}
+		if fresh == nil || fresh.KnowledgeBaseID != kb.ID || fresh.KnowledgeID != id || fresh.ContentRevision != chunk.ContentRevision || fresh.Content != chunk.Content {
+			return false, nil
+		}
+		base, e := s.knowledgeBaseRepo.GetKnowledgeBaseByID(ctx, kb.ID)
+		if documentMissing(e) {
+			return false, nil
+		}
+		if e != nil || base == nil {
+			return false, e
+		}
+		current, e := s.knowledgeRepo.GetKnowledgeByIDOnly(ctx, id)
+		if documentMissing(e) {
+			return false, nil
+		}
+		if e != nil || current == nil {
+			return false, e
+		}
+		if current.KnowledgeBaseID != kb.ID || current.FileHash != doc.FileHash || current.FilePath != doc.FilePath || current.Source != doc.Source || current.ParseStatus == types.ParseStatusCancelled || current.ParseStatus == types.ParseStatusDeleting {
+			return false, nil
+		}
+		latest, e := resolveStoredProcessConfig(base, current)
+		if e != nil {
+			return false, e
+		}
+		return latest.ExtractConfig.Enabled, nil
 	}
-
+	if ok, e := valid(); e != nil || !ok {
+		handleErr = e
+		return e
+	}
 	for _, node := range graph.Node {
 		node.Chunks = []string{chunk.ID}
 	}
@@ -386,6 +328,17 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 		logger.Errorf(ctx, "failed to add graph: %v", err)
 		handleErr = err
 		return err
+	}
+	if ok, e := valid(); e != nil || !ok {
+		if e == nil {
+			if cleanup, yes := s.graphEngine.(interface {
+				RemoveGraphChunk(context.Context, types.NameSpace, string) error
+			}); yes {
+				e = cleanup.RemoveGraphChunk(ctx, types.NameSpace{KnowledgeBase: kb.ID, Knowledge: id}, chunk.ID)
+			}
+		}
+		handleErr = e
+		return e
 	}
 	graphOut["nodes_added"] = len(graph.Node)
 	graphOut["relations_added"] = len(graph.Relation)
@@ -418,9 +371,12 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 	return nil
 }
 
-// DataTableExtractPayload represents the table extract task payload
+// DataTableSummaryPayload identifies a published spreadsheet revision.
 type DataTableSummaryPayload struct {
 	types.TracingContext
+	types.DocumentClaim
+	KnowledgeBaseID string `json:"knowledge_base_id"`
+	Attempt         int    `json:"attempt"`
 
 	KnowledgeID    string `json:"knowledge_id"`
 	SummaryModel   string `json:"summary_model"`
@@ -429,45 +385,52 @@ type DataTableSummaryPayload struct {
 
 // DataTableSummaryService is a service for extracting tables
 type DataTableSummaryService struct {
+	db                   *gorm.DB
 	modelService         interfaces.ModelService
 	knowledgeBaseService interfaces.KnowledgeBaseService
 	knowledgeService     interfaces.KnowledgeService
 	resourceCatalog      interfaces.ResourceCatalog
-	chunkService         interfaces.ChunkService
 
 	retrieveEngine  interfaces.RetrieveEngineRegistry
 	ownership       retriever.StoreAvailability
 	storageResolver interfaces.StorageBackendResolver
+	sample          tableSampler
 }
 
 // NewDataTableSummaryService creates a new DataTableSummaryService
 func NewDataTableSummaryService(
+	db *gorm.DB,
 	modelService interfaces.ModelService,
 	knowledgeBaseService interfaces.KnowledgeBaseService,
 	knowledgeService interfaces.KnowledgeService,
 	resourceCatalog interfaces.ResourceCatalog,
-	chunkService interfaces.ChunkService,
 
 	retrieveEngine interfaces.RetrieveEngineRegistry,
 	ownership retriever.StoreAvailability,
 	storageResolver interfaces.StorageBackendResolver,
-) interfaces.TaskHandler {
+	cleaner interfaces.ResourceCleaner,
+) (interfaces.TaskHandler, error) {
+	sample, err := newTableSampler(cleaner)
+	if err != nil {
+		return nil, err
+	}
 	return &DataTableSummaryService{
+		db:                   db,
+		sample:               sample,
 		modelService:         modelService,
 		knowledgeBaseService: knowledgeBaseService,
 		knowledgeService:     knowledgeService,
 		resourceCatalog:      resourceCatalog,
-		chunkService:         chunkService,
 
 		retrieveEngine:  retrieveEngine,
 		ownership:       ownership,
 		storageResolver: storageResolver,
-	}
+	}, nil
 }
 
 // Handle implements the TaskHandler interface for table extraction
 // 整体流程：初始化 -> 准备资源 -> 加载数据 -> 生成摘要 -> 创建索引
-func (s *DataTableSummaryService) Handle(ctx context.Context, t *asynq.Task) error {
+func (s *DataTableSummaryService) Handle(ctx context.Context, t *asynq.Task) (retErr error) {
 	// 1. 解析任务并初始化上下文
 	var payload DataTableSummaryPayload
 	if err := json.Unmarshal(t.Payload(), &payload); err != nil {
@@ -475,6 +438,27 @@ func (s *DataTableSummaryService) Handle(ctx context.Context, t *asynq.Task) err
 		return err
 	}
 
+	var pending *types.TaskPendingOp
+	if payload.PendingOpID != 0 {
+		row, stop, err := claimDocumentWork(ctx, s.db, payload.DocumentClaim, types.TypeDataTableSummary, payload.KnowledgeID, payload.KnowledgeBaseID, payload.Attempt, nil)
+		if err != nil || row == nil {
+			return err
+		}
+		defer stop()
+		pending = row
+		defer func() {
+			if failure := recover(); failure != nil {
+				panic(failure)
+			}
+			if pending != nil {
+				retErr = errors.Join(retErr, finishDocumentWork(ctx, s.db, pending, retErr))
+			}
+		}()
+		payload = DataTableSummaryPayload{}
+		if err := json.Unmarshal(row.Payload, &payload); err != nil {
+			return err
+		}
+	}
 	ctx = logger.WithRequestID(ctx, uuid.New().String())
 	ctx = logger.WithField(ctx, "knowledge", payload.KnowledgeID)
 
@@ -492,7 +476,16 @@ func (s *DataTableSummaryService) Handle(ctx context.Context, t *asynq.Task) err
 	}
 
 	// 2. 准备所有必需的资源（知识、模型、引擎等）
+	if knowledge == nil || knowledge.VersionStage || (payload.KnowledgeBaseID != "" && payload.KnowledgeBaseID != knowledge.KnowledgeBaseID) {
+		return nil
+	}
+	if ok, err := currentDocument(ctx, s.db, knowledge, payload.Attempt); err != nil || !ok {
+		return err
+	}
 	resources, err := s.prepareResources(ctx, payload, knowledge)
+	if documentMissing(err) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -508,13 +501,29 @@ func (s *DataTableSummaryService) Handle(ctx context.Context, t *asynq.Task) err
 		return err
 	}
 
-	// 4. 索引到向量数据库
-	if err := s.indexToVectorDB(ctx, chunks, resources.retrieveEngine, resources.embeddingModel); err != nil {
-		s.cleanupOnFailure(ctx, resources, chunks, err)
+	// The model may have been running while a new parse was started.
+	if ok, err := currentDocument(ctx, s.db, knowledge, payload.Attempt); err != nil || !ok {
 		return err
 	}
-
-	logger.Infof(ctx, "Table extraction completed for knowledge: %s", payload.KnowledgeID)
+	ids := []string{chunks[0].ID, chunks[1].ID}
+	stage, err := stageChunkIndexes(s.db.WithContext(ctx), resources.knowledgeBase, knowledge.ID, resources.embeddingModel.GetDimensions(), ids)
+	if err != nil {
+		return err
+	}
+	if err = s.indexToVectorDB(ctx, chunks, resources.retrieveEngine, resources.embeddingModel); err == nil {
+		err = s.publishTable(ctx, resources, payload.Attempt, pending, stage, chunks)
+	}
+	if err != nil {
+		// If the commit succeeded but its acknowledgement was lost, the
+		// maintenance row is already gone and the live indexes stay intact.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if e := s.db.WithContext(cleanup).Exec("UPDATE knowledge_version_maintenance SET next_run_at=? WHERE id=?", time.Now().UTC(), stage).Error; e != nil {
+			logger.Warnf(ctx, "schedule table cleanup: %v", e)
+		}
+		return err
+	}
+	pending = nil
 	return nil
 }
 
@@ -544,12 +553,11 @@ func (s *DataTableSummaryService) prepareResources(
 	}
 
 	// 验证文件类型
-	fileType := strings.ToLower(knowledge.FileType)
-	if fileType != "csv" && fileType != "xlsx" && fileType != "xls" {
+	fileType := tableFileType(knowledge)
+	if !isDataTableFileType(fileType) {
 		logger.Warnf(ctx, "knowledge %s is not a CSV or Excel file, skipping table summary", payload.KnowledgeID)
 		return nil, fmt.Errorf("unsupported file type: %s", fileType)
 	}
-
 
 	// 获取聊天模型（用于生成摘要）
 	chatModel, err := s.modelService.GetChatModel(ctx, payload.SummaryModel)
@@ -610,18 +618,20 @@ func (s *DataTableSummaryService) processTableData(ctx context.Context, resource
 	}
 	defer rc.Close()
 
-	rawBytes, err := io.ReadAll(io.LimitReader(rc, 64*1024*1024))
+	const maxTableBytes = 64 << 20
+	rawBytes, err := io.ReadAll(io.LimitReader(rc, maxTableBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read table file: %w", err)
 	}
 
-	headers, sampleRows, rowCount, err := extractTableSample(resources.knowledge.FileType, rawBytes, 10)
+	if len(rawBytes) > maxTableBytes {
+		return nil, fmt.Errorf("table file exceeds 64 MiB")
+	}
+	sample, err := s.sample(ctx, tableFileType(resources.knowledge), rawBytes)
 	if err != nil {
 		return nil, fmt.Errorf("parse table sample: %w", err)
 	}
-
-	schemaDesc := fmt.Sprintf("Columns (%d): %s\nTotal rows: %d", len(headers), strings.Join(headers, ", "), rowCount)
-	sampleDesc := formatSampleRows(sampleRows, 10)
+	schemaDesc, sampleDesc := sample.describe()
 
 	customInstructions := ""
 	if resources.knowledgeBase != nil {
@@ -649,99 +659,6 @@ func (s *DataTableSummaryService) processTableData(ctx context.Context, resource
 
 	chunks := s.buildChunks(resources, tableDescription, columnDescription)
 	return chunks, nil
-}
-
-func extractTableSample(fileType string, raw []byte, maxRows int) ([]string, []map[string]string, int, error) {
-	var allRows [][]string
-	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(fileType), ".")) {
-	case "csv":
-		r := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(raw, []byte("\xEF\xBB\xBF"))))
-		r.FieldsPerRecord = -1
-		rows, err := r.ReadAll()
-		if err != nil {
-			return nil, nil, 0, err
-		}
-		allRows = rows
-	case "xlsx":
-		f, err := excelize.OpenReader(bytes.NewReader(raw))
-		if err != nil {
-			return nil, nil, 0, err
-		}
-		defer f.Close()
-		sheets := f.GetSheetList()
-		if len(sheets) == 0 {
-			return nil, nil, 0, fmt.Errorf("workbook has no sheets")
-		}
-		rows, err := f.GetRows(sheets[0])
-		if err != nil {
-			return nil, nil, 0, err
-		}
-		allRows = rows
-	case "xls":
-		wb, err := xls.OpenReader(bytes.NewReader(raw))
-		if err != nil {
-			return nil, nil, 0, err
-		}
-		sheet, err := wb.GetSheet(0)
-		if err != nil || sheet == nil {
-			return nil, nil, 0, fmt.Errorf("xls workbook has no sheets")
-		}
-		for r := 0; r <= sheet.GetNumberRows(); r++ {
-			row, err := sheet.GetRow(r)
-			if err != nil || row == nil {
-				continue
-			}
-			cols := row.GetCols()
-			vals := make([]string, len(cols))
-			for i, col := range cols {
-				vals[i] = col.GetString()
-			}
-			allRows = append(allRows, vals)
-		}
-	default:
-		return nil, nil, 0, fmt.Errorf("unsupported table format: %s", fileType)
-	}
-	if len(allRows) == 0 {
-		return nil, nil, 0, fmt.Errorf("table is empty")
-	}
-	headers := make([]string, len(allRows[0]))
-	for i, h := range allRows[0] {
-		h = strings.TrimSpace(h)
-		if h == "" {
-			h = fmt.Sprintf("col_%d", i+1)
-		}
-		headers[i] = h
-	}
-	dataRows := allRows[1:]
-	limit := min(len(dataRows), maxRows)
-	samples := make([]map[string]string, 0, limit)
-	for i := 0; i < limit; i++ {
-		m := make(map[string]string, len(headers))
-		for c, h := range headers {
-			if c < len(dataRows[i]) {
-				m[h] = dataRows[i][c]
-			} else {
-				m[h] = ""
-			}
-		}
-		samples = append(samples, m)
-	}
-	return headers, samples, len(dataRows), nil
-}
-
-func formatSampleRows(rows []map[string]string, maxRows int) string {
-	var builder strings.Builder
-	builder.WriteString(fmt.Sprintf("Sample data (first %d rows):\n", maxRows))
-	for i, row := range rows {
-		if i >= maxRows {
-			break
-		}
-		if b, err := json.Marshal(row); err == nil {
-			builder.Write(b)
-			builder.WriteByte('\n')
-		}
-	}
-	return builder.String()
 }
 
 // buildChunks 构建chunk对象
@@ -806,72 +723,58 @@ func (s *DataTableSummaryService) indexToVectorDB(
 		})
 	}
 
-	// 保存到数据库
-	if err := s.chunkService.CreateChunks(ctx, chunks); err != nil {
-		logger.Errorf(ctx, "failed to create chunks: %v", err)
-		return err
-	}
-	logger.Infof(ctx, "Created %d chunks for data table", len(chunks))
-
-	// 批量索引
-	if err := engine.BatchIndex(ctx, embedder, indexInfoList); err != nil {
-		logger.Errorf(ctx, "failed to index chunks: %v", err)
-		return err
-	}
-
-	// 更新chunk状态为已索引
-	for _, chunk := range chunks {
-		chunk.Status = int(types.ChunkStatusIndexed)
-	}
-	if err := s.chunkService.UpdateChunks(ctx, chunks); err != nil {
-		logger.Errorf(ctx, "failed to update chunk status: %v", err)
-		return err
-	}
-
-	return nil
+	return engine.BatchIndex(ctx, embedder, indexInfoList)
 }
 
-// cleanupOnFailure 索引失败时的清理工作
-// 思路：删除已创建的chunk和对应的向量索引，避免脏数据残留
-func (s *DataTableSummaryService) cleanupOnFailure(ctx context.Context, resources *extractionResources, chunks []*types.Chunk, indexErr error) {
-	logger.Warnf(ctx, "Starting cleanup due to failure: %v", indexErr)
-
-	// 1. 更新知识状态为失败
-	before, after := *resources.knowledge, *resources.knowledge
-	after.ParseStatus = types.ParseStatusFailed
-	after.ErrorMessage = indexErr.Error()
-	if err := s.knowledgeService.GetRepository().UpdateKnowledgeForTransfer(ctx, &before, &after); err != nil {
-		logger.Warnf(ctx, "Table summary cleanup skipped after knowledge changed: %v", err)
-		return
-	}
-
-	// 提取chunk IDs
-	chunkIDs := make([]string, 0, len(chunks))
-	for _, chunk := range chunks {
-		chunkIDs = append(chunkIDs, chunk.ID)
-	}
-
-	// 删除已创建的chunks
-	if len(chunkIDs) > 0 {
-		if err := s.chunkService.GetRepository().DeleteChunks(ctx, chunkIDs); err != nil {
-			logger.Errorf(ctx, "Failed to delete chunks: %v", err)
-		} else {
-			logger.Infof(ctx, "Deleted %d chunks", len(chunkIDs))
+// Publish the pair and settle the lease together. A crash before commit leaves
+// only staged index entries, never a half-published table or a duplicate pair.
+func (s *DataTableSummaryService) publishTable(ctx context.Context, r *extractionResources, attempt int, row *types.TaskPendingOp, stage string, chunks []*types.Chunk) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var kb types.KnowledgeBase
+		if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).Where("id=?", r.knowledgeBase.ID).Take(&kb).Error; err != nil {
+			return err
 		}
-	}
-
-	// 删除对应的向量索引
-	if len(chunkIDs) > 0 {
-		if err := resources.retrieveEngine.DeleteBySourceIDList(
-			ctx, chunkIDs, resources.embeddingModel.GetDimensions(), types.KnowledgeBaseTypeDocument,
-		); err != nil {
-			logger.Errorf(ctx, "Failed to delete vector index: %v", err)
-		} else {
-			logger.Infof(ctx, "Deleted vector index for %d chunks", len(chunkIDs))
+		if !sameBinding(kb.VectorStoreID, r.knowledgeBase.VectorStoreID) || kb.EmbeddingModelID != r.knowledgeBase.EmbeddingModelID {
+			return asynq.SkipRetry
 		}
-	}
-
-	logger.Infof(ctx, "Cleanup completed")
+		var doc types.Knowledge
+		if err := currentAttemptQuery(tx, r.knowledge.ID, kb.ID, attempt).Clauses(clause.Locking{Strength: "UPDATE"}).Take(&doc).Error; err != nil {
+			if documentMissing(err) {
+				return asynq.SkipRetry
+			}
+			return err
+		}
+		if ok, err := currentDocument(ctx, tx, r.knowledge, attempt); err != nil {
+			return err
+		} else if !ok || doc.VersionStage {
+			return asynq.SkipRetry
+		}
+		if row != nil {
+			if doc.ParseStatus != types.ParseStatusFinalizing || doc.PendingSubtasksCount < 1 {
+				return asynq.SkipRetry
+			}
+			if err := repository.CheckClaimUpdate(repository.ClaimedPendingOp(tx, row).Updates(map[string]any{"op": "done", "claimed_at": nil})); err != nil {
+				return err
+			}
+		}
+		if err := requireChanged(tx.Exec("DELETE FROM knowledge_version_maintenance WHERE id=? AND knowledge_id=? AND knowledge_base_id=?", stage, doc.ID, kb.ID)); err != nil {
+			return err
+		}
+		for _, c := range chunks {
+			if c.KnowledgeID != doc.ID || c.KnowledgeBaseID != kb.ID {
+				return asynq.SkipRetry
+			}
+			c.Status = int(types.ChunkStatusIndexed)
+		}
+		if err := repository.NewChunkRepository(tx).CreateChunks(ctx, chunks); err != nil {
+			return err
+		}
+		if row != nil {
+			_, _, err := repository.NewKnowledgeRepository(tx).FinalizeSubtask(ctx, doc.ID, attempt)
+			return err
+		}
+		return nil
+	})
 }
 
 // generateTableDescription generates a summary description for the entire table
@@ -926,53 +829,4 @@ func (s *DataTableSummaryService) generateColumnDescriptions(ctx context.Context
 	}
 
 	return fmt.Sprintf("# Table Column Information\n\nTable name: %s\n\n%s", tableName, response.Content), nil
-}
-
-// buildSampleDataDescription builds a formatted sample data description
-func (s *DataTableSummaryService) buildSampleDataDescription(ctx context.Context, sampleData *types.ToolResult, maxRows int) string {
-	var builder strings.Builder
-	builder.WriteString(fmt.Sprintf("Sample data (first %d rows):\n", maxRows))
-
-	if sampleData == nil || sampleData.Data == nil {
-		return builder.String()
-	}
-
-	rawRows, exists := sampleData.Data["rows"]
-	if !exists || rawRows == nil {
-		return builder.String()
-	}
-
-	// DataAnalysisTool returns []map[string]string. A decoded ToolResult can
-	// instead contain []map[string]interface{}, so normalize both shapes before
-	// serializing the sample rows.
-	var rows []interface{}
-	switch typedRows := rawRows.(type) {
-	case []map[string]string:
-		rows = make([]interface{}, len(typedRows))
-		for i, row := range typedRows {
-			rows[i] = row
-		}
-	case []map[string]interface{}:
-		rows = make([]interface{}, len(typedRows))
-		for i, row := range typedRows {
-			rows[i] = row
-		}
-	default:
-		logger.Warnf(ctx, "[TableSummary] Unsupported sample rows type: %T", rawRows)
-		return builder.String()
-	}
-
-	for i, row := range rows {
-		if i >= maxRows {
-			break
-		}
-		jsonBytes, err := json.Marshal(row)
-		if err != nil {
-			continue
-		}
-		builder.WriteString(string(jsonBytes))
-		builder.WriteString("\n")
-	}
-
-	return builder.String()
 }

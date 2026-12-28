@@ -194,76 +194,70 @@ func countDroppedImages(hits []*types.IndexWithScore, retriever types.RetrieverT
 	return n
 }
 
-// refillPastDroppedImages gives back, in res, the room dropped image rows took in a
-// group's document pools: stale image rows in the vector pool, and every
-// image row in the keyword pool. An image row's Content is its caption, so
-// it matches a keyword query wherever the caption's own chunk does.
-//
-// No engine filters rows by source type, so filterImageHits drops these rows
-// only after the engine has cut its ranking at TopK; enough of them ranked
-// above the text would leave the search short of text hits, or with none.
-// When a pool came back full and held some, its search runs again on a pool
-// twice as large, until it holds TopK rows that are kept, the index runs
-// out of rows, or the pool reaches maxRetrievalPoolSize: at most
-// ceil(log2(maxRetrievalPoolSize/TopK)) extra calls per pool, four for the
-// smallest pool of DefaultRetrievalTopK. The pool is then cut back to TopK
-// such rows, which is what excluding the rows in the engine would return,
-// unless more than maxRetrievalPoolSize-TopK of them rank above the text.
-//
-// A refill is best effort: a search that fails, or answers only in part
-// (RetrieveResult.Error, as when some collections of the store did not
-// answer), stops the refill and leaves the pool it would have replaced. A
-// partial answer to the larger search can hold fewer kept rows than the
-// complete smaller one, or none, so taking it would lose hits the search
-// already had.
-//
-// The FAQ search never needs this, since its index holds no images.
-func refillPastDroppedImages(ctx context.Context, g *storeGroup,
-	params []types.RetrieveParams, res []*types.RetrieveResult,
-) {
-	for _, retriever := range []types.RetrieverType{types.VectorRetrieverType, types.KeywordsRetrieverType} {
-		refillPool(ctx, g, retriever, params, res)
+// Validate each returned pool against its original request. A document and
+// a FAQ request can finish in either order, including when neither has hits.
+func validateAndRefill(ctx context.Context, g *storeGroup, params []types.RetrieveParams, res []*types.RetrieveResult) error {
+	for i, rr := range res {
+		if rr == nil {
+			continue
+		}
+		idx := slices.IndexFunc(params, func(p types.RetrieveParams) bool {
+			return p.RetrieverType == rr.RetrieverType && p.KnowledgeType == rr.KnowledgeType
+		})
+		if idx < 0 {
+			return fmt.Errorf("unexpected retrieval pool")
+		}
+		p := params[idx]
+		want := p.TopK
+		external := rr.RetrieverEngineType != types.PostgresRetrieverEngineType && rr.RetrieverEngineType != types.SQLiteRetrieverEngineType
+		var previous []*types.IndexWithScore
+		best := -1
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			raw := len(rr.Results)
+			if external && (raw > 0 || len(previous) > 0) {
+				if g.validateHits == nil {
+					return fmt.Errorf("missing current document validator")
+				}
+				// Approximate search need not return the same prefix at a larger
+				// depth. Recheck and deduplicate both sets against the current DB.
+				current, err := g.validateHits(ctx, p.KnowledgeBaseIDs, append(previous, rr.Results...))
+				if err != nil {
+					return err
+				}
+				rr.Results = current
+				previous = current
+			}
+			kept := len(rr.Results) - countDroppedImages(rr.Results, rr.RetrieverType, g)
+			// Only the latest external pool has been revalidated. Built-in
+			// image refills can retain a fuller previous search.
+			if external || kept > best {
+				res[i] = rr
+				best = kept
+			}
+			if want <= 0 || kept >= want || raw < p.TopK || p.TopK >= maxRetrievalPoolSize || rr.Error != nil {
+				break
+			}
+			p.TopK = min(2*p.TopK, maxRetrievalPoolSize)
+			more, ok := refillSearch(ctx, g, p)
+			if !ok {
+				break
+			}
+			if more.RetrieverEngineType != rr.RetrieverEngineType || more.RetrieverType != p.RetrieverType || more.KnowledgeType != p.KnowledgeType {
+				return fmt.Errorf("unexpected refill retrieval pool")
+			}
+			rr = more
+		}
+		if want > 0 && p.TopK > want {
+			res[i].Results = keepFirstKept(res[i].Results, want, p.RetrieverType, g)
+		}
 	}
+	return ctx.Err()
 }
 
-// refillPool refills, in res, the document pool of one retriever type, as
-// refillPastDroppedImages describes.
-func refillPool(ctx context.Context, g *storeGroup, retriever types.RetrieverType,
-	params []types.RetrieveParams, res []*types.RetrieveResult,
-) {
-	set := slices.IndexFunc(res, func(rr *types.RetrieveResult) bool {
-		return rr != nil && rr.RetrieverType == retriever && countDroppedImages(rr.Results, retriever, g) > 0
-	})
-	param := slices.IndexFunc(params, func(p types.RetrieveParams) bool {
-		return p.RetrieverType == retriever && p.KnowledgeType == ""
-	})
-	if set < 0 || param < 0 {
-		return
-	}
-	p := params[param]
-	want := p.TopK
-	refilled := false
-	for {
-		hits := res[set].Results
-		dropped := countDroppedImages(hits, retriever, g)
-		if len(hits) < p.TopK || len(hits)-dropped >= want || p.TopK >= maxRetrievalPoolSize {
-			break
-		}
-		p.TopK = min(2*p.TopK, maxRetrievalPoolSize)
-		more, ok := refillSearch(ctx, g, p)
-		if !ok {
-			break
-		}
-		res[set] = more
-		refilled = true
-	}
-	if refilled {
-		res[set].Results = keepFirstKept(res[set].Results, want, retriever, g)
-	}
-}
-
-// refillSearch runs one refill search and reports whether its answer is
-// complete; refillPool keeps the pool it has otherwise.
+// A failed refill leaves the previously verified pool in place.
 func refillSearch(ctx context.Context, g *storeGroup, p types.RetrieveParams) (*types.RetrieveResult, bool) {
 	more, err := retrieveObservedImagePool(ctx, g, []types.RetrieveParams{p}, "refill")
 	if err == nil && len(more) == 1 && more[0] != nil && more[0].Error != nil {
@@ -279,7 +273,7 @@ func refillSearch(ctx context.Context, g *storeGroup, p types.RetrieveParams) (*
 			"store_kind": storeKindLabel(g.StoreID),
 			"retriever":  p.RetrieverType,
 			"top_k":      p.TopK,
-		}, fmt.Sprintf("image row refill incomplete, keeping the smaller pool: %v", err))
+		}, fmt.Sprintf("retrieval refill incomplete, keeping the smaller pool: %v", err))
 		return nil, false
 	}
 	return more[0], true

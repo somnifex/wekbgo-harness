@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"github.com/somnifex/wekbgo/internal/database"
 	"os"
 	"path/filepath"
 	"testing"
@@ -74,6 +75,15 @@ func TestPostgresDocumentUpdates(t *testing.T) {
 	conn, err := database.DB()
 	require.NoError(t, err)
 	defer conn.Close()
+	checkDocumentUpdates(t, database)
+}
+func TestSQLiteDocumentUpdates(t *testing.T) {
+	db, closeDB, err := database.OpenSQLite(filepath.Join(t.TempDir(), "versions.db"), false, true, &gorm.Config{})
+	require.NoError(t, err)
+	defer closeDB()
+	checkDocumentUpdates(t, db)
+}
+func checkDocumentUpdates(t *testing.T, database *gorm.DB) {
 	db := database.Begin()
 	defer db.Rollback()
 	kb := &types.KnowledgeBase{ID: uuid.NewString(), Type: "document"}
@@ -87,6 +97,9 @@ func TestPostgresDocumentUpdates(t *testing.T) {
 		k := &types.Knowledge{ID: uuid.NewString(), KnowledgeBaseID: kb.ID, Title: name, FileName: name, Type: "file", FilePath: name, FileType: "txt", FileHash: name, ParseStatus: "completed", EnableStatus: "enabled"}
 		require.NoError(t, db.Create(k).Error)
 		chunk := types.Chunk{ID: uuid.NewString(), KnowledgeID: k.ID, KnowledgeBaseID: kb.ID, Content: text, SourceContent: "original", ChunkType: "text", ContentRevision: 1, ContextHeader: "header"}
+		if db.Dialector.Name() == "sqlite" {
+			require.NoError(t, types.AssignChunkSeqIDs(db, []*types.Chunk{&chunk}))
+		}
 		require.NoError(t, db.Create(&chunk).Error)
 		require.NoError(t, db.Create(&types.ChunkRevision{ID: uuid.NewString(), ChunkID: chunk.ID, KnowledgeID: k.ID, KnowledgeBaseID: kb.ID, Revision: 1, Content: "previous"}).Error)
 		return k
@@ -136,6 +149,18 @@ func TestPostgresDocumentUpdates(t *testing.T) {
 		Revision int
 	}
 	require.NoError(t, db.Table("knowledge_update_items").Where("task_id=?", j.ID).Take(&item).Error)
+	// 上传时的精确查重晚于手动检测完成，不能撤销同一修订的待审核结果。
+	require.NoError(t, db.SavePoint("late_upload").Error)
+	upload := j
+	upload.ID, upload.ItemKey, upload.Mode = uuid.NewString(), "late-upload", "off"
+	require.NoError(t, db.Create(&upload).Error)
+	body, err := readDocument(db, b)
+	require.NoError(t, err)
+	require.NoError(t, saveMatches(db, upload, body, nil))
+	var pendingCount int64
+	require.NoError(t, db.Table("knowledge_update_items").Where("id=? AND status='pending' AND revision=?", item.ID, item.Revision).Count(&pendingCount).Error)
+	require.EqualValues(t, 1, pendingCount)
+	require.NoError(t, db.RollbackTo("late_upload").Error)
 	// 即使旧记录带有匹配数据，普通模式和过期修订也不能展示分块。
 	require.NoError(t, db.SavePoint("blocks").Error)
 	require.NoError(t, db.Exec(`UPDATE knowledge_update_candidates SET block_pairs='[{"source":0,"target":0,"score":94}]',source_coverage=83,target_coverage=90 WHERE item_id=?`, item.ID).Error)
@@ -274,7 +299,7 @@ func TestPostgresDocumentUpdates(t *testing.T) {
 	require.NoError(t, e)
 	require.Equal(t, 7, restored)
 	// 历史原件与图片须跨重解析保留，同一路径只释放一次。
-	require.NoError(t, db.Exec("UPDATE knowledge_versions SET image_paths=ARRAY['local://7/kb/old.png'] WHERE knowledge_id=? AND version_number=1", a.ID).Error)
+	require.NoError(t, db.Exec("UPDATE knowledge_versions SET image_paths=? WHERE knowledge_id=? AND version_number=1", documentArray(db, []string{"local://7/kb/old.png"}), a.ID).Error)
 	images, err := s.unarchivedImages(ctx, a.ID, []string{"local://7/kb/old.png", "local://7/kb/temp.png"})
 	require.NoError(t, err)
 	require.Equal(t, []string{"local://7/kb/temp.png"}, images)
@@ -305,7 +330,7 @@ func TestPostgresDocumentUpdates(t *testing.T) {
 	require.Equal(t, engine.written, engine.deleted)
 	require.Equal(t, "document", engine.kind)
 	engine.writeErr, engine.deleteErr = nil, nil
-	require.NoError(t, db.Exec("UPDATE knowledge_version_maintenance SET next_run_at=now() WHERE knowledge_id=?", a.ID).Error)
+	require.NoError(t, db.Exec("UPDATE knowledge_version_maintenance SET next_run_at=CURRENT_TIMESTAMP WHERE knowledge_id=?", a.ID).Error)
 	s.recoverVersionMaintenance(ctx)
 	_, err = s.RestoreDocumentVersion(ctx, other, a.ID, 1, "stale")
 	require.Error(t, err)
@@ -316,7 +341,7 @@ func TestPostgresDocumentUpdates(t *testing.T) {
 	require.Equal(t, 8, next)
 	require.NotEqual(t, engine.written, engine.deleted)
 	engine.deleteErr = nil
-	require.NoError(t, db.Exec("UPDATE knowledge_version_maintenance SET next_run_at=now() WHERE knowledge_id=?", a.ID).Error)
+	require.NoError(t, db.Exec("UPDATE knowledge_version_maintenance SET next_run_at=CURRENT_TIMESTAMP WHERE knowledge_id=?", a.ID).Error)
 	s.recoverVersionMaintenance(ctx)
 	var remaining int64
 	require.NoError(t, db.Table("knowledge_version_maintenance").Where("knowledge_id=?", a.ID).Count(&remaining).Error)
@@ -336,6 +361,11 @@ func TestPostgresDocumentUpdates(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, page.(map[string]any)["versions"], 1)
 	require.Equal(t, 21, page.(map[string]any)["total"])
+	require.NoError(t, db.Model(&types.Knowledge{}).Where("id=?", a.ID).Update("parse_status", types.ParseStatusProcessing).Error)
+	_, err = s.ListDocumentVersions(ctx, other, a.ID, 0, 1)
+	require.NoError(t, err)
+	_, err = loadUpdateFile(db, other, a.ID)
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
 
 }
 

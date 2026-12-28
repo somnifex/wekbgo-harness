@@ -47,11 +47,11 @@
                 data-guide="kb-create-indexing">
                 <div
                   class="indexing-check-item"
-                  :class="{ 'is-checked': formData.indexingStrategy.vectorEnabled, 'is-disabled': isIndexingLocked }"
+                  :class="{ 'is-checked': searchEnabled, 'is-disabled': isIndexingLocked }"
                   @click="toggleVectorIndexing"
                 >
                   <t-checkbox
-                    :checked="formData.indexingStrategy.vectorEnabled"
+                    :checked="searchEnabled"
                     :disabled="isIndexingLocked"
                     class="indexing-check-box"
                   >{{ $t('knowledgeEditor.indexing.searchTitle') }}</t-checkbox>
@@ -261,11 +261,14 @@
           v-if="formData"
           :mode="editorMode"
           :vector-store-id="formData.vectorStoreId"
+          :require-vector="formData.indexingStrategy.vectorEnabled"
+          :require-keyword="formData.indexingStrategy.keywordEnabled"
           :bound-source="formData.vectorStoreInfo?.source"
           :bound-name="formData.vectorStoreInfo?.name"
           :bound-engine-type="formData.vectorStoreInfo?.engineType"
           :bound-status="formData.vectorStoreInfo?.status"
           @update:vector-store-id="handleVectorStoreIdUpdate"
+          @capabilities="setSearchCapabilities"
         />
       </div>
 
@@ -1076,7 +1079,7 @@ const loadKBData = async (
         wikiSynthesisModelId: kb.wiki_config?.synthesis_model_id || ''
       },
       chunkingConfig: {
-        chunkSize: kb.chunking_config?.chunk_size || 512,
+        chunkSize: kb.chunking_config?.chunk_size ?? 512,
         // Fallback only used when the loaded KB has no chunk_overlap stored.
         // Aligned with chunker.DefaultChunkOverlap on the backend.
         chunkOverlap: kb.chunking_config?.chunk_overlap ?? 80,
@@ -1249,12 +1252,21 @@ const handleGranularityChange = (value: string | number | boolean) => {
 
 const isIndexingLocked = computed(() => editorMode.value === 'edit' && hasFiles.value)
 
+const searchEnabled = computed(() => !!(formData.value?.indexingStrategy.vectorEnabled || formData.value?.indexingStrategy.keywordEnabled))
+const searchCapabilities = ref({vector:true,keyword:true})
+function setSearchCapabilities(caps: {vector:boolean,keyword:boolean}) {
+  if (editorMode.value !== 'create' || !formData.value) return
+  searchCapabilities.value = caps
+  if (!searchEnabled.value) return
+  formData.value.indexingStrategy.vectorEnabled = caps.vector
+  formData.value.indexingStrategy.keywordEnabled = caps.keyword
+}
 const toggleVectorIndexing = () => {
   if (!formData.value) return
   if (isIndexingLocked.value) return
-  const next = !formData.value.indexingStrategy.vectorEnabled
-  formData.value.indexingStrategy.vectorEnabled = next
-  formData.value.indexingStrategy.keywordEnabled = next
+  const next = !searchEnabled.value
+  formData.value.indexingStrategy.vectorEnabled = next && searchCapabilities.value.vector
+  formData.value.indexingStrategy.keywordEnabled = next && searchCapabilities.value.keyword
 }
 
 const toggleWikiIndexing = () => {
@@ -1827,20 +1839,12 @@ watch(() => chatResources.allModels, (list) => {
   }
 }
 
-// 图片属性面板（可观察属性 / OCR 触发条件 / 观察失败兜底）
-// 文案全部来自后端属性注册表（人话名 + 每个取值的含义），前端只做翻译覆盖，
-// 因此新增属性无需改这里。铺在所在设置区里、不套独立底色块（与整体风格一致）。
-// 第三段（观察属性说明）与上方开关区之间的分割线：段与段之间才画线。
-// 属性字典与流水线自己的说明同处一个折叠区，只留间距不画线：分割线只用在
-// 段落之间（面板自己画），段内不画。
+// 属性字典与附加说明共用折叠区，用间距分隔。
 .image-attr-block {
   margin-top: 16px;
 }
 
-// .setting-row 自带下边框，那是给"一排互不相关的设置行"用的。图片流水线面板里
-// 的行属于三个分段之一，分段之间才画线（① / ② 由面板内的 .image-pipeline-divider
-// 画，② / ③ 由 .image-attr-block 的上边框画），所以段内的行显式去掉下边框 ——
-// 否则「识别时开启思考」与「观察失败仍 OCR」之间会多出一条不属于任何分段的线。
+// 同组设置移除默认行边框，分隔线由面板统一控制。
 .kb-multimodal-settings .setting-row.image-panel-flush {
   border-bottom: none;
 }

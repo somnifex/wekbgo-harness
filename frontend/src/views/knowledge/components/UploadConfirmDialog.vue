@@ -240,7 +240,7 @@
                             <t-input-number
                               v-model="uiState.chunkingConfig.chunkSize"
                               :min="100"
-                              :max="4000"
+                              :max="10000"
                               :step="50"
                               theme="normal"
                               :style="{ width: 'min(200px, 100%)' }"
@@ -669,6 +669,9 @@
                 </div>
 
               <footer class="modal-footer">
+                <t-button v-if="mode === 'reparse'" theme="default" variant="text" @click="resetOverrides">
+                  {{ t('uploadConfirm.resetOverrides') }}
+                </t-button>
                 <t-button theme="default" variant="outline" @click="handleCancel">
                   {{ t('uploadConfirm.cancel') }}
                 </t-button>
@@ -712,6 +715,7 @@ import {
 } from '@/utils/imageProcessingConfig'
 import FolderPickerMenu, { type FolderOption } from './FolderPickerMenu.vue'
 import { folderOptionFromPath, sortFolderOptions } from '../folderTree'
+import { cloneConfig, editedOverrides } from '@/utils/editedOverrides'
 import type { KnowledgeProcessOverrides } from '@/types/knowledgeProcess'
 import type {
   UploadConfirmManualSource,
@@ -1041,7 +1045,12 @@ const hasImages = computed(() => {
     const content = props.manualPreview.content
     if (/data:image\/|!\[[^\]]*\]\([^)]+\)/i.test(content)) return true
   }
-  return batchFileExts.value.some(ext => IMAGE_EXTENSIONS.includes(ext))
+  return batchFileExts.value.some(ext => {
+    if (!IMAGE_EXTENSIONS.includes(ext)) return false
+    const rule = uiState.value.chunkingConfig.parserEngineRules?.find(r =>
+      r.file_types.some(ft => ft.trim().toLowerCase().replace(/^\./, '') === ext))
+    return !['jpg', 'jpeg', 'png'].includes(ext) || rule?.engine !== 'mineru_compatible'
+  })
 })
 
 const hasAudio = computed(() => {
@@ -1294,7 +1303,7 @@ function initFromKbInfo(kb: any) {
   uiState.value = {
     summaryEnabled: true,
     chunkingConfig: {
-      chunkSize: kb.chunking_config?.chunk_size || 512,
+      chunkSize: kb.chunking_config?.chunk_size ?? 512,
       chunkOverlap: kb.chunking_config?.chunk_overlap ?? 80,
       separators: kb.chunking_config?.separators || ['\n\n', '\n', '。', '！', '？', ';', '；'],
       parserEngineRules: kb.chunking_config?.parser_engine_rules || undefined,
@@ -1348,7 +1357,28 @@ function initFromKbInfo(kb: any) {
   if (kb.id) loadImageAttrSchema(kb.id)
 }
 
-function buildProcessOverrides(): KnowledgeProcessOverrides {
+let defaults: KnowledgeProcessOverrides = {}
+let opened: KnowledgeProcessOverrides = {}
+let original: KnowledgeProcessOverrides | undefined
+let reset = false
+
+function initProcessConfig(previous?: KnowledgeProcessOverrides | null) {
+  // Input controls edit arrays and nested objects in place. Detach all snapshots.
+  initFromKbInfo(cloneConfig(props.kbInfo))
+  defaults = cloneConfig(formConfig())
+  original = cloneConfig(previous ?? undefined)
+  applyOverridesToState(cloneConfig(previous))
+  opened = cloneConfig(formConfig())
+  reset = false
+  imagePipelineInvalid.value = false
+}
+
+function resetOverrides() {
+  initProcessConfig()
+  reset = true
+}
+
+function formConfig(): KnowledgeProcessOverrides {
   const state = uiState.value
   const chunking = state.chunkingConfig
 
@@ -1549,10 +1579,7 @@ watch(
     localTargetFolder.value = props.mode === 'file' ? (props.targetFolder || '') : ''
     pendingFolderPaths.value = []
     destinationPickerVisible.value = false
-    initFromKbInfo(props.kbInfo)
-    if (props.mode === 'reparse') {
-      applyOverridesToState(props.reparsePreview?.processOverrides)
-    }
+    initProcessConfig(props.mode === 'reparse' ? props.reparsePreview?.processOverrides : undefined)
     activeSection.value = getDefaultSection()
     chunkingMoreOpen.value = false
     loadModels()
@@ -1680,7 +1707,7 @@ const handleConfirm = () => {
     return
   }
 
-  const processConfig = buildProcessOverrides()
+  const processConfig = editedOverrides(original, defaults, opened, formConfig(), reset)
   if (props.mode === 'manual' && props.manualPreview) {
     emit('confirm', {
       processConfig,
@@ -1712,18 +1739,12 @@ const handleConfirm = () => {
 .update-setting { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 18px 0; border-bottom: 1px solid var(--td-component-stroke); }
 summary { cursor: pointer; margin-top: 16px; }
 
-// 图片属性面板（可观察属性 / OCR 触发条件 / 观察失败兜底）
-// 文案全部来自后端属性注册表（人话名 + 每个取值的含义），前端只做翻译覆盖，
-// 因此新增属性无需改这里。与知识库编辑器同款：铺在所在设置区里、不套独立底色块。
-// 第三段（观察属性说明）与上方开关区之间的分割线：分段之间才画线。
-// 属性字典与流水线自己的说明同处一个折叠区，只留间距不画线：分割线只用在
-// 段落之间（面板自己画），段内不画。
+// 属性字典与附加说明共用折叠区，用间距分隔。
 .image-attr-block {
   margin-top: 16px;
 }
 
-// .setting-row 自带下边框；图片流水线面板里分段之间才画线，段内不留线（与知识库
-// 编辑器同款）。② / ③ 之间的那条线就是上面 .image-attr-block 的上边框。
+// 同组设置移除默认行边框，分隔线由面板统一控制。
 .setting-row.image-panel-flush {
   border-bottom: none;
 }

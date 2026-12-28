@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -29,13 +28,8 @@ const (
 // collected results span >1 engine type, the normalizer rescales vector
 // scores into [0, 1] before fusion.
 //
-// Failure policy: a store group that fails without results fails the whole
-// search and cancels siblings via errgroup. A retrieve call may return results
-// alongside an error when one retriever leg or collection fails but another
-// succeeds. Those results are kept and the failure is logged at WARN by
-// retainPartialResults; failing the whole search would throw away evidence that
-// was retrieved successfully. A future PR can extract a MergePolicy interface
-// (open/closed) to push partial results further up.
+// One failed group does not cancel its siblings. A successful empty
+// response is still a successful retrieval. Parent cancellation takes priority.
 //
 // Fast path: len(groups) == 1 → returns the single engine's Retrieve
 // directly with zero fan-out overhead. This is the dominant case today
@@ -51,11 +45,23 @@ func (s *knowledgeBaseService) retrieveFromStores(
 	groups []*storeGroup,
 	normalizer retriever.ScoreNormalizer,
 ) ([]*types.RetrieveResult, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if len(groups) == 0 {
 		return nil, nil
 	}
+	run := func(ctx context.Context, group *storeGroup) ([]*types.RetrieveResult, error) {
+		local := *group
+		local.validateHits = s.currentHits
+		return retrieveGroup(ctx, &local)
+	}
 	if len(groups) == 1 {
-		return retrieveGroup(ctx, groups[0])
+		out, err := run(ctx, groups[0])
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return out, err
 	}
 
 	timeout := multiStoreRetrieveTimeout()
@@ -64,17 +70,24 @@ func (s *knowledgeBaseService) retrieveFromStores(
 		mu  sync.Mutex
 		all []*types.RetrieveResult
 	)
-	g, gctx := errgroup.WithContext(ctx)
+	var g errgroup.Group
+	successes := 0
 	g.SetLimit(defaultMultiStoreFanoutLimit)
 
 	for i := range groups {
+		if ctx.Err() != nil {
+			break
+		}
 		grp := groups[i]
 		g.Go(func() error {
-			gcCtx, cancel := context.WithTimeout(gctx, timeout)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			gcCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
-			res, err := retrieveGroup(gcCtx, grp)
+			res, err := run(gcCtx, grp)
 			if err != nil {
-				logger.WarnWithFields(gctx, logger.Fields{
+				logger.WarnWithFields(ctx, logger.Fields{
 
 					"kb_count":   len(grp.KBIDs),
 					"store_kind": storeKindLabel(grp.StoreID),
@@ -82,27 +95,18 @@ func (s *knowledgeBaseService) retrieveFromStores(
 				return fmt.Errorf("store group retrieve: %w", err)
 			}
 			mu.Lock()
+			successes++
 			all = append(all, res...)
 			mu.Unlock()
 			return nil
 		})
 	}
-	if err := g.Wait(); err != nil {
-		// Only treat an explicit client cancellation (context.Canceled)
-		// as "the client gave up". A parent context whose deadline has
-		// expired must still surface as a typed unavailable error so the
-		// handler returns a clean 4xx instead of leaking the raw stdlib
-		// DeadlineExceeded.
-		if isParentCancelled(ctx) {
-			return nil, ctx.Err()
-		}
-		// Any retrieve failure (per-group timeout, transport error,
-		// upstream rejection) is collapsed into a single typed
-		// unavailable error. The underlying cause is recorded in
-		// structured logs above; the response body intentionally exposes
-		// no internal detail.
-		return nil, apperrors.NewVectorStoreUnavailableError(
-			"vector retrieval failed for one or more bound stores")
+	_ = g.Wait()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if successes == 0 {
+		return nil, apperrors.NewVectorStoreUnavailableError("vector retrieval unavailable")
 	}
 
 	// Apply normalizer only when results span >1 distinct engine type.
@@ -131,10 +135,7 @@ func (s *knowledgeBaseService) retrieveFromStores(
 	return all, nil
 }
 
-// retrieveGroup runs one group's retrieval and holds its hits to the group's
-// image rules (filterImageHits), refilling the document vector and keyword
-// pools first when image rows it drops took room in them
-// (refillPastDroppedImages).
+// retrieveGroup verifies and refills each pool before applying image rules.
 func retrieveGroup(ctx context.Context, g *storeGroup) ([]*types.RetrieveResult, error) {
 	params := paramsWithTopK(g)
 	res, err := retrieveObservedImagePool(ctx, g, params, "initial")
@@ -142,7 +143,9 @@ func retrieveGroup(ctx context.Context, g *storeGroup) ([]*types.RetrieveResult,
 	if err != nil {
 		return nil, err
 	}
-	refillPastDroppedImages(ctx, g, params, res)
+	if err := validateAndRefill(ctx, g, params, res); err != nil {
+		return nil, err
+	}
 	for _, rr := range res {
 		if rr != nil {
 			out := summarizeImagePool(rr, g)
@@ -263,13 +266,4 @@ func storeKindLabel(storeID string) string {
 		return "env"
 	}
 	return "bound"
-}
-
-// isParentCancelled reports whether the parent ctx was explicitly
-// cancelled by the caller (client hang-up). A parent ctx whose deadline
-// merely expired is NOT treated as a client cancel — that path falls
-// through to the typed 2201 AppError so middleware emits a clean 4xx
-// instead of leaking context.DeadlineExceeded.
-func isParentCancelled(ctx context.Context) bool {
-	return errors.Is(ctx.Err(), context.Canceled)
 }

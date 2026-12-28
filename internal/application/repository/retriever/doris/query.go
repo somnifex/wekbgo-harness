@@ -1,6 +1,7 @@
 package doris
 
 import (
+	"errors"
 	"math"
 	"strconv"
 	"strings"
@@ -181,6 +182,9 @@ func parseEmbeddingLiteral(raw []byte) ([]float32, error) {
 // 上游（嵌入模型）正常情况下不会输出非有限值，但 GPU OOM、上游 bug、
 // 测试桩都可能触发；这里 fail-fast 比悄悄写脏数据安全。
 func validateEmbedding(vec []float32) error {
+	if len(vec) == 0 {
+		return errors.New("empty embedding")
+	}
 	for i, v := range vec {
 		if f := float64(v); math.IsNaN(f) || math.IsInf(f, 0) {
 			return errInvalidEmbedding{index: i, value: v}
@@ -203,10 +207,10 @@ func normalizeEmbedding(vec []float32) []float32 {
 	if sumSquares == 0 {
 		return append([]float32(nil), vec...)
 	}
-	norm := float32(math.Sqrt(sumSquares))
+	norm := math.Sqrt(sumSquares)
 	normalized := make([]float32, len(vec))
 	for i, value := range vec {
-		normalized[i] = value / norm
+		normalized[i] = float32(float64(value) / norm)
 	}
 	return normalized
 }

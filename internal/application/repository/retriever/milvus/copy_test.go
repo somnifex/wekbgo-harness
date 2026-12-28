@@ -91,9 +91,14 @@ func (s *fakeMilvusCopyService) DescribeCollection(
 				{FieldID: 107, Name: fieldKnowledgeBaseID, DataType: schemapb.DataType_VarChar},
 				{FieldID: 108, Name: fieldTagID, DataType: schemapb.DataType_VarChar},
 				{FieldID: 109, Name: fieldIsEnabled, DataType: schemapb.DataType_Bool},
+				{FieldID: 110, Name: fieldContentSparse, DataType: schemapb.DataType_SparseFloatVector},
 			},
 		},
 	}, nil
+}
+
+func (s *fakeMilvusCopyService) DescribeIndex(context.Context, *milvuspb.DescribeIndexRequest) (*milvuspb.DescribeIndexResponse, error) {
+	return &milvuspb.DescribeIndexResponse{Status: &commonpb.Status{}, IndexDescriptions: []*milvuspb.IndexDescription{{IndexName: fieldEmbedding, FieldName: fieldEmbedding, Params: []*commonpb.KeyValuePair{{Key: "metric_type", Value: "IP"}}}}}, nil
 }
 
 func (s *fakeMilvusCopyService) LoadCollection(

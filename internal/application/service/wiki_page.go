@@ -485,6 +485,13 @@ func (s *wikiPageService) GetPageBySlug(ctx context.Context, kbID string, slug s
 		return nil, err
 	}
 	if raw, _ := ctx.Value(wikiPageRawReadKey{}).(bool); !raw {
+		if loader, ok := s.repo.(interface {
+			LoadContributions(context.Context, *types.WikiPage) error
+		}); ok {
+			if err := loader.LoadContributions(ctx, page); err != nil {
+				return nil, err
+			}
+		}
 		stripWikiPageInlineChunkCitations(page)
 	}
 	return page, nil
@@ -540,14 +547,21 @@ func (s *wikiPageService) DeletePage(ctx context.Context, kbID string, slug stri
 		return err
 	}
 
-	// Remove inbound link references from pages this page links to
-	s.removeInLinks(ctx, kbID, slug, page.OutLinks)
-
-	// Delete the page
-	if err := s.repo.Delete(ctx, kbID, slug); err != nil {
-		return err
+	if expected, ok := types.WikiPageWriteSnapshotFromContext(ctx); ok && !types.WikiPageWriteSnapshotMatches(expected, page) {
+		return repository.ErrWikiPageConflict
 	}
-
+	if guarded, ok := s.repo.(interface {
+		DeleteWikiSnapshot(context.Context, *types.WikiPage) error
+	}); ok {
+		if err := guarded.DeleteWikiSnapshot(ctx, page); err != nil {
+			return err
+		}
+	} else {
+		if err := s.repo.Delete(ctx, kbID, slug); err != nil {
+			return err
+		}
+		s.removeInLinks(ctx, kbID, slug, page.OutLinks)
+	}
 	// Drop the snapshot history too: the page is gone from every read path,
 	// so its revisions are unreachable rows holding full content bodies.
 	// Best-effort — the page is already deleted and cannot be rolled back.

@@ -2,12 +2,21 @@ package datasource
 
 import (
 	"context"
+	"errors"
 
 	"github.com/somnifex/wekbgo/internal/types"
 )
 
 // Connector is the interface that all external data source connectors must implement.
 // Each connector (Feishu, Notion, Confluence, etc.) provides an implementation of this interface.
+var (
+	ErrRateLimited = errors.New("connector rate limit exceeded")
+)
+
+type PaginatedConnector interface {
+	ListResourcesPage(ctx context.Context, config *types.DataSourceConfig, parentID, cursor, query string, size int) (*types.ResourcePage, error)
+}
+
 type Connector interface {
 	// Type returns the connector type identifier (e.g., "feishu", "notion")
 	Type() string
@@ -218,6 +227,10 @@ type ConnectorMetadata struct {
 // GetConnectorMetadata returns metadata for all available connectors
 // This is used by the frontend to display connector options
 var ConnectorMetadataRegistry = map[string]ConnectorMetadata{
+	types.ConnectorTypeWeComDrive: {
+		Type: types.ConnectorTypeWeComDrive, Name: "WeCom Drive", Priority: 1,
+		AuthType: "bot", Capabilities: []string{"incremental", "hierarchical", "pagination"},
+	},
 	types.ConnectorTypeFeishu: {
 		Type:         types.ConnectorTypeFeishu,
 		Name:         "Feishu (飞书)",

@@ -34,10 +34,10 @@ type elasticsearchRepository struct {
 
 // NewElasticsearchEngineRepository creates and initializes a new Elasticsearch v7 repository.
 // indexCfg is optional — pass nil to use env var / default values (env path).
-func NewElasticsearchEngineRepository(client *elasticsearch.Client,
+func NewElasticsearchEngineRepository(ctx context.Context, client *elasticsearch.Client,
 	config *config.Config,
 	indexCfg *typesLocal.IndexConfig,
-) interfaces.RetrieveEngineRepository {
+) (interfaces.RetrieveEngineRepository, error) {
 	log := logger.GetLogger(context.Background())
 	log.Info("[ElasticsearchV7] Initializing Elasticsearch v7 retriever engine repository")
 
@@ -50,11 +50,11 @@ func NewElasticsearchEngineRepository(client *elasticsearch.Client,
 		numberOfShards:   indexCfg.GetNumberOfShards(0),
 		numberOfReplicas: indexCfg.GetNumberOfReplicas(-1),
 	}
-	if err := res.createIndexIfNotExists(context.Background()); err != nil {
-		log.Errorf("[ElasticsearchV7] Failed to create index: %v", err)
+	if err := res.createIndexIfNotExists(ctx); err != nil {
+		return nil, err
 	}
-	res.detectFieldTypes(context.Background())
-	return res
+	res.detectFieldTypes(ctx)
+	return res, nil
 }
 
 // idField returns the query field name for an ID field, appending ".keyword"
@@ -244,11 +244,7 @@ func (e *elasticsearchRepository) Save(ctx context.Context,
 	log.Debugf("[ElasticsearchV7] Saving index for chunk ID: %s", embedding.ChunkID)
 
 	embeddingDB := elasticsearchRetriever.ToDBVectorEmbedding(embedding, additionalParams)
-	if len(embeddingDB.Embedding) == 0 {
-		err := fmt.Errorf("empty embedding vector for chunk ID: %s", embedding.ChunkID)
-		log.Errorf("[ElasticsearchV7] %v", err)
-		return err
-	}
+	embeddingDB.Embedding = nil
 
 	docBytes, err := json.Marshal(embeddingDB)
 	if err != nil {
@@ -482,6 +478,7 @@ func (e *elasticsearchRepository) deleteByFieldList(ctx context.Context, field s
 		[]string{e.index},
 		bytes.NewReader([]byte(query)),
 		e.client.DeleteByQuery.WithContext(ctx),
+		e.client.DeleteByQuery.WithRefresh(true),
 	)
 	if err != nil {
 		log.Errorf("[ElasticsearchV7] Failed to execute delete by query: %v", err)
@@ -490,23 +487,25 @@ func (e *elasticsearchRepository) deleteByFieldList(ctx context.Context, field s
 	defer resp.Body.Close()
 
 	if resp.IsError() {
-		errMsg := fmt.Sprintf("failed to delete by query: %s", resp.String())
-		log.Errorf("[ElasticsearchV7] %s", errMsg)
 		return fmt.Errorf("failed to delete by query: %s", resp.String())
 	}
-
-	// Try to extract deletion count from response
-	var deleteResponse map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&deleteResponse); err != nil {
-		log.Warnf("[ElasticsearchV7] Could not parse delete response: %v", err)
-	} else {
-		if deleted, ok := deleteResponse["deleted"].(float64); ok {
-			log.Infof("[ElasticsearchV7] Successfully deleted %d documents by %s", int(deleted), field)
-		} else {
-			log.Infof("[ElasticsearchV7] Successfully deleted documents by %s", field)
-		}
+	var result struct {
+		Total            *int64            `json:"total"`
+		Deleted          *int64            `json:"deleted"`
+		TimedOut         bool              `json:"timed_out"`
+		VersionConflicts int64             `json:"version_conflicts"`
+		Failures         []json.RawMessage `json:"failures"`
 	}
-
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return fmt.Errorf("decode delete response: %w", err)
+	}
+	if result.Total == nil || result.Deleted == nil {
+		return fmt.Errorf("elasticsearch: delete response missing counts")
+	}
+	if *result.Total < 0 || *result.Total != *result.Deleted || result.TimedOut || result.VersionConflicts != 0 || len(result.Failures) > 0 {
+		return fmt.Errorf("elasticsearch: incomplete delete by %s (deleted=%d total=%d timeout=%t conflicts=%d failures=%d)",
+			field, *result.Deleted, *result.Total, result.TimedOut, result.VersionConflicts, len(result.Failures))
+	}
 	return nil
 }
 

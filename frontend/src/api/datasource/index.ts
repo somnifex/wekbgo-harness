@@ -137,6 +137,20 @@ export function listResources(id: string, parentId?: string) {
   return get(`/api/v1/datasource/${id}/resources${query}`, { timeout: 120000 })
 }
 
+export interface ResourcePage {
+  resources: Resource[]
+  next_cursor?: string
+}
+
+export async function listResourcePage(id: string, parent: string, cursor: string, query: string): Promise<ResourcePage> {
+  const params = new URLSearchParams({ page_size: '50' })
+  if (parent) params.set('parent_id', parent)
+  if (cursor) params.set('cursor', cursor)
+  if (query) params.set('query', query)
+  const result = await get(`/api/v1/datasource/${id}/resources?${params}`, { timeout: 120000 })
+  return result?.data ?? result
+}
+
 // resolveResourceAncestors returns the ExternalIDs of every parent that must be
 // expanded to reveal the given (possibly deeply nested) selections in a lazily
 // loaded picker. Used when editing a data source to restore an existing selection.
@@ -167,6 +181,7 @@ export function getSyncLogs(id: string, limit = 20, offset = 0) {
 // ----------------------------------------------------------------------------
 
 export interface DataSourceCredentialsResponse {
+  updated_at?: string
   fields: {
     credentials: { configured: boolean }
   }
@@ -175,11 +190,15 @@ export interface DataSourceCredentialsResponse {
 export async function putDataSourceCredentials(
   id: string,
   credentials: Record<string, unknown>,
+  updatedAt?: string,
 ): Promise<DataSourceCredentialsResponse> {
-  const response: any = await put(`/api/v1/datasource/${id}/credentials`, { credentials })
+  const response: any = await put(`/api/v1/datasource/${id}/credentials`, {
+    credentials, ...(updatedAt && { updated_at: updatedAt }),
+  })
   return (response.data ?? response) as DataSourceCredentialsResponse
 }
 
-export async function deleteDataSourceCredentials(id: string): Promise<void> {
-  await del(`/api/v1/datasource/${id}/credentials/credentials`)
+export async function deleteDataSourceCredentials(id: string, updatedAt?: string): Promise<void> {
+  const query = updatedAt ? '?updated_at=' + encodeURIComponent(updatedAt) : ''
+  await del(`/api/v1/datasource/${id}/credentials/credentials` + query)
 }

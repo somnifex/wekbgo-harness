@@ -38,8 +38,7 @@ type dorisRepository struct {
 	replicationNum      int // 0 -> default 1
 	compatModeRequested dorisCompatMode
 	compatModeResolved  dorisCompatMode
-	compatResolveOnce   sync.Once
-	compatResolveErr    error
+	compatMu            sync.Mutex
 
 	// 已经确保过 ensureTable 的维度集合：dim -> true。
 	initializedTables sync.Map

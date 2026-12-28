@@ -6,6 +6,8 @@ import (
 	"strings"
 )
 
+const UnqueuedPrefix = "Task was not enqueued: "
+
 // Error definitions for datasource operations
 var (
 	// Connector errors

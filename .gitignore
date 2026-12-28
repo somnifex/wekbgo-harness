@@ -1,15 +1,11 @@
-# 本地环境与部署配置，保留示例文件
+# 本地环境、凭据与部署覆盖文件
 .env
 .env.*
 !.env.example
+!.env.*.example
 .envrc
 .npmrc
 .netrc
-/config/builtin_models.yaml
-/config/models.json
-/compose.subpath.yaml
-/docker-compose.override.yml
-/docker-compose.override.yaml
 *.pem
 *.key
 *.crt
@@ -17,30 +13,49 @@
 *.pfx
 *_key
 *_secret
+/config/builtin_models.yaml
+/config/models.json
+/compose.subpath.yaml
+/docker-compose.override.yml
+/docker-compose.override.yaml
 
-# 本地知识库数据、模型与离线安装包
+# 知识库、索引和本地模型
+.wekbgo/
+/Knowledge/
 /data/files/
 /data/*.db
 /data/*.db-*
 /models/
 /packages/protoc-*.zip
 
-# 依赖、Go 构建与测试
-node_modules/
+# 原生程序与构建输出。插件包的规则见插件目录内的 .gitignore
 /wekbgo
 /wekbgo.exe
+/wekbgo-harness
+/wekbgo-harness.exe
 /server
 /server.exe
 /bin/
 /build/
 /dist/
+/docreader/bin/
+/api.html
+node_modules/
+.npm/
+
+# 测试、覆盖率和性能分析
 *.test
 *.test.exe
+*.pprof
 /coverage.out
 /coverage.html
+/coverage/
+/.resource-check/
+.coverage
+.coverage.*
+htmlcov/
 
-# DocReader 虚拟环境、缓存与构建产物
-/docreader/bin/
+# Python 环境与缓存
 .venv/
 .venv_proto/
 __pycache__/
@@ -49,19 +64,19 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
-.coverage
-.coverage.*
-htmlcov/
 
-# 本地日志和临时文件
+# 临时文件和日志
 *.log
 *.pid
 *.tmp
+*.orig
+*.rej
 logs/
 tmp/
 temp/
+.cache/
 
-# 编辑器、开发工具与操作系统
+# 编辑器、开发工具和系统文件
 .idea/
 .vscode/*
 !.vscode/extensions.json
@@ -69,7 +84,6 @@ temp/
 .claude/
 .codex/
 .codebuddy/
-.cache/
 /skills-lock.json
 /CLAUDE.md
 /Claude.md

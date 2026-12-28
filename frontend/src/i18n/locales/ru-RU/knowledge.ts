@@ -204,6 +204,7 @@ export default {
       fileTypeJson: 'Файлы JSON',
       fileTypeImage: 'Изображения',
       fileTypeAudiovisual: 'Аудио',
+      compatibleProbe: 'Проверка отправляет тестовое изображение и вызывает модель не более двух раз. После изменения HTTPS-адреса введите ключ повторно.',
       engines: {
         opendataloader: {
           name: 'OpenDataLoader',
@@ -221,6 +222,7 @@ export default {
           name: 'PaddleOCR-VL',
           desc: 'Самостоятельно развёрнутый сервис PaddleOCR-VL'
         },
+        mineru_compatible: { name: 'MinerU Compatible', desc: 'Модель компьютерного зрения MinerU через API, совместимый с OpenAI' },
         mineru_cloud: {
           name: 'MinerU Cloud',
           desc: 'MinerU Cloud API'
@@ -599,6 +601,22 @@ export default {
       followUpDesc: "Настройте источники слева. Управляйте доступом в списке баз знаний.",
     },
     wikiBrowser: {
+      documentResults: {
+        title: 'Обработка документов',
+        wiki: 'Создание Wiki',
+        attempts: 'Попытки',
+        calls: 'Вызовы модели',
+        pages: 'Страницы',
+        retries: 'Повторы страниц',
+        tokens: 'Токены',
+        reason: 'Причина ошибки',
+        partial: 'Частичный сбой',
+        skipped: 'Пропущено',
+        notStarted: 'Не начато',
+        requeued: 'Возвращено в очередь',
+        sourceNotes: 'Сведения об источниках',
+        related: 'Связанные страницы',
+      },
       editBtn: 'Редактировать',
       historyBtn: 'История',
       historyTitle: 'История версий · {title}',
@@ -1371,6 +1389,7 @@ export default {
     }
   },
   uploadConfirm: {
+    resetOverrides: 'Вернуть настройки базы знаний',
     imageEmbeddingModel: 'Модель эмбеддингов для индексации изображений',
     imageIndexInherited: 'Индексация изображений использует модель эмбеддингов базы знаний. Изменить её можно в настройках базы знаний.',
     imageVectorIndex: 'Индексация изображений для этого импорта',

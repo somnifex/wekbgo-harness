@@ -1,6 +1,6 @@
 import type { SandboxConfigRecord } from '@/api/system'
 
-/** Lite's local skill target. Matches sandbox.HostSkillTargetID on the server. */
+/** Harness's local skill target. Matches sandbox.HostSkillTargetID on the server. */
 export const HOST_SKILL_TARGET_ID = 'host'
 
 export function isHostSkillTarget(id: string | undefined | null): boolean {
@@ -19,12 +19,12 @@ export function hostSkillTargetRecord(name: string): SandboxConfigRecord {
   }
 }
 
-/** Lite desktop: skills install on this computer and remote sandboxes are hidden. */
+/** Harness desktop: skills install on this computer and remote sandboxes are hidden. */
 export function hostSkillsOnly(remoteSupported: boolean, hostSupported: boolean): boolean {
   return !remoteSupported && hostSupported
 }
 
-/** Config id the @ picker requests. Lite always asks for the host target. */
+/** Config id the @ picker requests. Harness always asks for the host target. */
 export function mentionSkillTargetId(
   hostOnly: boolean,
   sandboxConfigId: string | undefined | null,

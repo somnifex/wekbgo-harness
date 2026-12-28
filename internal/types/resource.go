@@ -2,6 +2,7 @@ package types
 
 import (
 	"errors"
+	"github.com/somnifex/wekbgo/internal/storagepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -73,7 +74,7 @@ func (StoredResource) TableName() string { return "resources" }
 func (r StoredResource) StoragePath() (string, error) {
 	backendID := strings.TrimSpace(r.StorageBackendID)
 	provider := strings.ToLower(strings.TrimSpace(r.Provider))
-	if backendID == "" || strings.Contains(backendID, "/") || provider == "" {
+	if !storagepath.ValidBackend(backendID) || backendID != r.StorageBackendID || provider == "" {
 		return "", errors.New("资源缺少存储实例或提供商绑定")
 	}
 	physical := r.PhysicalPath

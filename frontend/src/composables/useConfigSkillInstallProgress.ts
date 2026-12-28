@@ -109,7 +109,7 @@ export function useConfigSkillInstallProgress(options?: {
         if (parsed.done) {
           stopCurrent()
           // done is also set when the stream gives up while the skill is still
-          // installing. Reloading then resubscribes immediately, and on Lite
+          // installing. Reloading then resubscribes immediately, and on Harness
           // that frame arrives on every connection.
           if (installRunFinished(parsed)) {
             options?.onDone?.({ configId, skillId }, parsed)

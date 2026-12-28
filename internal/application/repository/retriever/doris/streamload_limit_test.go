@@ -92,7 +92,7 @@ func TestStreamLoadOnceKeepsSmallResponsesIntact(t *testing.T) {
 	repo, _, _, cleanup := newTestRepo(t)
 	defer cleanup()
 
-	success := map[string]any{"Status": "Success", "Label": "lbl", "NumberLoadedRows": 1}
+	success := map[string]any{"Status": "Success", "Label": "lbl", "NumberTotalRows": 1, "NumberLoadedRows": 1}
 	body, err := json.Marshal(success)
 	require.NoError(t, err)
 

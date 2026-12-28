@@ -130,9 +130,16 @@ func (n *Neo4jRepository) addGraph(ctx context.Context, namespace types.NameSpac
 			WITH row, first_name, first_node, second_node,
 			     CASE WHEN row.source = first_name THEN first_node ELSE second_node END AS source,
 			     CASE WHEN row.target = first_name THEN first_node ELSE second_node END AS target
-			CALL apoc.merge.relationship(source, row.type, {}, row.attributes, target) YIELD rel
+			CALL apoc.merge.relationship(source, row.type, {}, {chunks: []}, target) YIELD rel
+ SET rel.chunks = CASE WHEN rel.chunks IS NULL THEN null ELSE apoc.coll.union(rel.chunks,row.chunks) END
 			RETURN distinct 'done'
 		`
+		var chunkIDs []string
+		for _, node := range graph.Node {
+			if node != nil {
+				chunkIDs = append(chunkIDs, node.Chunks...)
+			}
+		}
 		relData := []map[string]interface{}{}
 		for _, rel := range graph.Relation {
 			if rel == nil {
@@ -140,6 +147,7 @@ func (n *Neo4jRepository) addGraph(ctx context.Context, namespace types.NameSpac
 			}
 			relData = append(relData, map[string]interface{}{
 				"source":        rel.Node1,
+				"chunks":        chunkIDs,
 				"target":        rel.Node2,
 				"knowledge_id":  namespace.Knowledge,
 				"type":          rel.Type,
@@ -462,4 +470,31 @@ func listI2listS(list []any) []string {
 		result[i] = fmt.Sprintf("%v", v)
 	}
 	return result
+}
+
+// RemoveGraphChunk removes evidence owned by one retired chunk. Edges created
+// before per-chunk provenance was tracked retain their unknown ownership.
+func (n *Neo4jRepository) RemoveGraphChunk(ctx context.Context, ns types.NameSpace, id string) error {
+	if n.driver == nil || id == "" {
+		return nil
+	}
+	session := n.driver.NewSession(ctx, neo4j.SessionConfig{AccessMode: neo4j.AccessModeWrite})
+	defer session.Close(ctx)
+	_, err := session.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
+		label := n.Label(ns)
+		for _, q := range []string{
+			"MATCH (n:" + label + " {kg:$doc})-[r]->() WHERE $chunk IN r.chunks SET r.chunks=[c IN r.chunks WHERE c<>$chunk] WITH r WHERE size(r.chunks)=0 DELETE r",
+			"MATCH (n:" + label + " {kg:$doc}) WHERE $chunk IN n.chunks SET n.chunks=[c IN n.chunks WHERE c<>$chunk] WITH n WHERE size(n.chunks)=0 AND NOT (n)--() DELETE n",
+		} {
+			r, e := tx.Run(ctx, q, map[string]any{"doc": ns.Knowledge, "chunk": id})
+			if e != nil {
+				return nil, e
+			}
+			if _, e = r.Consume(ctx); e != nil {
+				return nil, e
+			}
+		}
+		return nil, nil
+	})
+	return err
 }

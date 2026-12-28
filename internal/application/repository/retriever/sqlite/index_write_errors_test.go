@@ -79,13 +79,11 @@ func TestBatchSaveRollsBackWhenFTSTableIsGone(t *testing.T) {
 		WHERE rowid IN (SELECT id FROM lite_embeddings WHERE chunk_id = ?)`, victim.ChunkID))
 }
 
-func TestBatchSaveRollsBackWhenVecInsertIsRejected(t *testing.T) {
+func TestBatchSaveRejectsMismatchedDimensionBeforeWriting(t *testing.T) {
 	repository := newSQLiteRetrieverTestRepository(t)
 	ctx := context.Background()
 
-	// A vec0 table of another dimension occupies the name: the table is real,
-	// so only the insert itself can fail. A 2-dimension vector into float[3]
-	// is rejected by vec0.
+	// A real vec0 table can have the expected name but the wrong dimension.
 	require.NoError(t, repository.db.Exec(`CREATE VIRTUAL TABLE vec_embeddings_2
 		USING vec0(embedding float[3] distance_metric=cosine)`).Error)
 
@@ -96,9 +94,10 @@ func TestBatchSaveRollsBackWhenVecInsertIsRejected(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "vec_embeddings_2")
+	assert.False(t, repository.hasVecTable(2))
 	assert.EqualValues(t, 0, countSQLiteRows(t, repository,
 		"SELECT count(*) FROM lite_embeddings WHERE chunk_id = ?", victim.ChunkID),
-		"a rejected vector insert must roll the chunk row back")
+		"a mismatched dimension must not write the chunk row")
 }
 
 // An object that only occupies the vec0 table name used to be cached as a
@@ -205,10 +204,7 @@ func TestCopyIndicesReportsRejectedRowWithChunkIDs(t *testing.T) {
 		"SELECT count(*) FROM lite_embeddings WHERE source_id = ?", "dst-chunk"))
 }
 
-// A failing keyword index write is accumulated instead of ending the copy: the
-// caller sees the row that lost its index row, and the copy keeps going so one
-// broken row cannot hide the remaining failures.
-func TestCopyIndicesReportsKeywordCopyFailureWithoutLosingTheRow(t *testing.T) {
+func TestCopyIndicesRollsBackTheRowOnKeywordCopyFailure(t *testing.T) {
 	repository := newSQLiteRetrieverTestRepository(t)
 	if !repository.db.Migrator().HasTable("lite_embeddings_fts") {
 		t.Skip("FTS5 unavailable (build without sqlite_fts5)")
@@ -229,12 +225,13 @@ func TestCopyIndicesReportsKeywordCopyFailureWithoutLosingTheRow(t *testing.T) {
 	assert.Contains(t, err.Error(), "src-chunk")
 	assert.Contains(t, err.Error(), "dst-chunk")
 	assert.Contains(t, err.Error(), "lite_embeddings_fts")
-	assert.EqualValues(t, 1, countSQLiteRows(t, repository,
+	assert.EqualValues(t, 0, countSQLiteRows(t, repository,
 		"SELECT count(*) FROM lite_embeddings WHERE source_id = ?", "dst-chunk"))
 	assert.EqualValues(t, 1, countSQLiteRows(t, repository,
-		`SELECT count(*) FROM vec_embeddings_2 WHERE rowid IN
-			(SELECT id FROM lite_embeddings WHERE source_id = ?)`, "dst-chunk"),
-		"the vector row must still be copied after the keyword index write failed")
+		"SELECT count(*) FROM lite_embeddings WHERE source_id = ?", "src-chunk"))
+	assert.EqualValues(t, 0, countSQLiteRows(t, repository,
+		`SELECT count(*) FROM vec_embeddings_2 WHERE rowid NOT IN
+			(SELECT id FROM lite_embeddings WHERE source_id = ?)`, "src-chunk"))
 }
 
 func TestSaveStillWritesEveryIndexRowOnHealthyTables(t *testing.T) {

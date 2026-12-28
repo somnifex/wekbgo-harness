@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -401,16 +400,6 @@ func buildParentChildConfigs(cc types.ChunkingConfig, base chunker.SplitterConfi
 	return chunker.DeriveParentChildConfigs(base, cc.ParentChunkSize, cc.ChildChunkSize)
 }
 
-// deleteUnindexedChunks drops the chunks processChunks wrote for a knowledge
-// that failed before BatchIndex ran. Nothing reached the vector store yet, so
-// only the chunk rows need removing; left alone they would stay active under a
-// failed knowledge, the same leftovers the BatchIndex failure path cleans up.
-func (s *knowledgeService) deleteUnindexedChunks(ctx context.Context, knowledge *types.Knowledge) {
-	if err := s.chunkRepo.DeleteChunksByKnowledgeID(ctx, knowledge.ID); err != nil {
-		logger.Errorf(ctx, "Delete chunks failed: %v", err)
-	}
-}
-
 // supersededChunkPurger is intentionally narrower than ChunkRepository: only
 // persistent repositories that can prove a newer active replacement should
 // physically reclaim soft-deleted chunk history.
@@ -499,33 +488,6 @@ func (s *knowledgeService) collectObsoleteChunkImageURLs(
 	return obsolete
 }
 
-func (s *knowledgeService) failKnowledgeAfterSwapCleanup(
-	ctx context.Context,
-	kb *types.KnowledgeBase,
-	knowledge *types.Knowledge,
-	hadPreviousContent bool,
-	previousStorageSize int64,
-	errMsg string,
-) {
-	knowledge.ParseStatus = types.ParseStatusFailed
-	knowledge.ErrorMessage = errMsg
-	if hadPreviousContent {
-		if knowledge.EnableStatus == "enabled" {
-			knowledge.EnableStatus = "disabled"
-		}
-		knowledge.Description = ""
-		knowledge.ProcessedAt = nil
-		knowledge.EmbeddingModelID = kb.EmbeddingModelID
-	}
-	knowledge.StorageSize = 0
-	knowledge.UpdatedAt = time.Now()
-	if s.repo != nil {
-		if updateErr := s.repo.UpdateKnowledge(ctx, knowledge); updateErr != nil {
-			logger.Errorf(ctx, "Update knowledge status failed after chunk swap error: %v", updateErr)
-		}
-	}
-}
-
 // processChunks processes chunks and creates embeddings for knowledge content
 func (s *knowledgeService) processChunks(ctx context.Context,
 	kb *types.KnowledgeBase, knowledge *types.Knowledge, chunks []types.ParsedChunk,
@@ -611,69 +573,10 @@ func (s *knowledgeService) processChunks(ctx context.Context,
 	}
 
 	hadPreviousContent := hasPreviousIndexedContent(knowledge)
-	previousStorageSize := max(int64(0), knowledge.StorageSize)
-	previousEmbeddingModelID := strings.TrimSpace(knowledge.EmbeddingModelID)
 	var obsoleteImageURLs []string
 	if hadPreviousContent {
 		obsoleteImageURLs = s.collectObsoleteChunkImageURLs(ctx, kb, knowledge.ID, chunks, options)
 	}
-
-	var obsoleteImageSvc interfaces.FileService
-	if len(obsoleteImageURLs) > 0 {
-		obsoleteImageURLs, err = s.unarchivedImages(ctx, knowledge.ID, obsoleteImageURLs)
-		if err != nil {
-			return err
-		}
-		obsoleteImageSvc, err = s.resolveFileService(ctx, kb)
-		if err != nil {
-			return err
-		}
-	}
-
-	// 幂等性处理：清理旧的chunks和索引数据，避免重复数据
-	logger.Infof(ctx, "Cleaning up existing chunks and index data for knowledge: %s", knowledge.ID)
-
-	// 删除旧的chunks
-	if err := s.chunkRepo.DeleteChunksByKnowledgeID(ctx, knowledge.ID); err != nil {
-		logger.Warnf(ctx, "Failed to delete existing chunks (may not exist): %v", err)
-		// 不返回错误，继续处理（可能没有旧数据）
-	}
-	if len(obsoleteImageURLs) > 0 {
-		deleteExtractedImages(ctx, obsoleteImageSvc,
-			knowledgeResourceOwners(s.resourceCatalog, knowledge.ID), obsoleteImageURLs)
-	}
-
-	// 若重解析前使用了不同的 Embedding 模型（或知识库后来关闭了向量索引），一并清理旧维度索引
-	if hadPreviousContent && previousEmbeddingModelID != "" &&
-		(embeddingModel == nil || previousEmbeddingModelID != kb.EmbeddingModelID) &&
-		s.modelService != nil && retrieveEngine != nil {
-		if prevModel, modelErr := s.modelService.GetEmbeddingModel(ctx, previousEmbeddingModelID); modelErr != nil {
-			logger.Warnf(ctx, "Failed to resolve previous embedding model %s during index swap: %v", previousEmbeddingModelID, modelErr)
-		} else if prevModel != nil && (embeddingModel == nil || prevModel.GetDimensions() != embeddingModel.GetDimensions()) {
-			if delErr := retrieveEngine.DeleteByKnowledgeIDList(ctx, []string{knowledge.ID}, prevModel.GetDimensions(), knowledge.Type); delErr != nil {
-				logger.Warnf(ctx, "Failed to delete previous embedding model index data for %s: %v", knowledge.ID, delErr)
-			}
-		}
-	}
-
-	// 删除旧的索引数据 — only when vector/keyword indexing is enabled
-	if embeddingModel != nil {
-		if err := retrieveEngine.DeleteByKnowledgeIDList(ctx, []string{knowledge.ID}, embeddingModel.GetDimensions(), knowledge.Type); err != nil {
-			logger.Warnf(ctx, "Failed to delete existing index data (may not exist): %v", err)
-			// 不返回错误，继续处理（可能没有旧数据）
-		} else {
-			logger.Infof(ctx, "Successfully deleted existing index data for knowledge: %s", knowledge.ID)
-		}
-	}
-
-	// 删除知识图谱数据（如果存在）
-	namespace := types.NameSpace{KnowledgeBase: knowledge.KnowledgeBaseID, Knowledge: knowledge.ID}
-	if err := s.graphEngine.DelGraph(ctx, []types.NameSpace{namespace}); err != nil {
-		logger.Warnf(ctx, "Failed to delete existing graph data (may not exist): %v", err)
-		// 不返回错误，继续处理
-	}
-
-	logger.Infof(ctx, "Cleanup completed, starting to process new chunks")
 
 	// ========== DocReader 解析结果日志 ==========
 	logger.Infof(ctx, "[DocReader] ========== 解析结果概览 ==========")
@@ -842,193 +745,52 @@ func (s *knowledgeService) processChunks(ctx context.Context,
 		return nil
 	}
 
-	// Save chunks to database — ALWAYS, regardless of indexing strategy.
-	// Chunks are needed for wiki generation, graph extraction, and summary generation
-	// even when vector/keyword indexing is disabled.
-	s.beginStage(ctx, knowledge.ID, types.StageChunking, types.JSONMap{
-		"chunks_planned": len(insertChunks),
-	})
-	if err := s.chunkRepo.CreateChunks(ctx, insertChunks); err != nil {
-		s.failKnowledgeAfterSwapCleanup(ctx, kb, knowledge, hadPreviousContent, previousStorageSize, err.Error())
-		s.failStage(ctx, knowledge.ID, types.StageChunking,
-			werrors.ErrCodeChunkingFailed, "create chunks failed", err)
-		return nil
+	s.beginStage(ctx, knowledge.ID, types.StageChunking, types.JSONMap{"chunks_planned": len(insertChunks)})
+	stage, err := s.stageParse(ctx, kb, knowledge, insertChunks, chunks, embeddingModel)
+	if err != nil {
+		return err
 	}
-	totalChunkChars := 0
-	for _, c := range insertChunks {
-		totalChunkChars += len(c.Content)
+	stage.retireFiles = obsoleteImageURLs
+	if stage.maintenanceID != "" {
+		defer s.finishVersionMaintenance(context.WithoutCancel(ctx), stage.maintenanceID)
 	}
-	s.endStage(ctx, knowledge.ID, types.StageChunking, types.JSONMap{
-		"chunks_written":   len(insertChunks),
-		"total_text_chars": totalChunkChars,
-	})
-
-	// Create index information and perform vector indexing — only when vector/keyword is enabled.
-	// Chunks are ALWAYS saved to DB (above) because wiki and graph need them even without vector indexing.
+	s.endStage(ctx, knowledge.ID, types.StageChunking, types.JSONMap{"chunks_planned": len(insertChunks)})
 	var totalStorageSize int64
-	if kb.NeedsEmbeddingModel() && embeddingModel != nil {
-		embedInput := types.JSONMap{
-			"chunks_to_embed": len(textChunks),
-			"model_id":        kb.EmbeddingModelID,
-		}
-		if dim := embeddingModel.GetDimensions(); dim > 0 {
-			embedInput["dim"] = dim
-		}
-		s.beginStage(ctx, knowledge.ID, types.StageEmbedding, embedInput)
-		// Create index information — only for child/flat chunks, NOT parent chunks.
-		// Parent chunks are stored for context retrieval but do not need vector embeddings.
-		// Prepend the document title to improve semantic alignment between
-		// question-style queries and statement-style chunk content.
-		const indexWindowSize = 200
-		buildIndexWindow := func(chunks []*types.Chunk) []*types.IndexInfo {
-			infos := make([]*types.IndexInfo, 0, len(chunks))
-			for _, chunk := range chunks {
-				// chunk.EmbeddingContent prepends ContextHeader (heading breadcrumb)
-				// when the chunker populated it during Tier-1 splitting; falls back
-				// to plain Content otherwise. The document title sits outermost;
-				// custom metadata remains document-scoped model context.
-				indexContent := buildKnowledgeIndexContent(knowledge, chunk.EmbeddingContent())
-				infos = append(infos, &types.IndexInfo{
-					Content:         indexContent,
-					SourceID:        chunk.ID,
-					SourceType:      types.ChunkSourceType,
-					ChunkID:         chunk.ID,
-					KnowledgeID:     knowledge.ID,
-					KnowledgeBaseID: knowledge.KnowledgeBaseID,
-					IsEnabled:       true,
-				})
-			}
-			return infos
-		}
-
-		// Estimate the full quota before any index writes, but bound generated
-		// content and the estimator's placeholder vectors to one window at a time.
-		for batch := range slices.Chunk(textChunks, indexWindowSize) {
-			totalStorageSize += retrieveEngine.EstimateStorageSize(ctx, embeddingModel, buildIndexWindow(batch))
-		}
-
-		// Check again before batch indexing (heavy operation).
-		// deleting → row is going away anyway, drop the chunks we just wrote.
-		// cancelled → user wants to keep what was already persisted, just stop.
-		if s.isKnowledgeSourceReplaced(ctx, knowledge) {
-			logger.Infof(ctx, "Knowledge source replaced, skipping indexing: %s", knowledge.ID)
-			return nil
-		}
-		if aborted, status := s.isKnowledgeAborted(ctx, knowledge.ID); aborted {
-			logger.Infof(ctx, "Knowledge aborted (%s) before indexing: %s", status, knowledge.ID)
-			if status == types.ParseStatusDeleting {
-				if err := s.chunkRepo.DeleteChunksByKnowledgeID(ctx, knowledge.ID); err != nil {
-					logger.Warnf(ctx, "Failed to cleanup chunks after deletion detected: %v", err)
-				}
-			}
-			return abortRetryErr(ctx, knowledge.ID, status)
-		}
-
-		// 写入索引前预留差量。数据库按原行和新行的差值原子计量。
-		reserved := false
-		if s.db != nil && s.db.Dialector.Name() == "postgres" {
-			result := s.db.WithContext(ctx).Model(&types.Knowledge{}).Where("id=? AND knowledge_base_id=? AND storage_size=?", knowledge.ID, kb.ID, previousStorageSize).UpdateColumn("storage_size", totalStorageSize)
-			reserved = result.Error == nil && result.RowsAffected == 1
-			if result.Error != nil {
-				err = result.Error
-				var state interface{ SQLState() string }
-				if errors.As(err, &state) && state.SQLState() == "P5070" {
-					err = types.NewStorageQuotaExceededError()
-				}
-			} else if result.RowsAffected != 1 {
-				return fmt.Errorf("index reservation conflict")
-			}
-		}
-		for batch := range slices.Chunk(textChunks, indexWindowSize) {
-			if err != nil {
-				break
-			}
-			if err = ctx.Err(); err != nil {
-				break
-			}
-			// 暂存件只预留配额。发布时用目标文档的新分块 ID 一次写入索引。
+	if embeddingModel != nil {
+		s.beginStage(ctx, knowledge.ID, types.StageEmbedding, types.JSONMap{"chunks_to_embed": len(textChunks), "model_id": kb.EmbeddingModelID, "dim": embeddingModel.GetDimensions()})
+		err = s.indexStaged(ctx, knowledge, textChunks, func(batch []*types.IndexInfo) error {
+			totalStorageSize += retrieveEngine.EstimateStorageSize(ctx, embeddingModel, batch)
 			if knowledge.VersionStage {
-				break
+				return nil
 			}
-			err = retrieveEngine.BatchIndex(ctx, embeddingModel, buildIndexWindow(batch))
-			if err != nil {
-				break
-			}
-		}
+			return retrieveEngine.BatchIndex(ctx, embeddingModel, batch)
+		})
 		if err != nil {
-			// Embedding and vector-store errors are often transient. While the
-			// task has attempts left, leave the row processing and hand the
-			// error to the queue so the idempotent parse runs again; only the
-			// final attempt (or a caller without a retry loop) records failure.
-			willRetry := summaryTaskWillRetry(ctx)
-			if reserved && willRetry && totalStorageSize != previousStorageSize {
-				if revertErr := s.db.WithContext(context.WithoutCancel(ctx)).Model(&types.Knowledge{}).Where("id=? AND storage_size=?", knowledge.ID, totalStorageSize).UpdateColumn("storage_size", previousStorageSize).Error; revertErr != nil {
-					logger.Errorf(ctx, "restore index size: %v", revertErr)
-				}
-			}
-			if !willRetry {
-				s.failKnowledgeAfterSwapCleanup(ctx, kb, knowledge, hadPreviousContent, previousStorageSize, err.Error())
-			}
-
-			// delete failed chunks
-			if err := s.chunkRepo.DeleteChunksByKnowledgeID(ctx, knowledge.ID); err != nil {
-				logger.Errorf(ctx, "Delete chunks failed: %v", err)
-			}
-
-			// delete index
-			if err := retrieveEngine.DeleteByKnowledgeIDList(
-				ctx, []string{knowledge.ID}, embeddingModel.GetDimensions(), kb.Type,
-			); err != nil {
-				logger.Errorf(ctx, "Delete index failed: %v", err)
-			}
-			// Map vector store / embedding rate-limit errors to a
-			// stable code so the UI can offer "retry later" hints.
 			code := werrors.ErrCodeVectorStoreWriteFailed
 			if isLikelyRateLimitError(err) {
 				code = werrors.ErrCodeEmbeddingRateLimit
 			}
-			if willRetry {
-				s.failStageRetryable(ctx, knowledge.ID, types.StageEmbedding,
-					code, "batch index failed", err)
+			if !errors.Is(err, retriever.ErrPermanentEmbedding) && summaryTaskWillRetry(ctx) {
+				s.failStageRetryable(ctx, knowledge.ID, types.StageEmbedding, code, "batch index failed", err)
 				return fmt.Errorf("batch index: %w", err)
 			}
-			s.failStage(ctx, knowledge.ID, types.StageEmbedding,
-				code, "batch index failed", err)
+			if s.currentAttemptSuperseded(ctx, knowledge.ID) {
+				return nil
+			}
+			if failure := s.failKnowledgeAtEmbedding(ctx, kb, knowledge, code, "batch index failed", err); failure != nil {
+				return failure
+			}
+			if errors.Is(err, retriever.ErrPermanentEmbedding) {
+				return err
+			}
 			return nil
 		}
 		written := len(textChunks)
 		if knowledge.VersionStage {
 			written = 0
-		} else {
-			logger.GetLogger(ctx).Infof("processChunks batch index successfully, with %d index", written)
 		}
-		s.endStage(ctx, knowledge.ID, types.StageEmbedding, types.JSONMap{
-			"vectors_written": written,
-			"storage_bytes":   totalStorageSize,
-		})
-
-		// Final check before marking as completed.
-		// deleting → drop chunks+index we just wrote.
-		// cancelled → keep persisted data; the row stays in cancelled status
-		// and downstream stages skip via the entry guards.
-		if s.isKnowledgeSourceReplaced(ctx, knowledge) {
-			logger.Infof(ctx, "Knowledge source replaced, skipping completion: %s", knowledge.ID)
-			return nil
-		}
-		if aborted, status := s.isKnowledgeAborted(ctx, knowledge.ID); aborted {
-			logger.Infof(ctx, "Knowledge aborted (%s) after indexing: %s", status, knowledge.ID)
-			if status == types.ParseStatusDeleting {
-				if err := s.chunkRepo.DeleteChunksByKnowledgeID(ctx, knowledge.ID); err != nil {
-					logger.Warnf(ctx, "Failed to cleanup chunks after deletion detected: %v", err)
-				}
-				if err := retrieveEngine.DeleteByKnowledgeIDList(ctx, []string{knowledge.ID}, embeddingModel.GetDimensions(), kb.Type); err != nil {
-					logger.Warnf(ctx, "Failed to cleanup index after deletion detected: %v", err)
-				}
-			}
-			return abortRetryErr(ctx, knowledge.ID, status)
-		}
+		s.endStage(ctx, knowledge.ID, types.StageEmbedding, types.JSONMap{"vectors_written": written, "storage_bytes": totalStorageSize})
 	} else {
-		logger.Infof(ctx, "Vector/keyword indexing disabled for KB %s, skipping BatchIndex", kb.ID)
 		s.skipStage(ctx, knowledge.ID, types.StageEmbedding, "skipped")
 	}
 
@@ -1041,20 +803,6 @@ func (s *knowledgeService) processChunks(ctx context.Context,
 	if s.currentAttemptSuperseded(ctx, knowledge.ID) {
 		logger.Infof(ctx, "Parse attempt superseded, skipping completion: %s", knowledge.ID)
 		return nil
-	}
-
-	// Reparse has now written the replacement chunks and, when enabled, their
-	// replacement indexes. Only at this successful point is it safe to reclaim
-	// old soft-deleted rows. Keep this optional at the interface boundary so
-	// existing non-SQL repositories and narrow test doubles retain their
-	// lifecycle behavior; the concrete SQL chunk repository implements it.
-	if purger, ok := s.chunkRepo.(supersededChunkPurger); ok {
-		purged, purgeErr := purger.PurgeSupersededChunksByKnowledgeID(ctx, knowledge.ID)
-		if purgeErr != nil {
-			logger.Warnf(ctx, "Failed to purge superseded chunks for knowledge %s: %v", knowledge.ID, purgeErr)
-		} else if purged > 0 {
-			logger.Infof(ctx, "Purged %d superseded chunks for knowledge %s", purged, knowledge.ID)
-		}
 	}
 
 	now := time.Now()
@@ -1070,14 +818,48 @@ func (s *knowledgeService) processChunks(ctx context.Context,
 		now,
 	)
 
-	sourceReplaced := s.isKnowledgeSourceReplaced(ctx, knowledge)
-	if sourceReplaced {
-		logger.Infof(ctx, "Skip knowledge update for %s: source file was replaced", knowledge.ID)
-	} else if err := s.repo.UpdateKnowledge(ctx, knowledge); err != nil {
-		return fmt.Errorf("persist indexed knowledge: %w", err)
+	if s.db != nil {
+		if err := s.publishParse(ctx, kb, knowledge, stage, chunks, options); err != nil {
+			return err
+		}
+		if len(obsoleteImageURLs) > 0 {
+			s.retryRetiredFiles(ctx, knowledge.ID)
+		}
+		if hadPreviousContent && s.graphEngine != nil {
+			ns := types.NameSpace{KnowledgeBase: knowledge.KnowledgeBaseID, Knowledge: knowledge.ID}
+			if err := s.graphEngine.DelGraph(ctx, []types.NameSpace{ns}); err != nil {
+				logger.Warnf(ctx, "remove previous graph: %v", err)
+			}
+		}
+		if pendingMultimodal || pendingPDFMultimodal {
+			s.beginStage(ctx, knowledge.ID, types.StageMultimodal, types.JSONMap{"image_count": len(options.StoredImages)})
+		} else {
+			s.skipStage(ctx, knowledge.ID, types.StageMultimodal, "skipped")
+		}
+		s.dispatchDocumentWork(ctx, knowledge.ID)
+		// Reparse has now written the replacement chunks and, when enabled, their
+		// replacement indexes. Only at this successful point is it safe to reclaim
+		// old soft-deleted rows. Keep this optional at the interface boundary so
+		// existing non-SQL repositories and narrow test doubles retain their
+		// lifecycle behavior; the concrete SQL chunk repository implements it.
+		if purger, ok := s.chunkRepo.(supersededChunkPurger); ok {
+			purged, purgeErr := purger.PurgeSupersededChunksByKnowledgeID(ctx, knowledge.ID)
+			if purgeErr != nil {
+				logger.Warnf(ctx, "Failed to purge superseded chunks for knowledge %s: %v", knowledge.ID, purgeErr)
+			} else if purged > 0 {
+				logger.Infof(ctx, "Purged %d superseded chunks for knowledge %s", purged, knowledge.ID)
+			}
+		}
+
+		return nil
+	}
+	if err := s.chunkRepo.CreateChunks(ctx, insertChunks); err != nil {
+		return err
+	}
+	if err := s.repo.UpdateKnowledge(ctx, knowledge); err != nil {
+		return err
 	}
 
-	// Enqueue multimodal tasks for images (async, non-blocking)
 	if options.EnableMultimodel && len(options.StoredImages) > 0 {
 		// Counts only, no policy claims: whether a given image is OCR'd is
 		// decided per image once its attributes are observed, so a boolean here
@@ -1201,7 +983,11 @@ func parseDocumentSummaryOutput(content string) (*documentSummaryResult, error) 
 	}
 	jsonShaped := summaryReplyIsJSONShaped(content)
 	var out documentProfileOutput
-	if err := common.ParseLLMJsonResponse(content, &out); err != nil {
+	parsed := content
+	if jsonShaped {
+		parsed = repairObjectQuotes(cleanLLMJSON(content))
+	}
+	if err := common.ParseLLMJsonResponse(parsed, &out); err != nil {
 		if jsonShaped {
 			return nil, fmt.Errorf("%w: %w", errSummaryOutputNotParsable, err)
 		}
@@ -1280,6 +1066,10 @@ func validateSummaryOutput(response *types.ChatResponse) (string, error) {
 	if response == nil {
 		return "", errEmptySummaryOutput
 	}
+	switch strings.ToLower(strings.TrimSpace(response.FinishReason)) {
+	case "network_error", "incomplete", "content_filter", "sensitive":
+		return "", fmt.Errorf("summary interrupted: %s", response.FinishReason)
+	}
 	content := strings.TrimSpace(tools.StripThinkBlocks(response.Content))
 	if content == "" {
 		return "", errEmptySummaryOutput
@@ -1357,6 +1147,13 @@ func (s *knowledgeService) saveSummaryState(ctx context.Context, knowledge *type
 		"summary_status": knowledge.SummaryStatus,
 		"updated_at":     knowledge.UpdatedAt,
 	})
+}
+
+func embeddingTaskError(err error) error {
+	if errors.Is(err, retriever.ErrPermanentEmbedding) {
+		return errors.Join(asynq.SkipRetry, err)
+	}
+	return err
 }
 
 // summaryTaskWillRetry reports whether the current Asynq delivery has another
@@ -1525,7 +1322,7 @@ func (s *knowledgeService) getSummary(ctx context.Context,
 	})
 	thinking := false
 	modelCtx := types.WithLLMCallMetadata(ctx, "document_summary", "")
-	summary, err := summaryModel.Chat(modelCtx, []chat.Message{
+	messages := []chat.Message{
 		{
 			Role:    "system",
 			Content: summaryPrompt,
@@ -1534,11 +1331,21 @@ func (s *knowledgeService) getSummary(ctx context.Context,
 			Role:    "user",
 			Content: contentWithMetadata,
 		},
-	}, &chat.ChatOptions{
+	}
+	opts := &chat.ChatOptions{
 		Temperature: 0.3,
 		MaxTokens:   maxTokens,
 		Thinking:    &thinking,
-	})
+	}
+	if s.config.Conversation.GenerateSummaryOutputFormat == "json" {
+		opts.Format = secutils.GenerateSchema[documentProfileOutput]()
+	}
+	summary, err := summaryModel.Chat(modelCtx, messages, opts)
+	if len(opts.Format) > 0 && responseFormatUnsupported(err) {
+		fallback := *opts
+		fallback.Format = nil
+		summary, err = summaryModel.Chat(modelCtx, messages, &fallback)
+	}
 	if err != nil {
 		logger.GetLogger(ctx).WithField("error", err).Errorf("GetSummary failed")
 		return nil, err
@@ -1610,6 +1417,15 @@ func (s *knowledgeService) ProcessSummaryGeneration(ctx context.Context, t *asyn
 		logger.Errorf(ctx, "Failed to unmarshal summary generation payload: %v", err)
 		return nil // Don't retry on unmarshal error
 	}
+	if payload.PendingOpID != 0 {
+		claim := payload.DocumentClaim
+		finish, err := beginDocumentTask(ctx, s.db, claim, types.TypeSummaryGeneration, payload.KnowledgeID, payload.KnowledgeBaseID, payload.Attempt, &payload)
+		if err != nil || finish == nil {
+			return err
+		}
+		payload.DocumentClaim = claim
+		defer finish(&retErr)
+	}
 	logger.Infof(ctx, "Processing summary generation for knowledge: %s", payload.KnowledgeID)
 
 	if payload.Language != "" {
@@ -1664,8 +1480,11 @@ func (s *knowledgeService) ProcessSummaryGeneration(ctx context.Context, t *asyn
 		// summaryErr would skip them and leave the row stuck in
 		// "finalizing". When we DO return an error asynq will retry, so
 		// we only drain on the final attempt.
-		finalizeSubtaskDetached(ctx, s.repo, payload.KnowledgeID, "summary",
-			retErr, false, isFinalAsynqAttempt(ctx), payload.Attempt)
+
+		if payload.PendingOpID == 0 {
+			finalizeSubtaskDetached(ctx, s.repo, payload.KnowledgeID, "summary",
+				retErr, false, isFinalAsynqAttempt(ctx), payload.Attempt)
+		}
 		// Every terminal exit changes what the knowledge-base aggregation
 		// sees (a new profile, a cleared one, or a document that will never
 		// get one), so the debounced refresh is requested regardless of
@@ -1683,57 +1502,43 @@ func (s *knowledgeService) ProcessSummaryGeneration(ctx context.Context, t *asyn
 		}
 	}()
 
-	// Get knowledge base
 	kb, err := s.kbService.GetKnowledgeBaseByID(ctx, payload.KnowledgeBaseID)
-	if err != nil {
-		logger.Errorf(ctx, "Failed to get knowledge base: %v", err)
-		summaryErr = err
+	if documentMissing(err) {
 		return nil
 	}
-	// Capture the resolved model id on the span output the moment we
-	// know it — debugging "summary stage took 60s" benefits hugely from
-	// seeing WHICH chat model was actually used (kb config drift, fall-
-	// throughs to a slow upstream, etc.).
+	if err != nil || kb == nil {
+		return err
+	}
 	summaryOut["model_id"] = kb.SummaryModelID
 	profileKB = kb
-
-	if kb.SummaryModelID == "" {
-		logger.Warn(ctx, "Knowledge base summary model ID is empty, skipping summary generation")
-		_ = s.repo.UpdateKnowledgeColumn(ctx, payload.KnowledgeID, "summary_status", types.SummaryStatusFailed)
-		summaryOut["skipped"] = "no_summary_model"
-		return nil
-	}
-
-	// Get knowledge
 	knowledge, err := s.repo.GetKnowledgeByID(ctx, payload.KnowledgeID)
-	if err != nil {
-		logger.Errorf(ctx, "Failed to get knowledge: %v", err)
-		summaryErr = err
+	if documentMissing(err) {
 		return nil
 	}
-	// Short-circuit when the user cancelled parsing or the row is being deleted.
-	if knowledge != nil {
-		switch knowledge.ParseStatus {
-		case types.ParseStatusCancelled, types.ParseStatusDeleting:
-			logger.Infof(ctx, "Summary generation: knowledge aborted (%s), skipping: %s",
-				knowledge.ParseStatus, payload.KnowledgeID)
-			summaryOut["skipped"] = "knowledge_" + knowledge.ParseStatus
-			return nil
-		}
+	if err != nil || knowledge == nil || knowledge.KnowledgeBaseID != kb.ID {
+		return err
 	}
-
+	if ok, e := currentDocument(ctx, s.db, knowledge, payload.Attempt); e != nil || !ok {
+		return e
+	}
+	save := s.summaryWriter(ctx, knowledge, payload.Attempt)
+	if kb.SummaryModelID == "" {
+		knowledge.SummaryStatus = types.SummaryStatusFailed
+		summaryOut["skipped"] = "no_summary_model"
+		return save()
+	}
 	// Update summary status to processing
 	knowledge.SummaryStatus = types.SummaryStatusProcessing
 	knowledge.UpdatedAt = time.Now()
-	if err := s.saveSummaryState(ctx, knowledge); err != nil {
-		logger.Warnf(ctx, "Failed to update summary status to processing: %v", err)
+	if err := save(); err != nil {
+		return err
 	}
 
 	// Helper function to mark summary as failed
 	markSummaryFailed := func() {
 		knowledge.SummaryStatus = types.SummaryStatusFailed
 		knowledge.UpdatedAt = time.Now()
-		if err := s.saveSummaryState(ctx, knowledge); err != nil {
+		if err := save(); err != nil {
 			logger.Warnf(ctx, "Failed to update summary status to failed: %v", err)
 		}
 	}
@@ -1742,9 +1547,11 @@ func (s *knowledgeService) ProcessSummaryGeneration(ctx context.Context, t *asyn
 	chunks, err := s.chunkService.ListChunksByKnowledgeID(ctx, payload.KnowledgeID)
 	if err != nil {
 		logger.Errorf(ctx, "Failed to get chunks: %v", err)
-		markSummaryFailed()
+		if isFinalAsynqAttempt(ctx) {
+			markSummaryFailed()
+		}
 		summaryErr = err
-		return nil
+		return err
 	}
 
 	// Filter text chunks only
@@ -1762,7 +1569,7 @@ func (s *knowledgeService) ProcessSummaryGeneration(ctx context.Context, t *asyn
 		knowledge.Profile = nil
 		knowledge.SummaryStatus = types.SummaryStatusFailed
 		knowledge.UpdatedAt = time.Now()
-		if err := s.saveSummaryState(ctx, knowledge); err != nil {
+		if err := save(); err != nil {
 			logger.Warnf(ctx, "Failed to mark summary failed for knowledge without text chunks: %v", err)
 		}
 		summaryOut["skipped"] = "no_text_chunks"
@@ -1782,7 +1589,7 @@ func (s *knowledgeService) ProcessSummaryGeneration(ctx context.Context, t *asyn
 
 		if summaryTaskWillRetry(ctx) {
 			applyRetryableSummaryFailureState(knowledge, textChunks, true)
-			if updateErr := s.saveSummaryState(ctx, knowledge); updateErr != nil {
+			if updateErr := save(); updateErr != nil {
 				logger.Warnf(ctx, "Failed to mark summary pending for retry: %v", updateErr)
 			}
 			summaryOut["retrying"] = true
@@ -1809,7 +1616,7 @@ func (s *knowledgeService) ProcessSummaryGeneration(ctx context.Context, t *asyn
 		}
 
 		fallback := applyRetryableSummaryFailureState(knowledge, textChunks, false)
-		if updateErr := s.saveSummaryState(ctx, knowledge); updateErr != nil {
+		if updateErr := save(); updateErr != nil {
 			logger.Errorf(ctx, "Failed to save terminal summary fallback: %v", updateErr)
 			summaryErr = updateErr
 			return fmt.Errorf("save terminal summary fallback: %w", updateErr)
@@ -1851,7 +1658,7 @@ func (s *knowledgeService) ProcessSummaryGeneration(ctx context.Context, t *asyn
 			knowledge.Profile = nil
 			knowledge.SummaryStatus = types.SummaryStatusFailed
 			knowledge.UpdatedAt = time.Now()
-			if updateErr := s.saveSummaryState(ctx, knowledge); updateErr != nil {
+			if updateErr := save(); updateErr != nil {
 				logger.Errorf(ctx, "Failed to mark summary as failed: %v", updateErr)
 				summaryErr = updateErr
 				return fmt.Errorf("failed to update knowledge: %w", updateErr)
@@ -1892,7 +1699,7 @@ func (s *knowledgeService) ProcessSummaryGeneration(ctx context.Context, t *asyn
 	// without hopping to the knowledge-detail page. Capped to keep
 	// span rows compact.
 	summaryOut["summary_preview"] = previewText(summary, 240)
-	if err := s.saveSummaryState(ctx, knowledge); err != nil {
+	if err := save(); err != nil {
 		logger.Errorf(ctx, "Failed to update knowledge description: %v", err)
 		summaryErr = err
 		return fmt.Errorf("failed to update knowledge: %w", err)
@@ -1990,6 +1797,28 @@ func (s *knowledgeService) ProcessQuestionGeneration(ctx context.Context, t *asy
 		logger.Errorf(ctx, "Failed to unmarshal question generation payload: %v", err)
 		return nil // Don't retry on unmarshal error
 	}
+	if payload.PendingOpID != 0 {
+		claim := payload.DocumentClaim
+		finish, err := beginDocumentTask(ctx, s.db, claim, types.TypeQuestionGeneration, payload.KnowledgeID, payload.KnowledgeBaseID, payload.Attempt, &payload)
+		if err != nil || finish == nil {
+			return err
+		}
+		payload.DocumentClaim = claim
+		defer finish(&retErr)
+	}
+	if s.db != nil {
+		var doc types.Knowledge
+		err := currentAttemptQuery(s.db.WithContext(ctx), payload.KnowledgeID, payload.KnowledgeBaseID, payload.Attempt).Take(&doc).Error
+		if documentMissing(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if ok, e := currentDocument(ctx, s.db, &doc, payload.Attempt); e != nil || !ok {
+			return e
+		}
+	}
 	if len(payload.ChunkIDs) > 0 || payload.ChunkID != "" {
 		return s.processQuestionGenerationForChunks(ctx, t, payload)
 	}
@@ -2044,8 +1873,10 @@ func (s *knowledgeService) processQuestionGenerationForKnowledge(ctx context.Con
 	// final attempt. Runs AFTER the stats-log defer below — defers
 	// unwind LIFO, so this one declared first executes last.
 	defer func() {
-		finalizeSubtaskDetached(ctx, s.repo, payload.KnowledgeID, "question_legacy",
-			retErr, superseded, isFinalAsynqAttempt(ctx), payload.Attempt)
+		if payload.PendingOpID == 0 {
+			finalizeSubtaskDetached(ctx, s.repo, payload.KnowledgeID, "question_legacy",
+				retErr, superseded, isFinalAsynqAttempt(ctx), payload.Attempt)
+		}
 	}()
 	defer func() {
 		logger.Infof(
@@ -2220,6 +2051,9 @@ func (s *knowledgeService) processQuestionGenerationForKnowledge(ctx context.Con
 	// Initialize chat model
 	processOverrides, _ := knowledge.ProcessOverrides()
 	questionGenCfg := ResolveProcessConfig(kb, processOverrides).QuestionGenerationConfig
+	if !questionGenCfg.Enabled {
+		return nil
+	}
 	questionModelID, err := resolveQuestionGenerationModel(ctx, s.modelService, kb, processOverrides)
 	if err != nil {
 		exitStatus = "question_model_invalid"
@@ -2250,13 +2084,7 @@ func (s *knowledgeService) processQuestionGenerationForKnowledge(ctx context.Con
 		return fmt.Errorf("failed to init retrieve engine: %w", err)
 	}
 
-	questionCount := payload.QuestionCount
-	if questionCount <= 0 {
-		questionCount = 3
-	}
-	if questionCount > 10 {
-		questionCount = 10
-	}
+	questionCount := effectiveQuestionCount(questionGenCfg.QuestionCount)
 
 	customInstructions := questionGenCfg.CustomInstructions
 
@@ -2277,6 +2105,7 @@ func (s *knowledgeService) processQuestionGenerationForKnowledge(ctx context.Con
 
 	// Generate questions for each chunk with context
 	var indexInfoList []*types.IndexInfo
+	var pendingIndexes []int64
 	for i, chunk := range textChunks {
 		if strings.TrimSpace(chunk.Content) == "" {
 			emptyContentChunks++
@@ -2307,7 +2136,10 @@ func (s *knowledgeService) processQuestionGenerationForKnowledge(ctx context.Con
 			continue
 		}
 		latestChunk, latestErr := s.chunkRepo.GetChunkByID(ctx, chunk.ID)
-		if latestErr != nil || latestChunk.ContentRevision != generationRevision {
+		if latestErr != nil && !documentMissing(latestErr) {
+			return latestErr
+		}
+		if latestChunk == nil || latestChunk.ContentRevision != generationRevision {
 			logger.Infof(ctx, "Skipping stale generated questions for chunk %s (revision changed)", chunk.ID)
 			continue
 		}
@@ -2322,7 +2154,7 @@ func (s *knowledgeService) processQuestionGenerationForKnowledge(ctx context.Con
 		generatedQuestions := make([]types.GeneratedQuestion, len(questions))
 		questionRevision := chunk.ContentRevision
 		for j, question := range questions {
-			questionID := fmt.Sprintf("q%d", time.Now().UnixNano()+int64(j))
+			questionID := fmt.Sprintf("q%d-%d", chunk.ContentRevision, j)
 			generatedQuestions[j] = types.GeneratedQuestion{
 				ID:              questionID,
 				Question:        question,
@@ -2339,13 +2171,15 @@ func (s *knowledgeService) processQuestionGenerationForKnowledge(ctx context.Con
 		}
 
 		// Update chunk in database
-		if err := s.chunkRepo.UpdateChunk(ctx, chunk); err != nil {
+		pendingID, err := s.saveQuestions(ctx, knowledge, chunk, payload.Attempt)
+		if err != nil {
 			chunkUpdateFailed++
 			logger.Warnf(ctx, "Failed to update chunk %s: %v", chunk.ID, err)
 			continue
 		}
 
 		// Create index entries for generated questions
+		pendingIndexes = append(pendingIndexes, pendingID)
 		for _, gq := range generatedQuestions {
 			sourceID := types.GeneratedQuestionSourceID(chunk.ID, gq.ID)
 			indexInfoList = append(indexInfoList, &types.IndexInfo{
@@ -2370,6 +2204,7 @@ func (s *knowledgeService) processQuestionGenerationForKnowledge(ctx context.Con
 			logger.Errorf(ctx, "Failed to index generated questions: %v", err)
 			return fmt.Errorf("failed to index questions: %w", err)
 		}
+		s.completeQuestionIndex(ctx, pendingIndexes)
 		indexBatchSucceeded = true
 		logger.Infof(ctx, "Successfully indexed %d generated questions for knowledge: %s", len(indexInfoList), payload.KnowledgeID)
 	}
@@ -2422,9 +2257,11 @@ func (s *knowledgeService) processQuestionGenerationForChunks(ctx context.Contex
 	// span failure yet `return nil` (terminal, must drain). Declared first
 	// so it runs LAST (after the stats/span defer below).
 	defer func() {
-		finalizeSubtaskDetached(ctx, s.repo, payload.KnowledgeID,
-			fmt.Sprintf("question_batch[%d]", payload.BatchIndex),
-			retErr, superseded, isFinalAsynqAttempt(ctx), payload.Attempt)
+		if payload.PendingOpID == 0 {
+			finalizeSubtaskDetached(ctx, s.repo, payload.KnowledgeID,
+				fmt.Sprintf("question_batch[%d]", payload.BatchIndex),
+				retErr, superseded, isFinalAsynqAttempt(ctx), payload.Attempt)
+		}
 	}()
 	defer func() {
 		logger.Infof(ctx,
@@ -2541,6 +2378,9 @@ func (s *knowledgeService) processQuestionGenerationForChunks(ctx context.Contex
 
 	processOverrides, _ := knowledge.ProcessOverrides()
 	questionGenCfg := ResolveProcessConfig(kb, processOverrides).QuestionGenerationConfig
+	if !questionGenCfg.Enabled {
+		return nil
+	}
 	questionModelID, err := resolveQuestionGenerationModel(ctx, s.modelService, kb, processOverrides)
 	if err != nil {
 		exitStatus = "question_model_invalid"
@@ -2570,13 +2410,7 @@ func (s *knowledgeService) processQuestionGenerationForChunks(ctx context.Contex
 		return fmt.Errorf("failed to init retrieve engine: %w", err)
 	}
 
-	questionCount := payload.QuestionCount
-	if questionCount <= 0 {
-		questionCount = 3
-	}
-	if questionCount > 10 {
-		questionCount = 10
-	}
+	questionCount := effectiveQuestionCount(questionGenCfg.QuestionCount)
 
 	customInstructions := questionGenCfg.CustomInstructions
 
@@ -2636,6 +2470,7 @@ func (s *knowledgeService) processQuestionGenerationForChunks(ctx context.Contex
 	}
 
 	var indexInfoList []*types.IndexInfo
+	var pendingIndexes []int64
 	for i, chunk := range batchChunks {
 		if chunk == nil || strings.TrimSpace(chunk.Content) == "" {
 			emptyChunks++
@@ -2656,7 +2491,10 @@ func (s *knowledgeService) processQuestionGenerationForChunks(ctx context.Contex
 			continue
 		}
 		latestChunk, latestErr := s.chunkRepo.GetChunkByID(ctx, chunk.ID)
-		if latestErr != nil || latestChunk.ContentRevision != generationRevision {
+		if latestErr != nil && !documentMissing(latestErr) {
+			return latestErr
+		}
+		if latestChunk == nil || latestChunk.ContentRevision != generationRevision {
 			logger.Infof(ctx, "Skipping stale generated questions for chunk %s (revision changed)", chunk.ID)
 			continue
 		}
@@ -2671,7 +2509,7 @@ func (s *knowledgeService) processQuestionGenerationForChunks(ctx context.Contex
 		questionRevision := chunk.ContentRevision
 		for j, question := range questions {
 			generatedQuestions[j] = types.GeneratedQuestion{
-				ID:              fmt.Sprintf("q%d", time.Now().UnixNano()+int64(j)),
+				ID:              fmt.Sprintf("q%d-%d", chunk.ContentRevision, j),
 				Question:        question,
 				ContentRevision: &questionRevision,
 			}
@@ -2683,10 +2521,12 @@ func (s *knowledgeService) processQuestionGenerationForChunks(ctx context.Contex
 			logger.Warnf(ctx, "Failed to set document metadata for chunk %s: %v", chunk.ID, err)
 			continue
 		}
-		if err := s.chunkRepo.UpdateChunk(ctx, chunk); err != nil {
+		pendingID, err := s.saveQuestions(ctx, knowledge, chunk, payload.Attempt)
+		if err != nil {
 			logger.Warnf(ctx, "Failed to update chunk %s: %v", chunk.ID, err)
 			continue
 		}
+		pendingIndexes = append(pendingIndexes, pendingID)
 		for _, gq := range generatedQuestions {
 			indexInfoList = append(indexInfoList, &types.IndexInfo{
 				Content:         buildKnowledgeIndexContent(knowledge, gq.Question),
@@ -2708,6 +2548,7 @@ func (s *knowledgeService) processQuestionGenerationForChunks(ctx context.Contex
 			logger.Errorf(ctx, "Failed to index generated questions for batch %d: %v", payload.BatchIndex, err)
 			return fmt.Errorf("failed to index questions: %w", err)
 		}
+		s.completeQuestionIndex(ctx, pendingIndexes)
 		indexBatchSucceeded = true
 		logger.Infof(ctx, "Indexed %d generated questions for knowledge=%s batch=%d",
 			len(indexInfoList), payload.KnowledgeID, payload.BatchIndex)
@@ -2873,6 +2714,10 @@ func (s *knowledgeService) RegenerateChunkQuestions(
 		return nil, fmt.Errorf("questions can only be generated for text chunks")
 	}
 	generationRevision := chunk.ContentRevision
+	attempt, err := s.captureAttempt(ctx, chunk.KnowledgeID)
+	if err != nil {
+		return nil, err
+	}
 	knowledge, kb, err := loadKnowledgeWrite(ctx, s.repo, s.kbService, chunk.KnowledgeID)
 	if err != nil {
 		return nil, err
@@ -2903,13 +2748,7 @@ func (s *knowledgeService) RegenerateChunkQuestions(
 		return neighbor.Content
 	}
 	config := ResolveProcessConfig(kb, overrides).QuestionGenerationConfig
-	count := config.QuestionCount
-	if count <= 0 {
-		count = 3
-	}
-	if count > 10 {
-		count = 10
-	}
+	count := effectiveQuestionCount(config.QuestionCount)
 	questions, err := s.generateQuestionsWithContext(
 		ctx, chatModel, chunk.Content, resolveNeighbor(chunk.PreChunkID),
 		resolveNeighbor(chunk.NextChunkID), knowledge.Title, count, config.CustomInstructions,
@@ -2938,12 +2777,14 @@ func (s *knowledgeService) RegenerateChunkQuestions(
 	if err := chunk.SetDocumentMetadata(meta); err != nil {
 		return nil, err
 	}
-	if err := s.chunkRepo.UpdateChunk(ctx, chunk); err != nil {
+	pendingID, err := s.saveQuestions(ctx, knowledge, chunk, attempt)
+	if err != nil {
 		return nil, err
 	}
 	if err := s.updateChunkVector(ctx, chunk.KnowledgeBaseID, []*types.Chunk{chunk}); err != nil {
 		return nil, err
 	}
+	s.completeQuestionIndex(ctx, []int64{pendingID})
 	return generated, nil
 }
 
@@ -2965,6 +2806,11 @@ func (s *knowledgeService) RegenerateKnowledgeSummary(
 	if kb.SummaryModelID == "" {
 		return nil, fmt.Errorf("summary model is not configured")
 	}
+	attempt, err := s.captureAttempt(ctx, knowledge.ID)
+	if err != nil {
+		return nil, err
+	}
+	save := s.summaryWriter(ctx, knowledge, attempt)
 	allChunks, err := s.chunkRepo.ListChunksByKnowledgeID(ctx, knowledgeID)
 	if err != nil {
 		return nil, err
@@ -2980,7 +2826,7 @@ func (s *knowledgeService) RegenerateKnowledgeSummary(
 		knowledge.Profile = nil
 		knowledge.SummaryStatus = types.SummaryStatusFailed
 		knowledge.UpdatedAt = time.Now()
-		if updateErr := s.saveSummaryState(ctx, knowledge); updateErr != nil {
+		if updateErr := save(); updateErr != nil {
 			return knowledge, updateErr
 		}
 		_ = requestKnowledgeBaseProfileRefresh(ctx, s.task, kb, false)
@@ -2991,7 +2837,7 @@ func (s *knowledgeService) RegenerateKnowledgeSummary(
 	})
 	metadataVersion := string(knowledge.CustomMetadata)
 	knowledge.SummaryStatus = types.SummaryStatusProcessing
-	if err := s.saveSummaryState(ctx, knowledge); err != nil {
+	if err := save(); err != nil {
 		return nil, err
 	}
 	handleGenerationFailure := func(generationErr error) (*types.Knowledge, error) {
@@ -3000,14 +2846,14 @@ func (s *knowledgeService) RegenerateKnowledgeSummary(
 			knowledge.Profile = nil
 			knowledge.SummaryStatus = types.SummaryStatusFailed
 			knowledge.UpdatedAt = time.Now()
-			if updateErr := s.saveSummaryState(ctx, knowledge); updateErr != nil {
+			if updateErr := save(); updateErr != nil {
 				return knowledge, updateErr
 			}
 			return knowledge, generationErr
 		}
 		if summaryTaskWillRetry(ctx) {
 			applyRetryableSummaryFailureState(knowledge, textChunks, true)
-			if updateErr := s.saveSummaryState(ctx, knowledge); updateErr != nil {
+			if updateErr := save(); updateErr != nil {
 				logger.Warnf(ctx, "Failed to mark summary refresh pending for retry: %v", updateErr)
 			}
 			return knowledge, generationErr
@@ -3018,7 +2864,7 @@ func (s *knowledgeService) RegenerateKnowledgeSummary(
 		)
 		if staleErr != nil {
 			knowledge.SummaryStatus = types.SummaryStatusFailed
-			_ = s.saveSummaryState(ctx, knowledge)
+			_ = save()
 			return knowledge, fmt.Errorf("verify summary fallback freshness: %w", staleErr)
 		}
 		if stale {
@@ -3026,7 +2872,7 @@ func (s *knowledgeService) RegenerateKnowledgeSummary(
 		}
 
 		applyRetryableSummaryFailureState(knowledge, textChunks, false)
-		if updateErr := s.saveSummaryState(ctx, knowledge); updateErr != nil {
+		if updateErr := save(); updateErr != nil {
 			return knowledge, updateErr
 		}
 		return knowledge, generationErr
@@ -3055,7 +2901,7 @@ func (s *knowledgeService) RegenerateKnowledgeSummary(
 	knowledge.Profile = summaryResult.Profile
 	knowledge.SummaryStatus = types.SummaryStatusCompleted
 	knowledge.UpdatedAt = time.Now()
-	if err := s.saveSummaryState(ctx, knowledge); err != nil {
+	if err := save(); err != nil {
 		return nil, err
 	}
 	summaryChunkContent := buildSummaryChunkContent(summary, summaryResult.Profile)
@@ -3136,26 +2982,27 @@ func (s *knowledgeService) reparseKnowledge(
 		return nil, err
 	}
 
-	// When the caller supplies new overrides (e.g. via the reparse confirm
-	// dialog), validate them against this knowledge's file type, then persist
-	// to metadata so both this call's enqueue and the worker re-read the same
-	// config. nil keeps whatever was stored at upload time.
+	original := *existing
+	candidate := original
+	existing = &candidate
 	if processOverrides != nil {
 		if err := ValidateProcessOverrides(ctx, kb, processOverrides, reparseFileTypes(existing)); err != nil {
 			return nil, err
 		}
 		if err := existing.SetProcessOverrides(processOverrides); err != nil {
-			logger.Errorf(ctx, "Failed to set process overrides on reparse: %v", err)
-			return nil, err
-		}
-		if err := s.repo.UpdateKnowledgeColumn(ctx, existing.ID, "metadata", existing.Metadata); err != nil {
-			logger.Errorf(ctx, "Failed to persist process overrides on reparse: %v", err)
 			return nil, err
 		}
 	}
-
-	processOverrides, _ = existing.ProcessOverrides()
-	reparseEff := ResolveProcessConfig(kb, processOverrides)
+	reparseEff, err := resolveStoredProcessConfig(kb, existing)
+	if err != nil {
+		return nil, err
+	}
+	if err = s.validateImageModel(ctx, kb, reparseEff, existing.FileType); err != nil {
+		return nil, err
+	}
+	if !existing.IsManual() && existing.FilePath == "" && ((existing.Type != "url" && existing.Type != "file_url") || existing.Source == "") {
+		return nil, werrors.NewBadRequestError("缺少文档来源")
+	}
 
 	var manualContent string
 	if existing.IsManual() {
@@ -3188,33 +3035,20 @@ func (s *knowledgeService) reparseKnowledge(
 		}
 	}
 
-	// For an in-place reparse (!tasksDequeued), nothing is deleted here: the
-	// previous content stays searchable until processChunks swaps it out once
-	// the replacement has been parsed (#5002).
-
-	// Everything that can reject the reparse has run. From here on the
-	// previous run is superseded, so stop it before announcing the new one.
-	//
-	// A reparse may land while the previous run is still in flight (batch
-	// reparse and the API do not gate on status). Its queued tasks would
-	// otherwise run against the new attempt: an old ProcessDocument wipes the
-	// new chunks and writes "processing" back, an old post-process seeds the
-	// counter for subtasks that all drop themselves as superseded.
-	if !tasksDequeued && isInFlightParseStatus(existing.ParseStatus) {
-		s.dequeueKnowledgeTasks(ctx, existing.ID)
+	if !tasksDequeued && hasPreviousIndexedContent(existing) {
+		existing.ParseStatus = types.ParseStatusPending
+		existing.ErrorMessage = ""
+		existing.PendingSubtasksCount = 0
+	} else {
+		resetKnowledgeForReparse(existing, kb)
 	}
-
-	// Allocate the new span tree attempt only now. Opening it earlier and
-	// then rejecting the reparse left the previous run's subtasks seeing a
-	// newer attempt: they skipped their drain as superseded and stranded the
-	// row in "finalizing". Opening it before the enqueue still means the UI
-	// shows the fresh attempt immediately and the worker does not allocate a
-	// second one.
-	reparseAttempt := 0
-	if root, n, err := s.tracker().OpenAttempt(ctx, existing.ID, ""); err == nil && root != nil {
-		reparseAttempt = n
-	} else if err != nil {
-		logger.Warnf(ctx, "[Reparse] OpenAttempt failed for %s: %v (will fall back in worker)", existing.ID, err)
+	reparseAttempt, err := s.beginReparse(ctx, kb, &original, existing)
+	if err != nil {
+		return nil, err
+	}
+	ctx = withAttempt(ctx, reparseAttempt)
+	if tasksDequeued || isInFlightParseStatus(original.ParseStatus) {
+		s.dequeueBefore(ctx, map[string]types.DocumentTaskLimit{existing.ID: {KnowledgeBaseID: existing.KnowledgeBaseID, Before: reparseAttempt}})
 	}
 
 	// Keep wiki's pending queue consistent across both manual and non-manual
@@ -3235,17 +3069,6 @@ func (s *knowledgeService) reparseKnowledge(
 
 	// For manual knowledge, use async manual processing (cleanup + re-indexing in worker)
 	if existing.IsManual() {
-		resetKnowledgeForReparse(existing, kb)
-
-		if err := s.repo.UpdateKnowledge(ctx, existing); err != nil {
-			logger.Errorf(ctx, "Failed to update knowledge status before reparse: %v", err)
-			return nil, err
-		}
-		if err := s.repo.UpdateKnowledgeColumn(ctx, existing.ID, "pending_subtasks_count", 0); err != nil {
-			logger.Errorf(ctx, "Failed to reset pending_subtasks_count before reparse: %v", err)
-			return nil, err
-		}
-
 		if _, err := s.enqueueManualProcessing(ctx, existing, manualContent, true); err != nil {
 			logger.Errorf(ctx, "Failed to enqueue manual reparse task: %v", err)
 			s.markKnowledgeEnqueueFailed(ctx, existing)
@@ -3254,26 +3077,6 @@ func (s *knowledgeService) reparseKnowledge(
 			recordReparseStarted()
 		}
 		return existing, nil
-	}
-
-	// During an in-place reparse, keep EnableStatus, EmbeddingModelID, StorageSize,
-	// Description and ProcessedAt tied to live content until processChunks swaps it.
-	// Graph Search, Agent QA listings and vector cleanup rely on those values (#5002).
-	if !tasksDequeued && hasPreviousIndexedContent(existing) {
-		existing.ParseStatus = types.ParseStatusPending
-		existing.ErrorMessage = ""
-		existing.PendingSubtasksCount = 0
-	} else {
-		resetKnowledgeForReparse(existing, kb)
-	}
-
-	if err := s.repo.UpdateKnowledge(ctx, existing); err != nil {
-		logger.Errorf(ctx, "Failed to update knowledge status before reparse: %v", err)
-		return nil, err
-	}
-	if err := s.repo.UpdateKnowledgeColumn(ctx, existing.ID, "pending_subtasks_count", 0); err != nil {
-		logger.Errorf(ctx, "Failed to reset pending_subtasks_count before reparse: %v", err)
-		return nil, err
 	}
 
 	logger.Infof(ctx, "Knowledge status updated, scheduling async reparse, ID: %s, Type: %s", existing.ID, existing.Type)
@@ -3290,6 +3093,7 @@ func (s *knowledgeService) reparseKnowledge(
 
 		lang := types.LanguageFromContextOrDefault(ctx)
 		taskPayload := types.DocumentProcessPayload{
+			MultimodalFromDocument: true,
 
 			KnowledgeID:              existing.ID,
 			KnowledgeBaseID:          existing.KnowledgeBaseID,
@@ -3325,9 +3129,6 @@ func (s *knowledgeService) reparseKnowledge(
 		logger.Infof(ctx, "Enqueued reparse task: id=%s queue=%s knowledge_id=%s", info.ID, info.Queue, existing.ID)
 		recordReparseStarted()
 
-		// For data tables (csv, xlsx, xls), also enqueue summary task
-		enqueueDataTableSummaryIfNeeded(ctx, s.task, existing.ID, existing.FileName, existing.FileType, kb.SummaryModelID, kb.EmbeddingModelID)
-
 		return existing, nil
 	}
 
@@ -3343,6 +3144,7 @@ func (s *knowledgeService) reparseKnowledge(
 
 		lang := types.LanguageFromContextOrDefault(ctx)
 		taskPayload := types.DocumentProcessPayload{
+			MultimodalFromDocument: true,
 
 			KnowledgeID:              existing.ID,
 			KnowledgeBaseID:          existing.KnowledgeBaseID,
@@ -3378,8 +3180,6 @@ func (s *knowledgeService) reparseKnowledge(
 		logger.Infof(ctx, "Enqueued file URL reparse task: id=%s queue=%s knowledge_id=%s", info.ID, info.Queue, existing.ID)
 		recordReparseStarted()
 
-		enqueueDataTableSummaryIfNeeded(ctx, s.task, existing.ID, existing.FileName, existing.FileType, kb.SummaryModelID, kb.EmbeddingModelID)
-
 		return existing, nil
 	}
 
@@ -3395,6 +3195,7 @@ func (s *knowledgeService) reparseKnowledge(
 
 		lang := types.LanguageFromContextOrDefault(ctx)
 		taskPayload := types.DocumentProcessPayload{
+			MultimodalFromDocument: true,
 
 			KnowledgeID:              existing.ID,
 			KnowledgeBaseID:          existing.KnowledgeBaseID,
@@ -3489,9 +3290,11 @@ func (s *knowledgeService) CancelKnowledgeParse(
 
 	switch existing.ParseStatus {
 	case types.ParseStatusCancelled:
-		// Idempotent — still attempt the dequeue in case earlier calls
-		// raced an enqueue, but skip the row update / span close path.
-		s.dequeueKnowledgeTasks(ctx, knowledgeID)
+		// A new parse may start immediately after this read. Never derive
+		// a cancellation boundary from a later, unrelated attempt.
+		if s.db == nil {
+			s.dequeueBefore(ctx, map[string]types.DocumentTaskLimit{existing.ID: {KnowledgeBaseID: existing.KnowledgeBaseID, Before: s.tracker().LatestAttempt(ctx, existing.ID) + 1}})
+		}
 		return existing, nil
 	case types.ParseStatusCompleted, types.ParseStatusFailed:
 		return nil, werrors.NewBadRequestError("解析已结束，无法取消")
@@ -3513,14 +3316,15 @@ func (s *knowledgeService) CancelKnowledgeParse(
 	// the row back to completed. Persisted partial data is left in
 	// place — the user can reuse it on the next reparse attempt.
 	now := time.Now()
-	if err := s.repo.UpdateKnowledgeColumns(ctx, existing.ID, map[string]interface{}{
+	attempt, err := s.stopDocument(ctx, existing, map[string]interface{}{
 		"parse_status":           types.ParseStatusCancelled,
 		"error_message":          "用户已取消解析",
 		"pending_subtasks_count": 0,
 		// The summary task is dequeued (or will bail) with the rest.
 		"summary_status": summaryStatusClosedExpr(types.SummaryStatusNone),
 		"updated_at":     now,
-	}); err != nil {
+	})
+	if err != nil {
 		logger.Errorf(ctx, "CancelKnowledgeParse: failed to mark knowledge cancelled: %v", err)
 		return nil, err
 	}
@@ -3541,14 +3345,14 @@ func (s *knowledgeService) CancelKnowledgeParse(
 	// because workers exit via their abort-guard without ever calling
 	// FailSpan on their own subspan. Best-effort: nil tracker / missing
 	// attempt no-ops.
-	if attempt := s.tracker().LatestAttempt(ctx, knowledgeID); attempt > 0 {
+	if attempt > 0 {
 		s.tracker().AbortAttempt(ctx, knowledgeID, attempt,
 			"USER_CANCELLED", "用户已取消解析", "用户已取消解析")
 	}
 
 	// Best-effort dequeue. Failures here don't block the cancel — the
 	// downstream tasks will still self-abort at their entry guards.
-	s.dequeueKnowledgeTasks(ctx, knowledgeID)
+	s.dequeueBefore(ctx, map[string]types.DocumentTaskLimit{existing.ID: {KnowledgeBaseID: existing.KnowledgeBaseID, Before: attempt + 1}})
 	// Wiki ingest lives in its own per-KB pending queue (task_pending_ops)
 	// rather than asynq, so dequeueKnowledgeTasks above can't see it.
 	// Mirror the deletion path's scrub so a cancelled knowledge doesn't
@@ -3561,18 +3365,6 @@ func (s *knowledgeService) CancelKnowledgeParse(
 		"knowledge", existing.ID, types.AuditOutcomeCanceled,
 		map[string]any{"title": existing.Title, "type": existing.Type})
 	return existing, nil
-}
-
-// dequeueKnowledgeTasks asks the task inspector to remove any queued
-// tasks for this knowledge and signal active workers to stop. Safe to
-// call when the inspector is a no-op (Lite mode).
-func (s *knowledgeService) dequeueKnowledgeTasks(ctx context.Context, knowledgeID string) {
-	if s.taskInspector == nil {
-		return
-	}
-	if _, _, err := s.taskInspector.CancelTasksForKnowledge(ctx, knowledgeID); err != nil {
-		logger.Warnf(ctx, "CancelKnowledgeParse: dequeue best-effort failed for %s: %v", knowledgeID, err)
-	}
 }
 
 func (s *knowledgeService) updateChunkVector(ctx context.Context, kbID string, chunks []*types.Chunk) error {
@@ -3882,7 +3674,8 @@ func (s *knowledgeService) settleKnowledgeBaseReadFailure(
 
 // ProcessManualUpdate handles Asynq manual knowledge update tasks.
 // It performs cleanup of old indexes/chunks (when NeedCleanup is true) and re-indexes the content.
-func (s *knowledgeService) ProcessManualUpdate(ctx context.Context, t *asynq.Task) error {
+func (s *knowledgeService) ProcessManualUpdate(ctx context.Context, t *asynq.Task) (taskErr error) {
+	defer func() { taskErr = embeddingTaskError(taskErr) }()
 	var payload types.ManualProcessPayload
 	if err := json.Unmarshal(t.Payload(), &payload); err != nil {
 		logger.Errorf(ctx, "failed to unmarshal manual process task payload: %v", err)
@@ -3943,6 +3736,15 @@ func (s *knowledgeService) ProcessManualUpdate(ctx context.Context, t *asynq.Tas
 		return fmt.Errorf("invalid processing scope: %v: %w", err, asynq.SkipRetry)
 	}
 
+	if attemptSuperseded(ctx, s.tracker(), knowledge.ID, payload.Attempt) {
+		return nil
+	}
+	if meta, e := knowledge.ManualMetadata(); e == nil && meta != nil && meta.Content != payload.Content {
+		return nil
+	}
+	if _, e := resolveStoredProcessConfig(kb, knowledge); e != nil {
+		return s.rejectStoredConfig(ctx, knowledge, payload.Attempt, e)
+	}
 	// Re-check abort status right before marking processing — see the same
 	// note in ProcessDocument for the cancel race this guards.
 	if aborted, status := s.isKnowledgeAborted(ctx, knowledge.ID); aborted {
@@ -3950,44 +3752,19 @@ func (s *knowledgeService) ProcessManualUpdate(ctx context.Context, t *asynq.Tas
 		return abortRetryErr(ctx, knowledge.ID, status)
 	}
 	// Update status to processing
-	markKnowledgeProcessing(knowledge, time.Now())
-	if err := s.repo.UpdateKnowledge(ctx, knowledge); err != nil {
-		logger.Errorf(ctx, "ProcessManualUpdate: failed to update status to processing: %v", err)
-		return fmt.Errorf("mark knowledge %s processing: %w", knowledge.ID, err)
-	}
-
-	// Allocate a fresh span-tracking attempt for this manual (re)index.
-	// Without it attemptFromCtx stays 0, so processChunks drops all stage
-	// spans and KnowledgePostProcess falls back to LatestAttempt — piling
-	// this run's summary/wiki subspans onto the previous attempt's trace.
-	attempt := 0
-	if root, n, err := s.tracker().OpenAttempt(ctx, knowledge.ID, payload.LangfuseTraceID); err == nil && root != nil {
-		attempt = n
-	} else if err != nil {
-		logger.Warnf(ctx, "ProcessManualUpdate: OpenAttempt failed for %s: %v", knowledge.ID, err)
+	attempt := payload.Attempt
+	if ok, err := s.claimParse(ctx, knowledge, attempt); err != nil || !ok {
+		return err
 	}
 	ctx = withAttempt(ctx, attempt)
-
-	// Cleanup old resources (indexes, chunks, graph) for update operations
-	if payload.NeedCleanup {
-		if err := s.cleanupKnowledgeResources(ctx, knowledge); err != nil {
-			logger.ErrorWithFields(ctx, err, map[string]interface{}{
-				"knowledge_id": payload.KnowledgeID,
-			})
-			knowledge.ParseStatus = "failed"
-			knowledge.ErrorMessage = fmt.Sprintf("failed to cleanup old resources: %v", err)
-			knowledge.UpdatedAt = time.Now()
-			s.repo.UpdateKnowledge(ctx, knowledge)
-			return nil
-		}
-	}
 
 	// Run manual processing (image resolution + chunking + embedding) synchronously within the worker
 	return s.triggerManualProcessing(ctx, kb, knowledge, payload.Content, true)
 }
 
 // ProcessDocument handles Asynq document processing tasks
-func (s *knowledgeService) ProcessDocument(ctx context.Context, t *asynq.Task) error {
+func (s *knowledgeService) ProcessDocument(ctx context.Context, t *asynq.Task) (taskErr error) {
+	defer func() { taskErr = embeddingTaskError(taskErr) }()
 	var payload types.DocumentProcessPayload
 	if err := json.Unmarshal(t.Payload(), &payload); err != nil {
 		logger.Errorf(ctx, "failed to unmarshal document process task payload: %v", err)
@@ -4042,6 +3819,10 @@ func (s *knowledgeService) ProcessDocument(ctx context.Context, t *asynq.Task) e
 			payload.Attempt, payload.KnowledgeID)
 		return nil
 	}
+	if payload.FilePath != "" && knowledge.FilePath != "" && payload.FilePath != knowledge.FilePath {
+		logger.Infof(ctx, "Document source replaced, skipping stale process task: %s", payload.KnowledgeID)
+		return nil
+	}
 
 	// 检查是否正在删除 / 已被用户取消 - 如果是则直接退出
 	if knowledge.ParseStatus == types.ParseStatusDeleting {
@@ -4091,8 +3872,21 @@ func (s *knowledgeService) ProcessDocument(ctx context.Context, t *asynq.Task) e
 		return fmt.Errorf("invalid processing scope: %v: %w", err, asynq.SkipRetry)
 	}
 
-	processOverrides, _ := knowledge.ProcessOverrides()
-	eff := ResolveProcessConfig(kb, processOverrides)
+	eff, configErr := resolveStoredProcessConfig(kb, knowledge)
+	if configErr != nil {
+		return s.rejectStoredConfig(ctx, knowledge, payload.Attempt, configErr)
+	}
+	if !payload.MultimodalFromDocument && (payload.URL != "" || payload.FileURL != "") && !payload.EnableMultimodel {
+		if o, _ := knowledge.ProcessOverrides(); o == nil || o.EnableMultimodel == nil {
+			eff.EnableMultimodel = false
+		}
+	}
+	payload.EnableMultimodel = eff.EnableMultimodel
+	payload.EnableQuestionGeneration = eff.QuestionGenerationConfig.Enabled
+	payload.QuestionCount = eff.QuestionGenerationConfig.QuestionCount
+	if e := s.validateImageModel(ctx, kb, eff, payload.FileType); e != nil {
+		return s.rejectStoredConfig(ctx, knowledge, payload.Attempt, e)
+	}
 
 	// Re-check abort status right before flipping to "processing" — closes
 	// the race where the user cancels between the entry guard above and
@@ -4102,40 +3896,18 @@ func (s *knowledgeService) ProcessDocument(ctx context.Context, t *asynq.Task) e
 		logger.Infof(ctx, "Knowledge aborted (%s) before marking processing: %s", status, knowledge.ID)
 		return abortRetryErr(ctx, knowledge.ID, status)
 	}
-	if payload.FilePath != "" && knowledge.FilePath != "" && payload.FilePath != knowledge.FilePath {
-		logger.Infof(ctx, "Document source replaced, skipping stale process task: %s", payload.KnowledgeID)
-		return nil
-	}
 	if s.isKnowledgeSourceReplaced(ctx, knowledge) {
 		logger.Infof(ctx, "Document source replaced, skipping stale process task: %s", payload.KnowledgeID)
 		return nil
 	}
-	markKnowledgeProcessing(knowledge, time.Now())
-	if err := s.updateKnowledgeUnlessSourceReplaced(ctx, knowledge); err != nil {
-		logger.Errorf(ctx, "failed to update knowledge status to processing: %v", err)
-		return fmt.Errorf("mark knowledge %s processing: %w", knowledge.ID, err)
-	}
-	if s.isKnowledgeSourceReplaced(ctx, knowledge) {
-		logger.Infof(ctx, "Document source replaced, aborting after status update: %s", payload.KnowledgeID)
-		return nil
-	}
-
-	// Resolve the attempt for span tracking. The enqueue site sets
-	// payload.Attempt to a fresh number for the initial parse and to
-	// max+1 for each user-initiated reparse. Asynq retries within a
-	// single user action keep the same payload (so retries record
-	// onto the same attempt). For payloads predating this code we
-	// fall back to OpenAttempt.
 	attempt := payload.Attempt
-	if attempt <= 0 {
-		if root, n, err := s.tracker().OpenAttempt(ctx, knowledge.ID, payload.LangfuseTraceID); err == nil && root != nil {
-			attempt = n
-		}
+	if ok, err := s.claimParse(ctx, knowledge, attempt); err != nil || !ok {
+		return err
 	}
 	ctx = withAttempt(ctx, attempt)
 
 	// 检查多模态配置（仅对文件导入）
-	if payload.FilePath != "" && !payload.EnableMultimodel && IsImageType(payload.FileType) {
+	if payload.FilePath != "" && !payload.EnableMultimodel && IsImageType(payload.FileType) && !compatibleImageOnly(eff, payload.FileType) {
 		logger.GetLogger(ctx).WithField("knowledge_id", knowledge.ID).
 			WithField("error", ErrImageNotParse).Errorf("processDocument image without enable multimodel")
 		knowledge.ParseStatus = "failed"
@@ -4460,6 +4232,13 @@ func (s *knowledgeService) ProcessDocument(ctx context.Context, t *asynq.Task) e
 	chunkCfg := buildSplitterConfigFromChunking(eff.ChunkingConfig)
 	chunkStarted := time.Now()
 
+	if eff.ImageVectorEnabled && convertResult != nil && convertResult.Metadata["engine"] == docparser.MinerUCompatibleEngineName {
+		for i := range storedImages {
+			if storedImages[i].ParserCaption != "" {
+				storedImages[i].SkipMultimodal = false
+			}
+		}
+	}
 	multimodalImages := imagesForMultimodal(storedImages)
 	processOpts := ProcessChunksOptions{
 		EnableQuestionGeneration: payload.EnableQuestionGeneration,
@@ -4566,12 +4345,10 @@ func (s *knowledgeService) convert(
 	isURL := payload.URL != ""
 	fileType := payload.FileType
 	systemOverrides := s.getParserEngineOverridesFromContext(ctx)
-	var uploadOverrides map[string]string
-	if processOverrides, err := knowledge.ProcessOverrides(); err == nil && processOverrides != nil {
-		uploadOverrides = processOverrides.ParserEngineOverrides
+	mergedOverrides, err := storedParserOptions(knowledge, systemOverrides, eff.ChunkingConfig, fileType)
+	if err != nil {
+		return nil, err
 	}
-	mergedOverrides := MergeParserEngineOverrides(systemOverrides, uploadOverrides)
-	applyParserRuleOverrides(mergedOverrides, eff.ChunkingConfig, fileType)
 	if err := validateParserEngineOverrideURLs(mergedOverrides); err != nil {
 		logger.Errorf(ctx, "Parser endpoint rejected for SSRF protection: %v", err)
 		knowledge.ParseStatus = "failed"
@@ -4610,6 +4387,9 @@ func (s *knowledgeService) convert(
 			kb.ID, knowledge.ID, fileType, parserEngine, isURL)
 		knowledge.ParseStatus = "failed"
 		knowledge.ErrorMessage = "Document parsing service is not configured. Please use text/paragraph import or set DOCREADER_ADDR."
+		if parserEngine == docparser.MinerUCompatibleEngineName {
+			knowledge.ErrorMessage = "MinerU Compatible 不可用，请检查 HTTPS 网关、模型、密钥和出站策略。解析 PDF 还需要 pdfinfo 与 pdftoppm。"
+		}
 		knowledge.UpdatedAt = time.Now()
 		s.repo.UpdateKnowledge(ctx, knowledge)
 		s.failStage(ctx, knowledge.ID, types.StageDocReader,
@@ -4711,6 +4491,11 @@ func (s *knowledgeService) convert(
 func (s *knowledgeService) callDocReaderWithTimeout(
 	ctx context.Context, reader interfaces.DocReader, req *types.ReadRequest,
 ) (*types.ReadResult, error) {
+	reader, release := docparser.AcquireParseSlot(ctx, reader)
+	defer release()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	timeout := 30 * time.Minute
 	if s.config != nil && s.config.KnowledgeBase != nil && s.config.KnowledgeBase.DocReaderCallTimeout > 0 {
 		timeout = s.config.KnowledgeBase.DocReaderCallTimeout
@@ -4765,6 +4550,13 @@ func (s *knowledgeService) resolveDocReader(
 		Overrides: overrides,
 		Remote:    s.documentReader,
 	}
+	if engine == docparser.MinerUCompatibleEngineName {
+		cfg := readSetting[types.ParserEngineConfig](ctx, s.settings, ParserConfigKey)
+		if cfg == nil || cfg.MinerUCompatibleBaseURL != overrides["mineru_compatible_base_url"] || cfg.MinerUCompatibleModel != overrides["mineru_compatible_model"] {
+			return nil
+		}
+		deps.MinerUCompatibleKey = cfg.MinerUCompatibleAPIKey
+	}
 	reader, err := docparser.NewReader(ctx, engine, fileType, isURL, deps)
 	if err != nil {
 		logger.Warnf(ctx, "[resolveDocReader] engine=%q fileType=%q unusable: %v", engine, fileType, err)
@@ -4793,13 +4585,13 @@ func (s *knowledgeService) preflightReparseEngine(
 		return nil // nothing will be parsed; reparse handles this case itself
 	}
 
-	var uploadOverrides map[string]string
-	if po, err := knowledge.ProcessOverrides(); err == nil && po != nil {
-		uploadOverrides = po.ParserEngineOverrides
+	overrides, err := storedParserOptions(knowledge, s.getParserEngineOverridesFromContext(ctx), eff.ChunkingConfig, fileType)
+	if err != nil {
+		return err
 	}
-	overrides := MergeParserEngineOverrides(s.getParserEngineOverridesFromContext(ctx), uploadOverrides)
-	applyParserRuleOverrides(overrides, eff.ChunkingConfig, fileType)
-
+	if err = validateParserEngineOverrideURLs(overrides); err != nil {
+		return werrors.NewBadRequestError(err.Error())
+	}
 	engine := eff.ChunkingConfig.ResolveParserEngine(fileType)
 	if isURL {
 		engine = eff.ChunkingConfig.ResolveParserEngine("url")
@@ -4868,51 +4660,9 @@ func (s *knowledgeService) enqueueImageMultimodalTasks(
 	// action policy and the pipeline switch travel with each task so the worker
 	// needs no second config lookup, and so a task keeps the policy it was
 	// enqueued with even if the knowledge base is reconfigured meanwhile.
-	overrides, _ := knowledge.ProcessOverrides()
-	eff := ResolveProcessConfig(kb, overrides)
-
-	// Mixed PDFs contain both page renders and native figures. Older parsers
-	// provide only the document-wide source, which remains the fallback.
-	var imageSourceTypes map[string]string
-	if raw := metadata["image_source_types"]; raw != "" {
-		if err := json.Unmarshal([]byte(raw), &imageSourceTypes); err != nil {
-			logger.Warnf(ctx, "Invalid image source metadata for knowledge %s: %v", knowledge.ID, err)
-			imageSourceTypes = nil
-		}
-	}
-
+	payloads := imagePayloads(knowledge, kb, images, chunks, metadata, lang, attempt, counterBatch)
 	enqueued := 0
-	for idx, img := range images {
-		// Match image to the ParsedChunk whose content contains the image URL.
-		// ChunkID was populated by processChunks with the real DB UUID.
-		chunkID := imageChunkOwner(img.ServingURL, chunks)
-		if chunkID == "" {
-			logger.Warnf(ctx, "Image has no owning text chunk: knowledge=%s image=%s", knowledge.ID, img.ServingURL)
-		}
-		imageSourceType := metadata["image_source_type"]
-		if source := imageSourceTypes[img.OriginalRef]; source != "" {
-			imageSourceType = source
-		}
-
-		payload := types.ImageMultimodalPayload{
-
-			KnowledgeID:         knowledge.ID,
-			KnowledgeBaseID:     kb.ID,
-			ChunkID:             chunkID,
-			ImageURL:            img.ServingURL,
-			ImagePipelineID:     eff.ImagePipelineID,
-			ImagePipelineParams: eff.ImagePipelineParams,
-			ImageAttrsEnabled:   eff.ImageAttrsEnabled,
-			ImageActions:        eff.ImageActions,
-			Language:            lang,
-			ImageSourceType:     imageSourceType,
-			Attempt:             attempt,
-			ImageIndex:          idx,
-			CounterBatch:        counterBatch,
-			SourceLocators:      img.SourceLocators,
-			ImageVectorEnabled:  &eff.ImageVectorEnabled,
-		}
-
+	for _, payload := range payloads {
 		langfuse.InjectTracing(ctx, &payload)
 		payloadBytes, err := json.Marshal(payload)
 		if err != nil {
@@ -4923,11 +4673,11 @@ func (s *knowledgeService) enqueueImageMultimodalTasks(
 		task := asynq.NewTask(types.TypeImageMultimodal, payloadBytes,
 			asynq.Queue(types.QueueMultimodal), asynq.MaxRetry(3), asynq.Timeout(30*time.Minute))
 		if _, err := s.task.Enqueue(task); err != nil {
-			logger.Warnf(ctx, "Failed to enqueue image multimodal task for %s: %v", img.ServingURL, err)
+			logger.Warnf(ctx, "Failed to enqueue image multimodal task for %s: %v", payload.ImageURL, err)
 			continue
 		}
 		enqueued++
-		logger.Infof(ctx, "Enqueued image:multimodal task for %s", img.ServingURL)
+		logger.Infof(ctx, "Enqueued image:multimodal task for %s", payload.ImageURL)
 	}
 
 	return s.releaseUnownedMultimodalSlots(

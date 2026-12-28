@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -37,6 +38,7 @@ func preparePendingOp(op *types.TaskPendingOp) error {
 	if op.TaskType == "" || op.Scope == "" || op.ScopeID == "" {
 		return errors.New("task pending ops: task_type, scope, scope_id are required")
 	}
+	op.EnqueuedAt = queueTimestamp(op.EnqueuedAt)
 	if op.Op == "" {
 		return errors.New("task pending ops: op is required")
 	}
@@ -67,9 +69,6 @@ func (r *taskPendingOpsRepository) EnqueueBatchIfKnowledgeBaseActive(
 	for _, op := range ops {
 		if err := preparePendingOp(op); err != nil {
 			return false, err
-		}
-		if op.EnqueuedAt.IsZero() {
-			op.EnqueuedAt = time.Now()
 		}
 		if op.Scope != types.TaskScopeKnowledgeBase {
 			return false, errors.New("task pending ops: guarded enqueue requires knowledge_base scope")
@@ -148,7 +147,7 @@ func (r *taskPendingOpsRepository) SeedKnowledgeFinalizingWithPendingOp(
 			Updates(map[string]interface{}{
 				"parse_status":           types.ParseStatusFinalizing,
 				"pending_subtasks_count": expectedSubtasks,
-				"updated_at":             time.Now(),
+				"updated_at":             time.Now().UTC(),
 			})
 		if res.Error != nil {
 			return res.Error
@@ -263,7 +262,8 @@ func (r *taskPendingOpsRepository) claimBatch(
 	if limit > 1000 {
 		limit = 1000
 	}
-	now := time.Now()
+	staleBefore = staleBefore.UTC()
+	now := time.Now().UTC()
 	var claimed []*types.TaskPendingOp
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 1. Pick up to `limit` distinct dedup_keys to claim: least-failed
@@ -297,13 +297,14 @@ WHERE id IN (
 			)
 	) anchors WHERE anchors.rn = 1
 )
+AND (claimed_at IS NULL OR claimed_at < ?)
 ORDER BY fail_count ASC, id ASC
 LIMIT ?
 FOR UPDATE SKIP LOCKED`
 			if err := tx.Raw(anchorSQL,
 				taskType, scope, scopeID, knowledgeID, knowledgeID, staleBefore,
 				taskType, scope, scopeID, staleBefore,
-				limit).
+				staleBefore, limit).
 				Scan(&keys).Error; err != nil {
 				return err
 			}
@@ -311,11 +312,11 @@ FOR UPDATE SKIP LOCKED`
 			freshKeys := tx.Model(&types.TaskPendingOp{}).
 				Select("dedup_key").
 				Where("task_type = ? AND scope = ? AND scope_id = ?", taskType, scope, scopeID).
-				Where("claimed_at IS NOT NULL AND claimed_at >= ?", staleBefore)
+				Where("claimed_at IS NOT NULL AND claimed_at >= ?", staleBefore.UTC())
 			if err := tx.Model(&types.TaskPendingOp{}).
 				Where("task_type = ? AND scope = ? AND scope_id = ?", taskType, scope, scopeID).
 				Where("? = '' OR dedup_key = ?", knowledgeID, knowledgeID).
-				Where("(claimed_at IS NULL OR claimed_at < ?)", staleBefore).
+				Where("(claimed_at IS NULL OR claimed_at < ?)", staleBefore.UTC()).
 				Where("dedup_key NOT IN (?)", freshKeys).
 				Group("dedup_key").
 				Order("MIN(fail_count) ASC, MIN(id) ASC").
@@ -336,7 +337,7 @@ FOR UPDATE SKIP LOCKED`
 		if err := tx.Model(&types.TaskPendingOp{}).
 			Where("task_type = ? AND scope = ? AND scope_id = ?", taskType, scope, scopeID).
 			Where("dedup_key IN ?", keys).
-			Where("(claimed_at IS NULL OR claimed_at < ?)", staleBefore).
+			Where("(claimed_at IS NULL OR claimed_at < ?)", staleBefore.UTC()).
 			Order("id ASC").
 			Pluck("id", &ids).Error; err != nil {
 			return err
@@ -344,10 +345,15 @@ FOR UPDATE SKIP LOCKED`
 		if len(ids) == 0 {
 			return nil
 		}
-		if err := tx.Model(&types.TaskPendingOp{}).
-			Where("id IN ?", ids).
-			Update("claimed_at", now).Error; err != nil {
-			return err
+		res := tx.Model(&types.TaskPendingOp{}).
+			Where("task_type = ? AND scope = ? AND scope_id = ?", taskType, scope, scopeID).
+			Where("id IN ? AND (claimed_at IS NULL OR claimed_at < ?)", ids, staleBefore.UTC()).
+			Updates(map[string]any{"claimed_at": now, "claim_epoch": gorm.Expr("claim_epoch + 1")})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != int64(len(ids)) {
+			return ErrClaimLost
 		}
 		return tx.Where("id IN ?", ids).Order("id ASC").Find(&claimed).Error
 	})
@@ -406,39 +412,73 @@ func (r *taskPendingOpsRepository) DrainUnclaimedAndRelease(
 		return nil, errors.New("task pending ops: task_type, scope, scope_id and op are required")
 	}
 	var keys []string
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var removed []string
-		if err := tx.Raw(
-			`DELETE FROM task_pending_ops
-			WHERE task_type = ? AND scope = ? AND scope_id = ? AND op = ?
-				AND (claimed_at IS NULL OR claimed_at < ?)
-				AND dedup_key NOT IN (
-					SELECT dedup_key FROM task_pending_ops
-					WHERE task_type = ? AND scope = ? AND scope_id = ? AND claimed_at >= ?
-				)
-			RETURNING dedup_key`,
-			taskType, scope, scopeID, op, staleBefore,
-			taskType, scope, scopeID, staleBefore,
-		).Scan(&removed).Error; err != nil {
-			return err
-		}
-		seen := make(map[string]struct{}, len(removed))
-		for _, key := range removed {
-			if _, ok := seen[key]; ok || key == "" {
-				continue
+	archive := taskType == "wiki:ingest" && r.db.WithContext(ctx).Migrator().HasTable(&types.WikiIngestPlan{})
+	for {
+		var rows []*types.TaskPendingOp
+		err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			lane := func() *gorm.DB {
+				return tx.Model(&types.TaskPendingOp{}).Where("task_type=? AND scope=? AND scope_id=?", taskType, scope, scopeID)
 			}
-			seen[key] = struct{}{}
-			if _, err := finalizeSubtask(tx, key); err != nil {
-				return fmt.Errorf("release finalizing slot for %s: %w", key, err)
+			live := lane().Select("dedup_key").Where("claimed_at>=?", staleBefore.UTC())
+			if err := lane().Where("op=? AND (claimed_at IS NULL OR claimed_at<?)", op, staleBefore.UTC()).Where("dedup_key NOT IN (?)", live).Order("id").Limit(500).Clauses(clause.Locking{Strength: "UPDATE"}).Find(&rows).Error; err != nil {
+				return err
 			}
-			keys = append(keys, key)
+			if len(rows) == 0 {
+				return nil
+			}
+			attempts := map[string]int{}
+			for _, row := range rows {
+				var data struct {
+					Attempt     int
+					ManualRetry bool `json:"manual_retry"`
+				}
+				_ = json.Unmarshal(row.Payload, &data)
+				if archive {
+					var plan types.WikiIngestPlan
+					res := tx.Where("pending_op_id=?", row.ID).Limit(1).Find(&plan)
+					if res.Error != nil {
+						return res.Error
+					}
+					if res.RowsAffected > 0 {
+						if plan.KnowledgeBaseID != scopeID || plan.KnowledgeID != row.DedupKey {
+							return ErrClaimLost
+						}
+						if err := PersistWikiResult(tx, plan, "failed", "wiki_paused", row.FailCount); err != nil {
+							return err
+						}
+					} else if data.ManualRetry {
+						return errors.New("wiki: retry plan missing")
+					}
+				}
+				if err := CheckClaimUpdate(lane().Where("id=? AND claim_epoch=? AND (claimed_at IS NULL OR claimed_at<?)", row.ID, row.ClaimEpoch, staleBefore.UTC()).Delete(&types.TaskPendingOp{})); err != nil {
+					return err
+				}
+				if row.DedupKey != "" && !data.ManualRetry {
+					attempts[row.DedupKey] = max(attempts[row.DedupKey], data.Attempt)
+				}
+			}
+			for key, attempt := range attempts {
+				var remaining int64
+				if err := lane().Where("op=? AND dedup_key=?", op, key).Count(&remaining).Error; err != nil {
+					return err
+				}
+				if remaining != 0 {
+					continue
+				}
+				if err := ReleaseWikiSlot(tx, scopeID, key, attempt); err != nil {
+					return fmt.Errorf("release finalizing slot for %s: %w", key, err)
+				}
+				keys = append(keys, key)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
+		if len(rows) < 500 {
+			return keys, nil
+		}
 	}
-	return keys, nil
 }
 
 // DiscardUnclaimed removes obsolete operations without releasing subtask slots.
@@ -452,10 +492,10 @@ func (r *taskPendingOpsRepository) DiscardUnclaimed(
 	freshKeys := r.db.WithContext(ctx).Model(&types.TaskPendingOp{}).
 		Select("dedup_key").
 		Where("task_type = ? AND scope = ? AND scope_id = ?", taskType, scope, scopeID).
-		Where("claimed_at IS NOT NULL AND claimed_at >= ?", staleBefore)
+		Where("claimed_at IS NOT NULL AND claimed_at >= ?", staleBefore.UTC())
 	return r.db.WithContext(ctx).
 		Where("task_type = ? AND scope = ? AND scope_id = ? AND op = ?", taskType, scope, scopeID, op).
-		Where("claimed_at IS NULL OR claimed_at < ?", staleBefore).
+		Where("claimed_at IS NULL OR claimed_at < ?", staleBefore.UTC()).
 		Where("dedup_key NOT IN (?)", freshKeys).
 		Delete(&types.TaskPendingOp{}).Error
 }
@@ -504,11 +544,11 @@ func (r *taskPendingOpsRepository) ClaimableCount(
 	freshKeys := r.db.WithContext(ctx).Model(&types.TaskPendingOp{}).
 		Select("dedup_key").
 		Where("task_type = ? AND scope = ? AND scope_id = ?", taskType, scope, scopeID).
-		Where("claimed_at IS NOT NULL AND claimed_at >= ?", staleBefore)
+		Where("claimed_at IS NOT NULL AND claimed_at >= ?", staleBefore.UTC())
 	var n int64
 	err := r.db.WithContext(ctx).Model(&types.TaskPendingOp{}).
 		Where("task_type = ? AND scope = ? AND scope_id = ?", taskType, scope, scopeID).
-		Where("claimed_at IS NULL OR claimed_at < ?", staleBefore).
+		Where("claimed_at IS NULL OR claimed_at < ?", staleBefore.UTC()).
 		Where("dedup_key NOT IN (?)", freshKeys).
 		Distinct("dedup_key").Count(&n).Error
 	return n, err
@@ -567,6 +607,7 @@ func (r *taskDeadLetterRepository) Insert(ctx context.Context, dl *types.TaskDea
 	if len(dl.Payload) == 0 {
 		dl.Payload = []byte("{}")
 	}
+	dl.FailedAt = queueTimestamp(dl.FailedAt)
 	return r.db.WithContext(ctx).Create(dl).Error
 }
 
@@ -646,4 +687,33 @@ func (r *taskDeadLetterRepository) DeleteByID(ctx context.Context, id int64) err
 	return r.db.WithContext(ctx).
 		Where("id = ?", id).
 		Delete(&types.TaskDeadLetter{}).Error
+}
+
+var ErrClaimLost = errors.New("task pending ops: claim lost")
+
+func queueTimestamp(t time.Time) time.Time {
+	if t.IsZero() {
+		return time.Now().UTC()
+	}
+	return t.UTC()
+}
+
+// Check the complete lease, including tenant-independent queue identity. A
+// stale consumer may never acknowledge a retry or a later claim by row ID.
+func ClaimedPendingOp(tx *gorm.DB, row *types.TaskPendingOp) *gorm.DB {
+	return tx.Model(&types.TaskPendingOp{}).Where("id=? AND claim_epoch=? AND claimed_at IS NOT NULL AND task_type=? AND scope=? AND scope_id=? AND dedup_key=? AND op=?", row.ID, row.ClaimEpoch, row.TaskType, row.Scope, row.ScopeID, row.DedupKey, row.Op)
+}
+
+func CheckClaimUpdate(res *gorm.DB) error {
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return ErrClaimLost
+	}
+	return nil
+}
+
+func (r *taskPendingOpsRepository) RenewClaim(ctx context.Context, row *types.TaskPendingOp, staleBefore time.Time) error {
+	return CheckClaimUpdate(ClaimedPendingOp(r.db.WithContext(ctx), row).Where("claimed_at>=?", staleBefore.UTC()).Update("claimed_at", time.Now().UTC()))
 }

@@ -7,11 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
-	"github.com/somnifex/wekbgo/internal/logger"
 	"github.com/somnifex/wekbgo/internal/types"
 	secutils "github.com/somnifex/wekbgo/internal/utils"
 )
@@ -57,57 +55,73 @@ type httpReadResponse struct {
 
 // HTTPDocumentReader implements DocumentReader over HTTP/JSON.
 type HTTPDocumentReader struct {
-	mu      sync.RWMutex
-	baseURL string
-	client  *http.Client
+	mu                 sync.RWMutex
+	baseURL, transport string
+	client             *http.Client
+	closed             bool
+	generation         uint64
 }
 
 func NewHTTPDocumentReader(baseURL string) (*HTTPDocumentReader, error) {
-	baseURL = strings.TrimSuffix(strings.TrimSpace(baseURL), "/")
-	if baseURL != "" {
-		if err := secutils.ValidateURLForSSRF(baseURL); err != nil {
-			return nil, fmt.Errorf("docreader address failed SSRF validation: %w", err)
-		}
+	return NewHTTPReaderForTransport(baseURL, "http")
+}
+func NewHTTPReaderForTransport(baseURL, transport string) (*HTTPDocumentReader, error) {
+	baseURL, transport, err := NormalizeReaderAddress(baseURL, transport)
+	if err != nil {
+		return nil, err
+	}
+	if err := secutils.ValidateURLForSSRF(baseURL); err != nil {
+		return nil, fmt.Errorf("docreader address failed SSRF validation: %w", err)
 	}
 	clientCfg := secutils.DefaultSSRFSafeHTTPClientConfig()
 	clientCfg.Timeout = 5 * time.Minute
-	p := &HTTPDocumentReader{
-		baseURL: baseURL,
-		client:  secutils.NewSSRFSafeHTTPClient(clientCfg),
-	}
-	if p.baseURL != "" {
-		logger.Infof(context.Background(), "INFO: HTTP docreader base URL: %s", p.baseURL)
-	}
-	return p, nil
+	return &HTTPDocumentReader{baseURL: baseURL, transport: transport, client: secutils.NewSSRFSafeHTTPClient(clientCfg)}, nil
 }
-
-func (p *HTTPDocumentReader) base() string {
+func (p *HTTPDocumentReader) base() string { addr, _, _ := p.ConnectionInfo(); return addr }
+func (p *HTTPDocumentReader) ConnectionInfo() (string, string, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return p.baseURL
+	return p.baseURL, p.transport, p.baseURL != ""
 }
-
-func (p *HTTPDocumentReader) Reconnect(addr string) error {
-	addr = strings.TrimSuffix(strings.TrimSpace(addr), "/")
-	if addr != "" {
-		if err := secutils.ValidateURLForSSRF(addr); err != nil {
-			return fmt.Errorf("docreader address failed SSRF validation: %w", err)
-		}
+func (p *HTTPDocumentReader) Reconnect(ctx context.Context, addr string) error {
+	p.mu.RLock()
+	closed, generation, transport := p.closed, p.generation, p.transport
+	p.mu.RUnlock()
+	if closed {
+		return errReaderChanged
+	}
+	addr, transport, err := NormalizeReaderAddress(addr, transport)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, reconnectTimeout)
+	defer cancel()
+	candidate := HTTPDocumentReader{baseURL: addr, transport: transport, client: p.client}
+	if _, err := candidate.ListEngines(ctx, nil); err != nil {
+		return err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.baseURL = addr
-	logger.Infof(context.Background(), "INFO: HTTP docreader base URL set to %s", p.baseURL)
+	if p.closed || p.generation != generation || ctx.Err() != nil {
+		return errReaderChanged
+	}
+	p.baseURL, p.transport = addr, transport
+	p.generation++
 	return nil
 }
-
 func (p *HTTPDocumentReader) IsConnected() bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.baseURL != ""
+	_, _, connected := p.ConnectionInfo()
+	return connected
 }
-
-func (p *HTTPDocumentReader) Close() error { return nil }
+func (p *HTTPDocumentReader) Close() error {
+	p.mu.Lock()
+	p.closed = true
+	p.baseURL = ""
+	p.generation++
+	p.mu.Unlock()
+	p.client.CloseIdleConnections()
+	return nil
+}
 
 type httpListEnginesRequest struct {
 	ConfigOverrides map[string]string `json:"config_overrides,omitempty"`

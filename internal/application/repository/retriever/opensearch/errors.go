@@ -24,7 +24,7 @@ var (
 	ErrAuth = errors.New("opensearch: authentication failed")
 
 	// ErrTransport — network / 5xx / opaque cluster error. Classified as
-	// transient: ensureReady does NOT persist this in initErr, so the next
+	// transient: ensureReady does NOT persist this in the attempt cache, so the next
 	// caller will retry.
 	ErrTransport = errors.New("opensearch: transport error")
 
@@ -55,7 +55,7 @@ var (
 )
 
 // isTransientErr classifies sentinel errors. Transient errors do not get
-// persisted in ensureReady's initErr cache — they can be retried by the
+// persisted in ensureReady's attempt cache — they can be retried by the
 // next caller after the underlying cause clears.
 func isTransientErr(err error) bool {
 	return errors.Is(err, ErrTransport) || errors.Is(err, ErrCircuitBreaker)

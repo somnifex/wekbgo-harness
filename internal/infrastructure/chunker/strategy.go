@@ -217,6 +217,9 @@ func defaultChunkSizeAndOverlap(cfg SplitterConfig) SplitterConfig {
 // NormalizeSplitterConfig applies the same base splitter defaults used by
 // knowledge ingestion before parent-child derivation or single-pass splitting.
 func NormalizeSplitterConfig(cfg SplitterConfig) SplitterConfig {
+	if cfg.ChunkSize > 0 {
+		cfg.ChunkSize = min(10000, max(100, cfg.ChunkSize))
+	}
 	cfg = defaultChunkSizeAndOverlap(cfg)
 	if len(cfg.Separators) == 0 {
 		cfg.Separators = []string{"\n\n", "\n", "。"}

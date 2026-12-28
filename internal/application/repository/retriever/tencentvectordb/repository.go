@@ -386,8 +386,7 @@ func (r *repository) ensureCollection(ctx context.Context, dimension int) error 
 		return fmt.Errorf("tencent vectordb check collection %s: %w", collectionName, err)
 	}
 	if exists {
-		r.initialized.Store(dimension, true)
-		return nil
+		return r.describeCollection(ctx, collectionName, dimension)
 	}
 
 	indexes := tcvectordb.Indexes{
@@ -437,13 +436,62 @@ func (r *repository) ensureCollection(ctx context.Context, dimension int) error 
 	if err != nil {
 		if isCollectionAlreadyExistsErr(err) {
 			logger.GetLogger(ctx).Infof("[TencentVectorDB] collection %s already exists, skip create", collectionName)
-			r.initialized.Store(dimension, true)
-			return nil
+			return r.describeCollection(ctx, collectionName, dimension)
 		}
 		return fmt.Errorf("tencent vectordb create collection %s: %w", collectionName, err)
 	}
 
 	r.initialized.Store(dimension, true)
+	return nil
+}
+
+func (r *repository) describeCollection(ctx context.Context, name string, dim int) error {
+	desc, err := r.client.Database(r.databaseName).DescribeCollection(ctx, name)
+	if err != nil {
+		return fmt.Errorf("describe Tencent VectorDB collection: %w", err)
+	}
+	if desc == nil || desc.DatabaseName != "" && desc.DatabaseName != r.databaseName || desc.CollectionName != "" && desc.CollectionName != name {
+		return fmt.Errorf("unexpected Tencent VectorDB collection")
+	}
+	if err := validateIndexes(desc.Indexes, dim); err != nil {
+		return err
+	}
+	r.initialized.Store(dim, true)
+	return nil
+}
+
+func validateIndexes(indexes tcvectordb.Indexes, dim int) error {
+	validDense, validSparse := false, false
+	for _, idx := range indexes.VectorIndex {
+		if idx.FieldName == fieldVector && idx.Dimension == uint32(dim) && idx.MetricType == tcvectordb.COSINE {
+			validDense = true
+		}
+	}
+	for _, idx := range indexes.SparseVectorIndex {
+		if idx.FieldName == fieldSparseVector && idx.MetricType == tcvectordb.IP {
+			validSparse = true
+		}
+	}
+	if !validDense || !validSparse {
+		return fmt.Errorf("Tencent VectorDB requires %d-dimensional COSINE and sparse IP indexes", dim)
+	}
+	required := map[string]bool{
+		fieldID:              true,
+		fieldSourceID:        true,
+		fieldChunkID:         true,
+		fieldKnowledgeID:     true,
+		fieldKnowledgeBaseID: true,
+		fieldTagID:           true,
+		fieldIsEnabled:       true,
+	}
+	for _, idx := range indexes.FilterIndex {
+		if idx.FieldName == fieldID && idx.IndexType == tcvectordb.PRIMARY || idx.FieldName != fieldID && idx.IndexType == tcvectordb.FILTER {
+			delete(required, idx.FieldName)
+		}
+	}
+	if len(required) > 0 {
+		return fmt.Errorf("missing Tencent VectorDB filter indexes: %v", required)
+	}
 	return nil
 }
 
@@ -501,7 +549,9 @@ func (r *repository) matchesCollection(collectionName string) bool {
 	if !r.useDimensionSuffix {
 		return collectionName == r.collectionBaseName
 	}
-	return strings.HasPrefix(collectionName, r.collectionBaseName+"_")
+	suffix, ok := strings.CutPrefix(collectionName, r.collectionBaseName+"_")
+	dim, err := strconv.Atoi(suffix)
+	return ok && err == nil && dim > 0 && strconv.Itoa(dim) == suffix
 }
 
 func shouldUseDimensionSuffix(indexCfg *types.IndexConfig) bool {

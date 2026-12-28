@@ -110,19 +110,22 @@ func (r *AuditLogRetentionRunner) Stop() {
 // returns. A positive timeout continues shutdown while a purge is still
 // inside its own database deadline, instead of holding every later hook.
 func (r *AuditLogRetentionRunner) StopWithin(timeout time.Duration) {
+	if done := r.BeginStop(); done != nil && !runtime.WaitFor(done, timeout) {
+		logger.Warnf(context.Background(), "[audit-retention] sweep still running after %s; continuing shutdown", timeout)
+	}
+}
+
+func (r *AuditLogRetentionRunner) BeginStop() <-chan struct{} {
 	if r == nil {
-		return
+		return nil
 	}
 	if !r.started.Load() {
-		return
+		return nil
 	}
 	r.stopOnce.Do(func() {
 		close(r.stopCh)
 	})
-	if runtime.WaitFor(r.doneCh, timeout) {
-		return
-	}
-	logger.Warnf(context.Background(), "[audit-retention] sweep still running after %s; continuing shutdown", timeout)
+	return r.doneCh
 }
 
 // loop runs the actual sweep cadence. Uses a fresh context.Background

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/hibiken/asynq"
+	"github.com/somnifex/wekbgo/internal/application/repository"
 	"github.com/somnifex/wekbgo/internal/tracing/langfuse"
 	"github.com/somnifex/wekbgo/internal/types"
 	"github.com/somnifex/wekbgo/internal/types/interfaces"
@@ -44,6 +45,10 @@ func summarySourceChanged(
 	}
 	for _, sourceChunk := range sourceChunks {
 		latestChunk, getErr := chunkRepo.GetChunkByID(ctx, sourceChunk.ID)
+		if errors.Is(getErr, repository.ErrChunkNotFound) {
+			// A reparse can replace the source chunks while the model is running.
+			return true, nil
+		}
 		if getErr != nil {
 			return false, getErr
 		}

@@ -430,6 +430,8 @@ const (
 // FAQImportProgress represents the progress of an FAQ import task stored in Redis
 // When Status is "completed", the result fields (SkippedCount, ImportMode, ImportedAt, DisplayStatus, ProcessingTime) are populated.
 type FAQImportProgress struct {
+	InstanceID         string              `json:"instance_id,omitempty"`
+	EnqueuedAt         int64               `json:"enqueued_at,omitempty"`
 	TaskID             string              `json:"task_id"`                        // UUID for the import task
 	KBID               string              `json:"kb_id"`                          // Knowledge Base ID
 	KnowledgeID        string              `json:"knowledge_id"`                   // FAQ Knowledge ID
@@ -473,6 +475,8 @@ type FAQImportMetadata struct {
 // FAQImportResult 存储FAQ导入完成后的统计结果
 // 这个信息是持久化的，不跟随进度状态，直到下次导入时被替换
 type FAQImportResult struct {
+	InstanceID string `json:"instance_id,omitempty"`
+	EnqueuedAt int64  `json:"enqueued_at,omitempty"`
 	// 导入统计信息
 	TotalEntries       int `json:"total_entries"`        // 总条目数
 	SuccessCount       int `json:"success_count"`        // 完全成功的条目数（不包含部分成功/部分失败）

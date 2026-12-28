@@ -539,6 +539,7 @@ export default {
     chunkLoadFailed: 'Failed to load chunks'
   },
   uploadConfirm: {
+    resetOverrides: 'Use knowledge base defaults',
     imageEmbeddingModel: 'Image indexing embedding model',
     imageIndexInherited: 'Image indexing uses the embedding model assigned to this knowledge base. Change it in knowledge base settings.',
     imageVectorIndex: 'Image vector indexing for this import',
@@ -1105,6 +1106,22 @@ export default {
       rebuildSkip: 'You can manually trigger a rebuild later from Data Sources'
     },
     wikiBrowser: {
+      documentResults: {
+        title: 'Document results',
+        wiki: 'Wiki generation',
+        attempts: 'Attempts',
+        calls: 'Model calls',
+        pages: 'Pages',
+        retries: 'Page retries',
+        tokens: 'Tokens',
+        reason: 'Failure reason',
+        partial: 'Partially failed',
+        skipped: 'Skipped',
+        notStarted: 'Not started',
+        requeued: 'Queued again',
+        sourceNotes: 'Source notes',
+        related: 'Related pages',
+      },
       editBtn: 'Edit',
       historyBtn: 'History',
       historyTitle: 'Revision history · {title}',
@@ -1749,6 +1766,7 @@ export default {
       fileTypeJson: 'JSON Files',
       fileTypeImage: 'Images',
       fileTypeAudiovisual: 'Audio',
+      compatibleProbe: 'Testing sends a fixed sample for up to two model calls. Re-enter the API key after changing the HTTPS address.',
       engines: {
         builtin: {
           name: 'Built-in',
@@ -1766,6 +1784,7 @@ export default {
           name: 'MinerU',
           desc: 'MinerU self-hosted service'
         },
+        mineru_compatible: { name: 'MinerU Compatible', desc: 'MinerU vision model via an OpenAI-compatible API' },
         mineru_cloud: {
           name: 'MinerU Cloud',
           desc: 'MinerU Cloud API'

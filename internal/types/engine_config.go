@@ -61,12 +61,46 @@ func GetRetrieverEngineMapping() map[string][]RetrieverEngineParams {
 	return retrieverEngineMapping
 }
 
+func ResolveDrivers(primary, raw string) ([]string, error) {
+	primary = strings.TrimSpace(primary)
+	if primary == "" {
+		primary = "postgres"
+	}
+	if primary != "postgres" && primary != "sqlite" {
+		return nil, fmt.Errorf("unsupported DB_DRIVER %q", primary)
+	}
+	if strings.TrimSpace(raw) == "" {
+		raw = primary
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, v := range strings.Split(raw, ",") {
+		k := strings.TrimSpace(v)
+		if k == "" || seen[k] {
+			continue
+		}
+		if _, ok := retrieverEngineMapping[k]; !ok || ((k == "postgres" || k == "sqlite") && k != primary) {
+			return nil, fmt.Errorf("invalid RETRIEVE_DRIVER %q for %s", k, primary)
+		}
+		seen[k] = true
+		out = append(out, k)
+	}
+	if len(out) == 0 || seen["elasticsearch_v7"] && seen["elasticsearch_v8"] {
+		return nil, fmt.Errorf("empty or conflicting environment drivers")
+	}
+	return out, nil
+}
+
 // GetDefaultRetrieverEngines returns the default retriever engines based on RETRIEVE_DRIVER env
 func GetDefaultRetrieverEngines() []RetrieverEngineParams {
 	result := []RetrieverEngineParams{}
 	seen := make(map[string]bool)
 
-	for _, driver := range strings.Split(os.Getenv("RETRIEVE_DRIVER"), ",") {
+	drivers, err := ResolveDrivers(os.Getenv("DB_DRIVER"), os.Getenv("RETRIEVE_DRIVER"))
+	if err != nil {
+		return nil
+	}
+	for _, driver := range drivers {
 		driver = strings.TrimSpace(driver)
 		if params, ok := retrieverEngineMapping[driver]; ok {
 			for _, p := range params {
@@ -116,6 +150,9 @@ func (c *RetrieverEngines) Scan(value interface{}) error {
 }
 
 type ParserEngineConfig struct {
+	MinerUCompatibleBaseURL string `json:"mineru_compatible_base_url,omitempty"`
+	MinerUCompatibleModel   string `json:"mineru_compatible_model,omitempty"`
+	MinerUCompatibleAPIKey  string `json:"mineru_compatible_api_key,omitempty"`
 	// ChatParserEngineRules selects parser engines for session-scoped chat
 	// documents. Knowledge bases keep their own rules in ChunkingConfig.
 	ChatParserEngineRules []ParserEngineRule `json:"chat_parser_engine_rules,omitempty"`
@@ -210,6 +247,13 @@ func (c *ParserEngineConfig) ToOverridesMap() map[string]string {
 		return nil
 	}
 	m := make(map[string]string)
+	if c.MinerUCompatibleBaseURL != "" {
+		m["mineru_compatible_base_url"] = c.MinerUCompatibleBaseURL
+		m["mineru_compatible_model"] = c.MinerUCompatibleModel
+		if strings.TrimSpace(c.MinerUCompatibleAPIKey) != "" {
+			m["mineru_compatible_configured"] = "true"
+		}
+	}
 	if c.MinerUEndpoint != "" {
 		m["mineru_endpoint"] = c.MinerUEndpoint
 	}

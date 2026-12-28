@@ -21,6 +21,7 @@ import (
 const storeResolveBudget = 12 * time.Second
 
 type storeGroup struct {
+	validateHits func(context.Context, []string, []*types.IndexWithScore) ([]*types.IndexWithScore, error)
 	// StoreID is the bound VectorStore UUID, or "" for the env-store group
 	// (KBs with VectorStoreID = NULL). Never echo this in user-facing
 	// errors; use secutils.SanitizeForLog when emitting in structured logs.
@@ -90,7 +91,11 @@ func (s *knowledgeBaseService) resolveStoreGroups(
 	defer cancelResolve()
 
 	groups := make([]*storeGroup, 0, len(buckets))
+	var unavailable error
 	for key, groupKBs := range buckets {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		var storeIDPtr *string
 		if key.storeID != "" {
 			sid := key.storeID
@@ -99,7 +104,17 @@ func (s *knowledgeBaseService) resolveStoreGroups(
 		engine, err := retriever.CreateRetrieveEngineForKB(
 			resolveCtx, s.retrieveEngine, s.ownership, storeIDPtr)
 		if err != nil {
-			return nil, classifyFactoryError(ctx, err, key.storeID)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			classified := classifyFactoryError(ctx, err, key.storeID)
+			// A slow or offline store may degrade a multi-store search. Access
+			// and configuration errors must still fail the whole request.
+			if errors.Is(err, retriever.ErrVectorStoreUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+				unavailable = classified
+				continue
+			}
+			return nil, classified
 		}
 		baseParams, err := s.buildRetrievalParams(
 			ctx, engine, primary, groupKBs, params, matchCount)
@@ -118,6 +133,9 @@ func (s *knowledgeBaseService) resolveStoreGroups(
 			BaseParams: baseParams,
 			TopK:       matchCount,
 		})
+	}
+	if len(groups) == 0 && unavailable != nil {
+		return nil, unavailable
 	}
 	return groups, nil
 }

@@ -110,7 +110,7 @@ func TestMinerUCloudPollStopsAtConfiguredTimeout(t *testing.T) {
 	reader.pollInterval = 10 * time.Millisecond
 
 	start := time.Now()
-	_, _, _, err := reader.pollBatchResult(context.Background(), "batch-1")
+	_, _, _, err := reader.pollBatchResult(context.Background(), "batch-1", "id", "sample.pdf")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), fmt.Sprintf("timed out after %s", 200*time.Millisecond))
 	assert.Less(t, time.Since(start), 5*time.Second)

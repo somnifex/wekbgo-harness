@@ -72,7 +72,7 @@
             <ExternalLink class="menu-external-icon" :size="14" aria-hidden="true" />
           </span>
         </div>
-        <template v-if="!authStore.isLiteMode">
+        <template v-if="!authStore.isHarnessMode">
           <div class="menu-divider"></div>
           <div class="menu-item danger" role="button" tabindex="0" @click="handleLogout" @keydown.enter.prevent="handleLogout" @keydown.space.prevent="handleLogout">
             <LogOut class="menu-icon" :size="16" />

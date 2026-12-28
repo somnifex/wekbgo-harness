@@ -431,6 +431,7 @@ export default {
     createAndSync: '생성 후 즉시 동기화',
     createAndSyncSuccess: '데이터 소스가 생성되었으며 동기화 작업이 제출되었습니다',
     createButSyncFailed: '데이터 소스가 생성되었으나 동기화 트리거에 실패했습니다',
+    settingsChanged: '데이터 소스가 변경되었습니다. 새로고침 후 다시 시도하세요.',
     updateSuccessSyncHint: '데이터 소스가 업데이트되었습니다. 편집은 자동으로 동기화를 시작하지 않으므로 다시 가져오려면 동기화를 클릭하세요.',
     saveFailed: '저장 실패',
     syncHistory: '동기화 이력',
@@ -575,7 +576,15 @@ export default {
       nextcloud: 'WebDAV로 Nextcloud 폴더와 파일 동기화',
       seafile: 'Seafile 라이브러리의 폴더와 파일 동기화'
     },
+    wecom: {
+      botId: '봇 ID',
+      botSecret: '봇 시크릿',
+      spaces: '공간',
+      selectionRequired: '동기화 범위를 선택하세요',
+      unavailable: '사용할 수 없는 리소스',
+    },
     connector: {
+      wecom_drive: 'WeCom 드라이브',
       feishu: '페이슈 (Feishu)',
       lark: 'Lark (Feishu 글로벌)',
       feishu_drive: '페이슈 드라이브',
@@ -650,6 +659,7 @@ export default {
       loadNotFoundHint: 'folder_token이 존재하지 않거나 삭제되었습니다. 페이슈 드라이브 폴더 URL에서 복사한 토큰이 맞는지 확인하세요.'
     },
     syncError: {
+      wecom_drive_file_too_large: '파일이 업로드 한도를 초과했습니다',
       dingtalk_document_failed: 'DingTalk 문서를 읽을 수 없습니다. 접근 권한을 확인하고 동기화를 다시 시도하세요.',
       dingtalk_document_too_large: 'DingTalk 파일이 64 MiB 다운로드 제한을 초과하여 이번 동기화에서 건너뛰었습니다. 압축하거나 분할해 주세요.',
       dingtalk_resource_failed: 'DingTalk 리소스를 사용할 수 없습니다. 접근 권한과 선택한 리소스를 확인한 후 다시 시도하세요.',

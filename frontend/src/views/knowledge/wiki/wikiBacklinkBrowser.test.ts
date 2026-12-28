@@ -76,12 +76,12 @@ async function fixture(canEdit = false) {
     insert() {}, remove() {}, setElementText() {}, setText() {}, patchProp() {},
     parentNode: () => null, nextSibling: () => null,
   })
-  const app = renderer.createApp(exports.default, { knowledgeBaseId: 'kb-1', canEdit })
+  const app = renderer.createApp(exports.default, { knowledgeBaseId: 'kb-1', canEdit, canDelete: canEdit })
   const vm: any = app.mount({})
   await new Promise(resolve => setImmediate(resolve))
   await nextTick()
   return {
-    vm, calls, errors,
+    vm, calls, errors, api: api as Record<string, any>,
     respond(value: any) { response = value; failure = undefined },
     fail() { failure = new Error('page lookup failed') },
     close: () => app.unmount(),
@@ -197,5 +197,93 @@ test('只读用户不能通过目录拖动或页面编辑提交修改', async ()
     assert.equal(f.vm.draggedItem, null)
     await f.vm.savePageEdit()
     assert.equal(f.calls.some(c => c.name === 'updateWikiPage'), false)
+  } finally { f.close() }
+})
+
+function pending() {
+  let resolve!: (value: unknown) => void
+  const promise = new Promise(r => { resolve = r })
+  return { promise, resolve }
+}
+
+test('a late detail cannot displace the latest navigation or add a phantom history entry', async () => {
+  const f = await fixture()
+  try {
+    await f.vm.openIndexView()
+    const old = pending()
+    f.api.getWikiPage = (_: string, slug: string) => slug === 'old' ? old.promise : page(slug)
+    const stale = f.vm.navigateToSlugAndFix('old')
+    await f.vm.navigateToSlug('new')
+    old.resolve(page('old'))
+    await stale
+    assert.equal(f.vm.showIssuesBox, false)
+    assert.equal(f.vm.selectedPage.slug, 'new')
+    f.vm.goBack()
+    assert.equal(f.vm.activeSystemView, 'index')
+    assert.equal(f.vm.selectedPage, null)
+  } finally { f.close() }
+})
+
+test('saving is exclusive to one draft and cannot close a reopened draft', async () => {
+  const f = await fixture(true)
+  try {
+    await f.vm.navigateToSlug('first')
+    f.vm.startEditPage()
+    const old = pending()
+    let submitted = 0
+    f.api.updateWikiPage = () => { submitted++; return old.promise }
+    const saved = f.vm.savePageEdit()
+    await f.vm.savePageEdit()
+    assert.equal(submitted, 1)
+    f.vm.cancelEditPage()
+    f.vm.startEditPage()
+    f.vm.editForm.title = 'My reopened draft'
+    old.resolve({ data: { ...page('first'), title: 'Old title' } })
+    await saved
+    assert.equal(f.vm.editingPage, true)
+    assert.equal(f.vm.editForm.title, 'My reopened draft')
+    assert.equal(f.vm.selectedPage.title, 'first')
+  } finally { f.close() }
+})
+
+test('deletion forgets only the removed id and ignores late hits for that id', async () => {
+  const f = await fixture(true)
+  try {
+    await f.vm.navigateToSlug('first')
+    const old = pending()
+    f.api.deleteWikiPage = () => old.promise
+    const removed = f.vm.confirmDeletePage()
+    f.respond(page('second'))
+    await f.vm.navigateToSlug('second')
+    const replacement = { ...page('first'), id: 'new-id' }
+    f.vm.searchResults = [replacement, page('first')]
+    old.resolve({})
+    await removed
+    assert.equal(f.vm.selectedPage.slug, 'second')
+    assert.equal(f.vm.navHistory.length, 0)
+    assert.equal(f.vm.searchResults.length, 1)
+    assert.equal(f.vm.searchResults[0].id, 'new-id')
+  } finally { f.close() }
+})
+
+test('changing or clearing a search invalidates responses and distinguishes empty graph results', async () => {
+  const f = await fixture()
+  try {
+    const old = pending()
+    f.api.searchWikiPages = (_: string, q: string) => q === 'old' ? old.promise : { pages: [page(q)] }
+    f.vm.searchQuery = 'old'
+    const stale = f.vm.doSearch()
+    f.vm.searchQuery = '知识'
+    await f.vm.doSearch()
+    old.resolve({ data: { pages: [page('old')] } })
+    await stale
+    assert.equal(f.vm.searchResults[0].title, '知识')
+    f.vm.searchQuery = ''
+    assert.equal(f.vm.searchResults, null)
+    f.vm.graphSearchDefaultOptions = [{ label: 'a', value: 'a' }]
+    f.vm.handleGraphRemoteSearch('missing')
+    assert.equal(f.vm.graphSearchEffectiveOptions.length, 0)
+    f.vm.handleGraphRemoteSearch('')
+    assert.equal(f.vm.graphSearchEffectiveOptions.length, 1)
   } finally { f.close() }
 })

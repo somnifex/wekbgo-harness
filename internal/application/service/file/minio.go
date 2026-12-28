@@ -14,6 +14,7 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/somnifex/wekbgo/internal/logger"
+	"github.com/somnifex/wekbgo/internal/storagepath"
 	"github.com/somnifex/wekbgo/internal/types/interfaces"
 	"github.com/somnifex/wekbgo/internal/utils"
 )
@@ -100,26 +101,20 @@ func CheckMinioConnectivity(ctx context.Context, endpoint, accessKeyID, secretAc
 
 // parseMinioFilePath extracts the object name from a provider scheme: minio://{bucket}/{objectKey}
 // Canonical storage://<backend-id>/minio://{bucket}/{objectKey} paths are
-// accepted too (see storageBackendInnerPath, #3151).
+// validated by storagepath.Parse.
 func (s *minioFileService) parseMinioFilePath(filePath string) (string, error) {
-	// Provider scheme format: minio://{bucket}/{objectKey}
-	const prefix = "minio://"
-	filePath = storageBackendInnerPath(filePath)
-	if !strings.HasPrefix(filePath, prefix) {
-		return "", fmt.Errorf("invalid MinIO file path: %s", filePath)
+	_, physical, provider, valid := storagepath.Parse(filePath)
+	if !valid || provider != "minio" {
+		return "", fmt.Errorf("invalid MinIO file path")
 	}
-	rest := strings.TrimPrefix(filePath, prefix)
-	parts := strings.SplitN(rest, "/", 2)
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", fmt.Errorf("invalid MinIO file path: %s", filePath)
+	bucket, key, ok := strings.Cut(strings.TrimPrefix(physical, "minio://"), "/")
+	if !ok {
+		return "", fmt.Errorf("invalid MinIO file path")
 	}
-	if parts[0] != s.bucketName {
-		return "", fmt.Errorf("bucket mismatch in path: got %s, want %s", parts[0], s.bucketName)
+	if bucket != s.bucketName {
+		return "", fmt.Errorf("bucket mismatch in path: got %s, want %s", bucket, s.bucketName)
 	}
-	if err := utils.SafeObjectKey(parts[1]); err != nil {
-		return "", fmt.Errorf("invalid file path: %w", err)
-	}
-	return parts[1], nil
+	return key, nil
 }
 
 // SaveFile saves a file to MinIO

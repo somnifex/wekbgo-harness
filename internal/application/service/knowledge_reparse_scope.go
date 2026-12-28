@@ -23,6 +23,9 @@ func (s *knowledgeService) reparseTaskScope(
 	}
 
 	rows, err := s.repo.GetKnowledgeBatch(ctx, ids)
+	if documentMissing(err) {
+		return ctx, nil, nil
+	}
 	if err != nil {
 		return ctx, nil, err
 	}
@@ -46,6 +49,9 @@ func (s *knowledgeService) reparseTaskScope(
 		}
 	}
 	kb, err := s.kbService.GetKnowledgeBaseByID(ctx, kbID)
+	if documentMissing(err) {
+		return ctx, nil, nil
+	}
 	if err != nil {
 		return ctx, nil, err
 	}

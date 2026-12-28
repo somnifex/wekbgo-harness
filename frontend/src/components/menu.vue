@@ -10,7 +10,7 @@
     <div v-if="!uiStore.sidebarCollapsed" class="logo_row">
       <router-link class="logo_box" to="/platform/knowledge-bases">
         <BrandLogo />
-        <sup v-if="isLiteEdition" class="lite-badge">Lite</sup>
+        <sup v-if="isHarnessEdition" class="harness-badge">Harness</sup>
       </router-link>
       <div class="logo_actions">
         <t-tooltip placement="bottom">
@@ -178,7 +178,7 @@ const commandPaletteStore = useCommandPaletteStore()
 
 const isMacLike = typeof navigator !== 'undefined' && /Mac|iPod|iPhone|iPad/.test(navigator.platform || '')
 const cmdModKeyLabel = isMacLike ? '⌘' : 'Ctrl'
-const isLiteEdition = ref(false)
+const isHarnessEdition = ref(false)
 
 const isKnowledgeBaseListActive = computed(() => route.name === 'knowledgeBaseList')
 
@@ -203,11 +203,11 @@ const resizeSidebar = (delta: number, keyboard: boolean) => {
 }
 
 onMounted(() => {
-  isLiteEdition.value = authStore.isLiteMode
+  isHarnessEdition.value = authStore.isHarnessMode
   deploymentCapabilities.ensureLoaded().then(() => {
     if (deploymentCapabilities.edition === 'lite') {
-      isLiteEdition.value = true
-      authStore.setLiteMode(true)
+      isHarnessEdition.value = true
+      authStore.setHarnessMode(true)
     }
   }).catch(() => {})
 })
@@ -303,7 +303,7 @@ onMounted(() => {
     container-type: inline-size;
     --brand-size: clamp(16px, 13cqw, 20px);
 
-    .lite-badge {
+    .harness-badge {
       margin-left: 2px;
       align-self: flex-start;
       margin-top: 2px;

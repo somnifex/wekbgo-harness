@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"io"
 	"os"
 	"strings"
@@ -80,6 +82,7 @@ func buildVLMOCRPrompt(sourceType string, _ types.VLMConfig) string {
 // It reads images from storage (via FileService for provider:// URLs),
 // performs OCR and VLM caption, and creates child chunks.
 type ImageMultimodalService struct {
+	db            *gorm.DB
 	chunkService  interfaces.ChunkService
 	modelService  interfaces.ModelService
 	kbService     interfaces.KnowledgeBaseService
@@ -107,6 +110,7 @@ type ImageMultimodalService struct {
 }
 
 func NewImageMultimodalService(
+	db *gorm.DB,
 	chunkService interfaces.ChunkService,
 	modelService interfaces.ModelService,
 	kbService interfaces.KnowledgeBaseService,
@@ -122,6 +126,7 @@ func NewImageMultimodalService(
 	docReader interfaces.DocumentReader,
 ) interfaces.TaskHandler {
 	return &ImageMultimodalService{
+		db:            db,
 		chunkService:  chunkService,
 		modelService:  modelService,
 		kbService:     kbService,
@@ -152,6 +157,25 @@ func (s *ImageMultimodalService) Handle(ctx context.Context, task *asynq.Task) (
 	var payload types.ImageMultimodalPayload
 	if err := json.Unmarshal(task.Payload(), &payload); err != nil {
 		return fmt.Errorf("unmarshal image multimodal payload: %w", err)
+	}
+	if payload.PendingOpID != 0 {
+		row, stop, e := claimDocumentWork(ctx, s.db, payload.DocumentClaim, types.TypeImageMultimodal, payload.KnowledgeID, payload.KnowledgeBaseID, payload.Attempt, &payload)
+		if e != nil || row == nil {
+			return e
+		}
+		defer stop()
+		// The persisted result wins over a retried queue envelope.
+		var persisted types.ImageMultimodalPayload
+		if err := json.Unmarshal(row.Payload, &persisted); err != nil {
+			return err
+		}
+		payload.ResultChunkIDs = persisted.ResultChunkIDs
+		payload.ParserCaption = persisted.ParserCaption
+		defer func() {
+			if e := finishDocumentWork(ctx, s.db, row, retErr); e != nil {
+				retErr = e
+			}
+		}()
 	}
 
 	logger.Infof(ctx,
@@ -224,6 +248,27 @@ func (s *ImageMultimodalService) Handle(ctx context.Context, task *asynq.Task) (
 				payload.ImageURL)
 		}
 	}()
+	if payload.PendingOpID != 0 && len(payload.ResultChunkIDs) > 0 {
+		var chunks []*types.Chunk
+		if err := s.db.WithContext(ctx).Where("knowledge_id=? AND knowledge_base_id=? AND id IN ?", payload.KnowledgeID, payload.KnowledgeBaseID, payload.ResultChunkIDs).Find(&chunks).Error; err != nil {
+			return err
+		}
+		if len(chunks) != len(payload.ResultChunkIDs) {
+			return asynq.SkipRetry
+		}
+		img, err := s.readImageBytes(ctx, payload)
+		if err != nil {
+			return err
+		}
+		k, err := s.knowledgeRepo.GetKnowledgeByIDOnly(ctx, payload.KnowledgeID)
+		if err != nil {
+			return err
+		}
+		if !s.indexChunks(ctx, payload, chunks, img, imgOut, k.VersionStage) {
+			return fmt.Errorf("image index incomplete")
+		}
+		return nil
+	}
 	vlmModel, vlmCfg, err := s.resolveVLM(ctx, payload.KnowledgeBaseID, payload.KnowledgeID)
 	if err != nil {
 		handleErr = fmt.Errorf("resolve VLM: %w", err)
@@ -357,6 +402,9 @@ func (s *ImageMultimodalService) processImage(
 	// A successful storage read can still return an empty object or an HTML/
 	// JSON error body. Do not let the VLM turn that into a successful caption
 	// such as "please provide an image" and persist it in the gallery.
+	if len(imgBytes) == 0 {
+		return fmt.Errorf("%w: empty source image", asynq.SkipRetry)
+	}
 	if _, err := imageprep.Prepare(imgBytes, imageprep.Limits{}); err != nil {
 		out["input_error"] = err.Error()
 		handleErr = fmt.Errorf("%w: invalid source image: %v", asynq.SkipRetry, err)
@@ -399,7 +447,10 @@ func (s *ImageMultimodalService) processImage(
 			out[keyActions] = ids
 		}
 	}()
-	if err := pipeline.Run(ctx, rc); err != nil {
+	if payload.ParserCaption != "" {
+		imageInfo.Caption = payload.ParserCaption
+		out["caption_source"] = "mineru_compatible"
+	} else if err := pipeline.Run(ctx, rc); err != nil {
 		// Surface the pipeline failure on this image's span instead of
 		// letting the deferred finalize misread it as success. Without
 		// this assignment the span below keeps handleErr == nil and the
@@ -502,7 +553,7 @@ func (s *ImageMultimodalService) processImage(
 	}
 
 	// Persist chunks
-	if err := s.chunkService.GetRepository().CreateChunks(ctx, newChunks); err != nil {
+	if err := s.saveImageChunks(ctx, *payload, newChunks); err != nil {
 		handleErr = fmt.Errorf("create multimodal chunks: %w", err)
 		return handleErr
 	}
@@ -513,6 +564,10 @@ func (s *ImageMultimodalService) processImage(
 
 	if s.indexChunks(ctx, *payload, newChunks, imgBytes, out, staged) {
 		out[keyIndexed] = true
+	} else if payload.PendingOpID != 0 {
+		out[keyOutcome] = outcomePartialFailure
+		handleErr = fmt.Errorf("image index incomplete")
+		return handleErr
 	}
 	// Only an image that reached this point with no verdict of its own is a
 	// plain success: a partial failure was already recorded by the OCR clause
@@ -523,6 +578,56 @@ func (s *ImageMultimodalService) processImage(
 	}
 
 	return nil
+}
+
+// Save OCR text and the retry checkpoint together. The document lock precedes
+// the lease lock, matching publication and cancellation.
+func (s *ImageMultimodalService) saveImageChunks(ctx context.Context, p types.ImageMultimodalPayload, chunks []*types.Chunk) error {
+	if s.db == nil {
+		return s.chunkService.GetRepository().CreateChunks(ctx, chunks)
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		lock := clause.Locking{Strength: "UPDATE"}
+		var doc types.Knowledge
+		if err := currentAttemptQuery(tx, p.KnowledgeID, p.KnowledgeBaseID, p.Attempt).Clauses(lock).Where("parse_status=?", types.ParseStatusProcessing).Take(&doc).Error; err != nil {
+			if documentMissing(err) {
+				return asynq.SkipRetry
+			}
+			return err
+		}
+		if p.PendingOpID != 0 {
+			var row types.TaskPendingOp
+			if err := tx.Clauses(lock).Where("id=? AND scope=? AND scope_id=? AND task_type=? AND claim_epoch=? AND op='running'", p.PendingOpID, documentScope, p.KnowledgeID, types.TypeImageMultimodal, p.ClaimEpoch).Take(&row).Error; err != nil {
+				if documentMissing(err) {
+					return asynq.SkipRetry
+				}
+				return err
+			}
+			var saved types.ImageMultimodalPayload
+			if err := json.Unmarshal(row.Payload, &saved); err != nil {
+				return err
+			}
+			if saved.Attempt != p.Attempt || saved.KnowledgeBaseID != p.KnowledgeBaseID || saved.ImageIndex != p.ImageIndex || saved.ChunkID != p.ChunkID || saved.ImageURL != p.ImageURL {
+				return asynq.SkipRetry
+			}
+			if len(chunks) > 0 && chunks[0].ChunkType != types.ChunkTypeImageVector {
+				if len(saved.ResultChunkIDs) > 0 {
+					return repository.ErrClaimLost
+				}
+				for _, chunk := range chunks {
+					saved.ResultChunkIDs = append(saved.ResultChunkIDs, chunk.ID)
+				}
+				raw, err := json.Marshal(saved)
+				if err != nil {
+					return err
+				}
+				if err = repository.CheckClaimUpdate(repository.ClaimedPendingOp(tx, &row).Update("payload", json.RawMessage(raw))); err != nil {
+					return err
+				}
+			}
+		}
+		return repository.NewChunkRepository(tx).CreateChunks(ctx, chunks)
+	})
 }
 
 // buildImageAttrsPrompt asks the model to observe the registered image
@@ -612,6 +717,12 @@ func (s *ImageMultimodalService) shouldDropOrphanedMultimodal(
 		if err != nil {
 			return false, err
 		}
+		if k == nil || k.KnowledgeBaseID != payload.KnowledgeBaseID {
+			return true, nil
+		}
+		if ok, e := currentDocument(ctx, s.db, k, payload.Attempt); e != nil || !ok {
+			return true, e
+		}
 		switch k.ParseStatus {
 		case types.ParseStatusCancelled, types.ParseStatusDeleting:
 			return true, nil
@@ -655,7 +766,7 @@ func (s *ImageMultimodalService) shouldDropOrphanedMultimodal(
 //     the endpoint is unreachable, so every retry fails identically.
 //
 // Retryable (leave to the task-layer backoff):
-//   - 5xx, 408, 429;
+//   - 5xx, 408;
 //   - a mid-stream transport error ("read response"): the stream broke after
 //     the server answered, which is transient;
 //   - anything else (unknown / context errors): safest to let the task retry.
@@ -667,11 +778,13 @@ func isPermanentVLMFailure(err error) bool {
 	if err == nil {
 		return false
 	}
+	if api.IsMultimodalNotSupportedError(err) {
+		return true
+	}
 	var httpErr *api.HTTPError
 	if errors.As(err, &httpErr) {
 		switch {
-		case httpErr.StatusCode == 429, // Too Many Requests
-			httpErr.StatusCode == 408: // Request Timeout
+		case httpErr.StatusCode == 408: // Request Timeout
 			return false
 		case httpErr.StatusCode >= 500:
 			return false
@@ -871,7 +984,7 @@ func (s *ImageMultimodalService) indexImageVector(
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
-	if err := s.chunkService.GetRepository().CreateChunks(ctx, []*types.Chunk{chunk}); err != nil {
+	if err := s.saveImageChunks(ctx, payload, []*types.Chunk{chunk}); err != nil {
 		logger.Warnf(ctx, "[ImageMultimodal] Failed to create image vector chunk for %s: %v", payload.ImageURL, err)
 		return "failed: " + err.Error()
 	}
@@ -922,46 +1035,29 @@ func (s *ImageMultimodalService) resolveVLM(ctx context.Context, kbID, knowledge
 		return nil, types.VLMConfig{}, fmt.Errorf("knowledge base %s not found", kbID)
 	}
 
-	var processOverrides *types.KnowledgeProcessOverrides
+	eff := ResolveProcessConfig(kb, nil)
 	if knowledgeID != "" && s.knowledgeRepo != nil {
-		if k, kerr := s.knowledgeRepo.GetKnowledgeByIDOnly(ctx, knowledgeID); kerr == nil && k != nil {
-			processOverrides, _ = k.ProcessOverrides()
+		k, e := s.knowledgeRepo.GetKnowledgeByIDOnly(ctx, knowledgeID)
+		if e != nil {
+			return nil, types.VLMConfig{}, e
+		}
+		if k == nil || k.KnowledgeBaseID != kbID {
+			return nil, types.VLMConfig{}, fmt.Errorf("%w: image source changed", asynq.SkipRetry)
+		}
+		eff, e = resolveStoredProcessConfig(kb, k)
+		if e != nil {
+			return nil, types.VLMConfig{}, fmt.Errorf("%w: %v", asynq.SkipRetry, e)
 		}
 	}
-	vlmCfg := ResolveProcessConfig(kb, processOverrides).VLMConfig
-	if !vlmCfg.IsEnabled() {
-		return nil, types.VLMConfig{}, fmt.Errorf("VLM is not enabled for knowledge base %s", kbID)
+	cfg := eff.VLMConfig
+	if !eff.EnableMultimodel || !kb.VLMConfig.IsEnabled() || !cfg.IsEnabled() || cfg.ModelID != kb.VLMConfig.ModelID {
+		return nil, cfg, fmt.Errorf("%w: no enabled vision model bound to knowledge base", asynq.SkipRetry)
 	}
-
-	// New-style: resolve model through ModelService
-	if vlmCfg.ModelID != "" {
-		model, err := s.modelService.GetVLMModel(ctx, vlmCfg.ModelID)
-		if err == nil {
-			return model, vlmCfg, nil
-		}
-
-		kbVLMConfig := kb.VLMConfig
-		if vlmCfg.ModelID != kbVLMConfig.ModelID && kbVLMConfig.ModelID != "" && kbVLMConfig.IsEnabled() {
-			logger.Warnf(ctx,
-				"[ImageMultimodal] Failed to resolve document VLM model %s: %v;"+
-					" falling back to knowledge base VLM model %s",
-				vlmCfg.ModelID, err, kbVLMConfig.ModelID)
-			fallbackModel, fallbackErr := s.modelService.GetVLMModel(ctx, kbVLMConfig.ModelID)
-			if fallbackErr != nil {
-				logger.Warnf(ctx,
-					"[ImageMultimodal] Failed to resolve knowledge base fallback VLM model %s: %v",
-					kbVLMConfig.ModelID, fallbackErr)
-				return nil, vlmCfg, errors.Join(
-					fmt.Errorf("resolve document VLM model %s: %w", vlmCfg.ModelID, err),
-					fmt.Errorf("resolve knowledge base fallback VLM model %s: %w", kbVLMConfig.ModelID, fallbackErr),
-				)
-			}
-			return fallbackModel, kbVLMConfig, nil
-		}
-		return nil, vlmCfg, err
+	if err := (KBModelBindings{Vision: &cfg}).Validate(ctx, s.modelService); err != nil {
+		return nil, cfg, err
 	}
-
-	return nil, vlmCfg, fmt.Errorf("vlm model binding is required")
+	model, err := s.modelService.GetVLMModel(ctx, cfg.ModelID)
+	return model, cfg, err
 }
 
 // resolveFileServiceForPayload 按图片的具体存储实例读取。
@@ -1048,6 +1144,9 @@ func multimodalPendingKey(knowledgeID string) string {
 func (s *ImageMultimodalService) checkAndFinalizeAllImages(
 	ctx context.Context, payload types.ImageMultimodalPayload,
 ) error {
+	if payload.PendingOpID != 0 {
+		return nil
+	}
 	redisKey := multimodalPendingKey(payload.KnowledgeID)
 
 	pendingCount, current, err := decrementMultimodalCounter(ctx, s.redisClient, redisKey, payload.CounterBatch, 1)

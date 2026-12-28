@@ -8,19 +8,19 @@ import type { DeploymentCapabilityKey } from '@/config/deploymentCapabilities'
 import { MessagePlugin } from 'tdesign-vue-next'
 import i18n from '@/i18n'
 
-/** Lite /桌面 WebView 硬刷新时可能只打开 `/`，用 session 记住上次页面以便恢复 */
-const LITE_LAST_PATH_KEY = 'wekbgo_lite_last_path'
+/** Harness /桌面 WebView 硬刷新时可能只打开 `/`，用 session 记住上次页面以便恢复 */
+const HARNESS_LAST_PATH_KEY = 'wekbgo_harness_last_path'
 
 // views/platform/index.vue always mounts the settings modal and opens it when
 // the path is /platform/settings, so this route only has to own the URL.
 // Rendering Settings.vue here would mount a second, independent copy.
 const SettingsRouteOutlet = defineComponent({ name: 'SettingsRouteOutlet', render: () => null })
 
-function isLiteEdition(authStore: ReturnType<typeof useAuthStore>) {
-  return authStore.isLiteMode || localStorage.getItem('wekbgo_lite_mode') === 'true'
+function isHarnessEdition(authStore: ReturnType<typeof useAuthStore>) {
+  return authStore.isHarnessMode || localStorage.getItem('wekbgo_harness_mode') === 'true'
 }
 
-function isLiteSpaDefaultEntry(to: RouteLocationNormalized) {
+function isHarnessSpaDefaultEntry(to: RouteLocationNormalized) {
   return (
     to.path === '/' ||
     to.path === '/platform' ||
@@ -29,7 +29,7 @@ function isLiteSpaDefaultEntry(to: RouteLocationNormalized) {
   )
 }
 
-function isSafeLiteRestoreTarget(path: string) {
+function isSafeHarnessRestoreTarget(path: string) {
   return /^\/platform\/(knowledge-bases(?:\/[^/?#]+)?|settings)(?:[?#]|$)/.test(path)
 }
 
@@ -131,12 +131,12 @@ router.beforeEach(async (to, from, next) => {
     return
   }
 
-  // Lite：硬刷新后若落在默认首页，恢复本次会话中最后访问的 /platform 子路径
+  // Harness：硬刷新后若落在默认首页，恢复本次会话中最后访问的 /platform 子路径
   if (!liteDeepLinkRestoreDone) {
     liteDeepLinkRestoreDone = true
-    if (isLiteEdition(authStore)) {
-      const saved = sessionStorage.getItem(LITE_LAST_PATH_KEY)
-      if (saved && isSafeLiteRestoreTarget(saved) && isLiteSpaDefaultEntry(to)) {
+    if (isHarnessEdition(authStore)) {
+      const saved = sessionStorage.getItem(HARNESS_LAST_PATH_KEY)
+      if (saved && isSafeHarnessRestoreTarget(saved) && isHarnessSpaDefaultEntry(to)) {
         if (saved !== to.fullPath) {
           next(saved)
           return
@@ -173,12 +173,12 @@ router.beforeEach(async (to, from, next) => {
           const response = await autoSetup()
           if (response.success) {
             persistLoginResponse(authStore, response)
-            authStore.setLiteMode(true)
+            authStore.setHarnessMode(true)
             next(to.fullPath)
             return
           }
         } catch {
-          // Auto-setup may be unavailable outside the native Lite shell.
+          // Auto-setup may be unavailable outside the native Harness shell.
         }
       }
       next('/login')
@@ -214,10 +214,10 @@ router.beforeEach(async (to, from, next) => {
 
 
 router.afterEach((to) => {
-  if (!isLiteEdition(useAuthStore())) return
+  if (!isHarnessEdition(useAuthStore())) return
   if (to.path === '/login') return
   if (!to.path.startsWith('/platform')) return
-  sessionStorage.setItem(LITE_LAST_PATH_KEY, to.fullPath)
+  sessionStorage.setItem(HARNESS_LAST_PATH_KEY, to.fullPath)
 })
 
 export default router
