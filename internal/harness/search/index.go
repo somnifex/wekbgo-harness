@@ -153,6 +153,14 @@ func (x *Index) Versions(ctx context.Context) (map[string]string, error) {
 	}
 	return out, rows.Err()
 }
+
+// 查询只需轻量的状态信息，完整的缺失和孤立块检查留给索引诊断。
+func (x *Index) QueryStatus(ctx context.Context) (map[string]any, error) {
+	var pending int
+	var rebuild bool
+	err := x.db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM pending), dim>0 AND profile<>? FROM search_state WHERE id=1", x.m.profile).Scan(&pending, &rebuild)
+	return map[string]any{"pending": pending, "rebuild": rebuild}, err
+}
 func (x *Index) Inspect(ctx context.Context) (map[string]any, error) {
 	tx, e := x.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if e != nil {
@@ -371,7 +379,7 @@ func (x *Index) embedChunks(ctx context.Context, chunks []chunk, dim *int, cache
 		inputs := []string{}
 		var misses []int
 		for i, c := range group {
-			if cache || rebuild {
+			if (cache || rebuild) && (x.m.provider != "local" || x.m.pkg != "") {
 				sum := sha256.Sum256([]byte(c.input))
 				var row *sql.Row
 				if rebuild {

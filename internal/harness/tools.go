@@ -3,18 +3,14 @@ package harness
 
 import (
 	"bytes"
-	"cmp"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/somnifex/wekbgo/internal/harness/parser"
 	"github.com/somnifex/wekbgo/internal/harness/vault"
 	"gopkg.in/yaml.v3"
-	"io/fs"
 	"path"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,19 +29,23 @@ type pageRef struct {
 	Layout      bool
 }
 type args struct {
+	State, To                                                           string
+	Refresh                                                             bool
+	Jobs                                                                map[string]fileJob
 	Files                                                               []uploadCandidate
 	Offset, Size                                                        int64
 	Data                                                                []byte
 	Key                                                                 string
 	Record                                                              json.RawMessage
 	Path, Content, Title, ExpectedHash, Version, Mode, Question, Answer string
-	Query, Folder, Tag, Heading, Revision                               string
+	Query, Folder, Tag, Heading, Revision, Sort                         string
 	Probe                                                               string
 	Layouts                                                             []parser.Layout
 	LayoutCalls                                                         int
 	Details                                                             bool
 	Selections                                                          []string
 	Tags, Alternatives, Extensions                                      []string
+	Types                                                               []string
 	Page, Limit, Edge                                                   int
 	Cursor                                                              json.RawMessage
 	Confirm                                                             bool
@@ -86,7 +86,16 @@ func (c *Core) Run(ctx context.Context, method string, raw json.RawMessage) (any
 	case "kb_save", "kb_update":
 		return c.change(ctx, a, method == "kb_save")
 	case "kb_list":
-		return c.list(a)
+		return c.list(ctx, a)
+	case "kb_original":
+		return c.original(a)
+	case "kb_render":
+		// 独立预览不污染对话模型已确认的 PDF。
+		view := Core{store: c.store}
+		a.Mode = "original"
+		return view.preview(ctx, a)
+	case "kb_file":
+		return c.file(ctx, a)
 	case "kb_read":
 		return c.read(ctx, a)
 	case "kb_suggest":
@@ -149,6 +158,13 @@ func (c *Core) Run(ctx context.Context, method string, raw json.RawMessage) (any
 			return nil, errors.New("索引操作无效")
 		}
 		return c.rebuild(ctx, a.Mode == "rollback")
+	case "kb_components":
+		return parser.Components(ctx), nil
+	case "kb_sync":
+		if !localIndex() {
+			return nil, errors.New("请确认向量服务后重建索引")
+		}
+		return c.scan(ctx, nil)
 	case "kb_search":
 		return c.query(ctx, a)
 	default:
@@ -164,7 +180,15 @@ func (c *Core) change(ctx context.Context, a args, create bool) (any, error) {
 		if e := s.Organize(a.Moves, a.Confirm); e != nil {
 			return nil, e
 		}
-		return result{"moves": a.Moves, "applied": a.Confirm, "syncOnSearch": true}, nil
+		out := result{"moves": a.Moves, "applied": a.Confirm}
+		if a.Confirm {
+			for _, m := range a.Moves {
+				if c.index.Remove(ctx, m.From) != nil || c.refreshOne(ctx, m.To) != nil {
+					out["warning"] = "文件已移动，请刷新索引"
+				}
+			}
+		}
+		return out, nil
 	}
 	if create {
 		if a.ExpectedHash != "" || a.Mode != "" {
@@ -236,76 +260,6 @@ func (c *Core) change(ctx context.Context, a args, create bool) (any, error) {
 	r["indexed"] = e == nil
 	if e != nil {
 		r["warning"] = "已保存，索引待重试"
-	}
-	return r, nil
-}
-func (c *Core) list(a args) (any, error) {
-	start := 0
-	cursorKey := ""
-	var e error
-	if len(a.Cursor) > 0 {
-		var raw string
-		if json.Unmarshal(a.Cursor, &raw) != nil {
-			return nil, errors.New("游标无效")
-		}
-		prefix, token, ok := strings.Cut(raw, ".")
-		if !ok || token == "" {
-			return nil, errors.New("游标无效")
-		}
-		cursorKey = token
-		start, e = strconv.Atoi(prefix)
-	}
-	if e != nil || start < 0 {
-		return nil, errors.New("游标无效")
-	}
-	if a.Limit == 0 {
-		a.Limit = 30
-	}
-	if a.Mode != "" && a.Mode != "recent" {
-		return nil, errors.New("目录排序方式无效")
-	}
-	digest := sha256.New()
-	fmt.Fprintf(digest, "%q %q %q\n", a.Folder, a.Tag, a.Mode)
-	items := []vault.Entry{}
-	total := 0
-	e = c.store.Walk(func(p string, info fs.FileInfo) error {
-		if !supported(p) || a.Folder != "" && !strings.HasPrefix(p, strings.TrimSuffix(a.Folder, "/")+"/") {
-			return nil
-		}
-		m := vault.Entry{Path: p, Title: path.Base(p)}
-		if markdown(p) {
-			b, e := c.store.Note(p)
-			if e != nil {
-				return e
-			}
-			m = vault.Metadata(p, b)
-		}
-		if a.Tag != "" && !slices.Contains(m.Tags, a.Tag) {
-			return nil
-		}
-		m.Updated = info.ModTime().UnixMilli()
-		m.Type = strings.TrimPrefix(strings.ToLower(path.Ext(p)), ".")
-		fmt.Fprintf(digest, "%q %d %d %s\n", p, info.Size(), info.ModTime().UnixNano(), m.Revision)
-		if a.Mode == "recent" || total >= start && len(items) < a.Limit {
-			items = append(items, m)
-		}
-		total++
-		return nil
-	})
-	if e != nil {
-		return nil, e
-	}
-	stamp := fmt.Sprintf("%x", digest.Sum(nil)[:12])
-	if cursorKey != "" && (cursorKey != stamp || start >= total) {
-		return nil, errors.New("目录已变化，请重新浏览")
-	}
-	if a.Mode == "recent" {
-		slices.SortStableFunc(items, func(a, b vault.Entry) int { return cmp.Compare(b.Updated, a.Updated) })
-		items = items[min(start, total):min(total, start+a.Limit)]
-	}
-	r := result{"items": items, "total": total}
-	if start+len(items) < total {
-		r["cursor"] = strconv.Itoa(start+len(items)) + "." + stamp
 	}
 	return r, nil
 }

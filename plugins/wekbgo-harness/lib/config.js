@@ -7,7 +7,7 @@ import { access, stat, constants, realpath, opendir, open, unlink, mkdtemp, rmdi
 import { isAbsolute, join, normalize, dirname, relative, sep } from 'node:path'
 
 export const defaults = {
-  configVersion: 1, outputBudget: 131072, root: '~/WeKnowledge', windowsCompatibility: false, parser: 'auto', keepImages: true, keepTables: true, parseAll: false, parseBudget: 32,
+  configVersion: 1, listPageSize: 50, outputBudget: 131072, root: '~/WeKnowledge', windowsCompatibility: false, parser: 'auto', keepImages: true, keepTables: true, parseAll: false, parseBudget: 32,
   mineruLayout: 'auto', mineruMode: 'compatible', mineruUrl: '', mineruModel: 'MinerU-4.0', mineruCredential: '',
   mineruSkipTlsVerify: true,
   librariesInitialized: false,
@@ -56,7 +56,7 @@ export function routeNames(config, method, args = {}) {
   }
   const targets = []
   const sync = ['kb_import', 'kb_reindex', 'kb_search', 'kb_save', 'kb_update'].includes(method)
-  if (sync && ['openai', 'ollama'].includes(config.embeddingProvider)) targets.push((method === 'kb_search' ? '向量化查询及库内变更资料 · ' : '向量化资料正文 · ') + endpoint('embedding'))
+  if (sync && ['openai', 'ollama'].includes(config.embeddingProvider)) targets.push((method === 'kb_search' ? '向量化查询 · ' : '向量化资料正文 · ') + endpoint('embedding'))
   if (method === 'kb_search' && config.rerank) targets.push('重排检索片段 · ' + endpoint('rerank'))
   if (method === 'kb_import' && args.path && !/[.](pdf|png|jpe?g|bmp|tiff?|webp|gif)$/i.test(args.path)) return targets
   if (method === 'kb_import' && config.parser === 'mineru' && config.mineruMode !== 'local') {
@@ -140,6 +140,7 @@ export async function validateSettings(host, config, patch, signal) {
     if (!Object.hasOwn(defaults, name) || typeof value !== typeof defaults[name]) throw new Error('设置项无效')
     candidate[name] = value
   }
+  if (![30, 50, 100].includes(candidate.listPageSize)) throw new Error('分页数量无效')
   const compatible = candidate.parser === 'mineru' && candidate.mineruMode === 'compatible'
   if (candidate.parser === 'mineru' && candidate.mineruMode === 'cloud' && !candidate.mineruCredential) throw new Error('找不到所选凭据')
   if (candidate.parser === 'vlm' || compatible && candidate.mineruLayout === 'vision') {

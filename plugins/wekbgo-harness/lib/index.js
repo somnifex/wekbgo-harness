@@ -61,7 +61,7 @@ function runtime(ctx, config, libraries, previous, selection, deleteLibrary) {
     if (closing) throw new Error('插件已停用')
     return worker
   }
-  const route = managementRoute(config, acquire, jobs, host)
+  const route = managementRoute(config, acquire, jobs, host, getWorker)
   return { config, host, getWorker: acquire, jobs, route, async close() {
     closing = true
     // 等待取消后的事务与任务记录落盘，新实例启动前释放旧目录。
@@ -135,7 +135,7 @@ export function apply(ctx, settings) {
     for (const agent of ctx.get('agents')?.list() ?? []) sync(agent)
     const previous = config
     config = readConfig()
-    const restart = Object.keys(defaults).some(key => !['root','librariesInitialized'].includes(key) && config[key] !== previous[key])
+    const restart = Object.keys(defaults).some(key => !['root','librariesInitialized','listPageSize'].includes(key) && config[key] !== previous[key])
     if (force || restart) return releaseAll()
     // 空名录配置请求可能用旧的 ~/ 路径创建实例。重新登记绝对路径后，
     // 旧实例的会话和目录校验仍绑定原路径，不能仅凭同一磁盘位置复用。
@@ -157,6 +157,13 @@ export function apply(ctx, settings) {
       let data
       try { data = await request.json() } catch { return new Response(null, { status: 400 }) }
       const rows = libraries()
+      if (data?.op === 'overview') {
+        // 只汇总已经打开的实例，避免为了显示库卡片启动所有原生进程。
+        return Response.json({ rows: rows.flatMap(({ root, name }) => {
+          const source = runtimes.get(rootKey(root))
+          return source ? [{ root, name, ...source.route.snapshot() }] : []
+        }) }, { headers: { 'Cache-Control': 'no-store' } })
+      }
       const root = data?.root ?? config.root
       const row = rows.find(item => item.root === root)
       if (!row && !globalOps.has(data?.op)) return Response.json({ error: '知识库未登记' })
@@ -188,7 +195,7 @@ export function apply(ctx, settings) {
   for (const [method, [description, parameters]] of Object.entries(specs)) {
     registry.register(defineTool({
       name: method, description: description + '。对话仅访问已选库，library 为库编号。多选时搜索和列举可查全部，其余操作须指定一个编号。',
-      parameters: { ...parameters, library: { type: 'string' } }, timeoutMs: 900000,
+      parameters: { ...parameters, library: { type: 'string' } }, timeoutMs: ['kb_reindex','kb_import'].includes(method) ? 21600000 : 900000,
       output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
       async execute(input, exec) {
         exec.signal.throwIfAborted()
@@ -269,10 +276,14 @@ export function apply(ctx, settings) {
     }
     if (method === 'kb_update' && args.mode !== 'move') targets.push(await previewChange(run, args))
     if (channels.length || targets.length || method === 'kb_save' || method === 'kb_update' || method === 'kb_reindex') targets.unshift('知识库 · ' + config.root)
+    if (tracked && !channels.length && (!selected || selected.localOnly)) targets.push('批准后由知识库后台执行，停止对话不会取消，可在任务与索引中取消')
     await permit(host, exec, method, args, targets, channels)
     exec.signal.throwIfAborted()
-    if (tracked || method === 'kb_update' && args.mode !== 'move') {
-      const task = jobs.start(method, args, estimateResult?.info ?? { documents: 1 }, { agent: exec.agent, signal: exec.signal, selected })
+    if ((tracked || ['kb_update','kb_save'].includes(method)) && source.route.busy()) throw new Error('请等待同库任务完成')
+    if (tracked || method === 'kb_save' || method === 'kb_update' && (args.mode !== 'move' || args.confirm)) {
+      // 仅本地且已批准的导入与重建可脱离对话。外发和会话模型仍遵守撤权。
+      const detached = tracked && !channels.length && (!selected || selected.localOnly)
+      const task = jobs.start(method, args, estimateResult?.info ?? { documents: 1 }, detached ? { selected } : { agent: exec.agent, signal: exec.signal, selected })
       return task
     }
     const request = method === 'kb_search' && !config.queryExpansion ? { ...args, extensions: [] } : args

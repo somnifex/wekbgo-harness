@@ -74,7 +74,7 @@ def ocr(im):
     except ImportError:
         return []
     if not hasattr(ocr, 'engine'):
-        ocr.engine = RapidOCR()
+        ocr.engine = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
     rows, _ = ocr.engine(np.asarray(im.convert('RGB'))[:, :, ::-1])
     words = []
     for quad, text, score in rows or []:
@@ -461,7 +461,32 @@ def render_poppler(data, number):
     return result.stdout
 
 
-def pdf(data, render, emit):
+def pdf_info(data):
+    from importlib import metadata
+    try:
+        import pymupdf
+        with pymupdf.open(stream=data, filetype='pdf') as doc:
+            if doc.needs_pass:
+                raise ValueError()
+            count = len(doc)
+    except ModuleNotFoundError:
+        from pypdf import PdfReader
+        with contextlib.closing(PdfReader(io.BytesIO(data))) as doc:
+            if doc.is_encrypted:
+                raise ValueError()
+            count = len(doc.pages)
+    if not 0 < count <= 2000:
+        raise ValueError()
+    versions = [sys.version, sys.executable, shutil.which('tesseract')]
+    for module in ('pymupdf', 'pypdf', 'rapidocr-onnxruntime', 'onnxruntime', 'pillow'):
+        try:
+            versions.append(module + metadata.version(module))
+        except metadata.PackageNotFoundError:
+            pass
+    return dict(count=count, engine=versions)
+
+
+def pdf(data, render, emit, skip=''):
     if render:
         try:
             return render_pdfium(data, render)
@@ -477,16 +502,19 @@ def pdf(data, render, emit):
             if reader.is_encrypted or len(reader.pages) > 2000:
                 raise ValueError()
             for n, source in enumerate(reader.pages, 1):
+                if skip and skip[n-1] == '1':
+                    emit(page(n, '', cached=True))
+                    continue
                 text = source.extract_text(extraction_mode='layout').strip()
                 emit(page(n, text, complex=not text, review=not text))
         return
     pdf.TOOLS.mupdf_display_errors(False)
     pdf.TOOLS.mupdf_display_warnings(False)
     with pdf.open(stream=data, filetype='pdf') as doc:
-        return pdf_pages(pdf, doc, render, emit)
+        return pdf_pages(pdf, doc, render, emit, skip)
 
 
-def pdf_pages(pdf, doc, render, emit):
+def pdf_pages(pdf, doc, render, emit, skip):
     if doc.needs_pass or len(doc) > 2000 or render > len(doc):
         raise ValueError()
 
@@ -498,71 +526,83 @@ def pdf_pages(pdf, doc, render, emit):
         return png(doc[render-1])
     margins = pdf_margin(doc)
     for n, p in enumerate(doc, 1):
-        text = p.get_text('text', sort=True).strip()
-        rows = []
-        regions = []
-        rect = p.rect
-        geometry = dict(frame=n, rotation=p.rotation, crop=list(p.cropbox),
-                        scale=2100 / max(rect.width, rect.height), size=[rect.width, rect.height])
-        images, layouts, bounds, review = [], [], [], False
-        def normalize(box):
-            b = pdf.Rect(box) * p.rotation_matrix & rect
-            return [b.x0/rect.width, b.y0/rect.height, b.x1/rect.width, b.y1/rect.height]
-        blocks = p.get_text('blocks', sort=True)
-        if text and len(text) < 50000 and hasattr(p, 'find_tables'):
-            try:
-                # 旋转页直接调用 find_tables 会重置裁剪框。先用文字层坐标检测，再按原方向投影。
-                rotation = p.rotation
-                if rotation:
-                    p.set_rotation(0)
-                try:
-                    tables = p.find_tables().tables
-                finally:
-                    if rotation:
-                        p.set_rotation(rotation)
-                pics = p.get_image_info() if tables else []
-                for item in tables:
-                    values = [[v or '' for v in row] for row in item.extract()]
-                    if len(values) > 1 and len(values[0]) > 1:
-                        media, conflict = table_images(n, len(rows)+1, item, values, pics, normalize)
-                        review |= conflict
-                        images.extend(media)
-                        bounds.append(pdf.Rect(item.bbox))
-                        cols = [b[0]/rect.width for b in item.rows[0].cells if b] if not p.rotation else []
-                        above = [b[4].strip() for b in blocks if b[6] == 0 and b[4].strip()
-                                 and 0 <= item.bbox[1] - b[3] <= 36
-                                 and (b[4].strip(), round(b[1]/p.cropbox.height,2)) not in margins]
-                        title = above[-1] if above else ''
-                        cells = [[normalize(c) if c else None for c in row.cells] for row in item.rows]
-                        if not rotation:
-                            join_accounting_marks(values, cells)
-                        layouts.append(dict(box=normalize(item.bbox), columns=cols, title=title, cells=cells))
-                        rows.append(values)
-            except (RuntimeError, ValueError, IndexError):
-                pass
-        scanned = not text or text.count('\ufffd') * 5 > len(text)
-        if scanned:
-            from PIL import Image
-            with contextlib.closing(Image.open(io.BytesIO(png(p)))) as im:
-                if im.convert('L').getextrema()[0] == 255:
-                    emit(page(n, '', blank=True, geometry=geometry))
-                    continue
-                item = scan(n, im)
-                item['geometry'].update(geometry, pixels=list(im.size))
-                emit(item)
+        if skip and skip[n-1] == '1':
+            emit(page(n, '', cached=True))
             continue
-        parts, regions = pdf_lines(p, normalize, margins, bounds)
-        parts.extend((b,table(r)) for b,r in zip(bounds, rows))
-        if parts or regions:
-            # 仅检查同一位置的重复字行，重复金额或相同列表项仍按实际坐标保留。
-            positions = {(tuple(round(v,1) for v in b), s) for b,s in parts}
-            review |= len(positions) != len(parts)
-            issues = []
-            text = reading_order(parts, p.cropbox.width, issues)
-            review |= bool(issues)
-        emit(page(n, text, complex=bool(rows), review=review, images=images, geometry=geometry,
-                          regions=regions, tables=rows, tableLayouts=layouts))
-    return
+        try:
+            item = pdf_page(pdf, p, n, margins, png)
+        except (MemoryError, ModuleNotFoundError):
+            raise
+        except subprocess.TimeoutExpired:
+            item = page(n, '', review=True, issue='识别超时')
+        except Exception:
+            item = page(n, '', review=True, issue='页面解析失败')
+        emit(item)
+
+
+def pdf_page(pdf, p, n, margins, png):
+    text = p.get_text('text', sort=True).strip()
+    rows = []
+    regions = []
+    rect = p.rect
+    geometry = dict(frame=n, rotation=p.rotation, crop=list(p.cropbox),
+                    scale=2100 / max(rect.width, rect.height), size=[rect.width, rect.height])
+    images, layouts, bounds, review = [], [], [], False
+    def normalize(box):
+        b = pdf.Rect(box) * p.rotation_matrix & rect
+        return [b.x0/rect.width, b.y0/rect.height, b.x1/rect.width, b.y1/rect.height]
+    blocks = p.get_text('blocks', sort=True)
+    if text and len(text) < 50000 and hasattr(p, 'find_tables'):
+        try:
+            # 旋转页直接调用 find_tables 会重置裁剪框。先用文字层坐标检测，再按原方向投影。
+            rotation = p.rotation
+            if rotation:
+                p.set_rotation(0)
+            try:
+                tables = p.find_tables().tables
+            finally:
+                if rotation:
+                    p.set_rotation(rotation)
+            pics = p.get_image_info() if tables else []
+            for item in tables:
+                values = [[v or '' for v in row] for row in item.extract()]
+                if len(values) > 1 and len(values[0]) > 1:
+                    media, conflict = table_images(n, len(rows)+1, item, values, pics, normalize)
+                    review |= conflict
+                    images.extend(media)
+                    bounds.append(pdf.Rect(item.bbox))
+                    cols = [b[0]/rect.width for b in item.rows[0].cells if b] if not p.rotation else []
+                    above = [b[4].strip() for b in blocks if b[6] == 0 and b[4].strip()
+                             and 0 <= item.bbox[1] - b[3] <= 36
+                             and (b[4].strip(), round(b[1]/p.cropbox.height,2)) not in margins]
+                    title = above[-1] if above else ''
+                    cells = [[normalize(c) if c else None for c in row.cells] for row in item.rows]
+                    if not rotation:
+                        join_accounting_marks(values, cells)
+                    layouts.append(dict(box=normalize(item.bbox), columns=cols, title=title, cells=cells))
+                    rows.append(values)
+        except (RuntimeError, ValueError, IndexError):
+            pass
+    scanned = not text or text.count('\ufffd') * 5 > len(text)
+    if scanned:
+        from PIL import Image
+        with contextlib.closing(Image.open(io.BytesIO(png(p)))) as im:
+            if im.convert('L').getextrema()[0] == 255:
+                return page(n, '', blank=True, geometry=geometry)
+            item = scan(n, im)
+            item['geometry'].update(geometry, pixels=list(im.size))
+            return item
+    parts, regions = pdf_lines(p, normalize, margins, bounds)
+    parts.extend((b,table(r)) for b,r in zip(bounds, rows))
+    if parts or regions:
+        # 仅检查同一位置的重复字行，重复金额或相同列表项仍按实际坐标保留。
+        positions = {(tuple(round(v,1) for v in b), s) for b,s in parts}
+        review |= len(positions) != len(parts)
+        issues = []
+        text = reading_order(parts, p.cropbox.width, issues)
+        review |= bool(issues)
+    return page(n, text, complex=bool(rows), review=review, images=images, geometry=geometry,
+                      regions=regions, tables=rows, tableLayouts=layouts)
 
 
 def sheet_layout(rows, merges):
@@ -949,8 +989,16 @@ def emit_page(item, send, batch):
 
 def read_document(fmt, data, render, send, emit):
     with contextlib.redirect_stdout(io.StringIO()):
-        if fmt == 'pdf' and render == '0':
-            pdf(data,0,emit)
+        if fmt == 'components':
+            import importlib.util
+            available = lambda name: importlib.util.find_spec(name) is not None
+            emit(dict(pdf=available('pymupdf') or available('pypdf'),
+                      ocr=bool(shutil.which('tesseract')) or available('rapidocr_onnxruntime'),
+                      image=available('PIL'), vectors=available('onnxruntime') and available('tokenizers')))
+        elif fmt == 'pdfinfo':
+            emit(pdf_info(data))
+        elif fmt == 'pdf' and render.startswith('0'):
+            pdf(data,0,emit,render[1:])
         else:
             result = parse(fmt,data,int(render))
             if isinstance(result,bytes):
@@ -969,7 +1017,7 @@ def serve():
     source, target = sys.stdin.buffer, sys.stdout.buffer
     target.write(b'WKR1')
     target.flush()
-    while header := source.readline(256):
+    while header := source.readline(4096):
         request, fmt, size, render = header.decode('ascii').split()
         if not 0 < int(size) <= 128 << 20:
             return

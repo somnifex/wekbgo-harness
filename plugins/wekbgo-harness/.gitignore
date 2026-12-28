@@ -10,8 +10,11 @@
 /wekbgo-harness-*.tgz
 /wekbgo-harness-*.tgz.sha256
 /wekbgo-harness-user-guide-*.html
+/wekbgo-harness-user-guide-*.html.sha256
 /wekbgo-harness-user-guide-*.pdf
+/wekbgo-harness-user-guide-*.pdf.sha256
 /wekbgo-components-*.zip
+/wekbgo-components-*.zip.sha256
 /SHA256SUMS
 /components/wheels/
 

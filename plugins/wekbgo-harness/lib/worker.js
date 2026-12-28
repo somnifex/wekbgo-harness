@@ -164,14 +164,16 @@ export class Worker {
           continue
         }
         const reason = {
-          INDEX_FULL: '索引空间不足，请释放磁盘空间', CONFLICT: '版本冲突，请重新读取', NOT_FOUND: '未找到文件',
+          TOO_LARGE: '响应过大，请缩小范围或在本地打开原件', INDEX_FULL: '索引空间不足，请释放磁盘空间', CONFLICT: '版本冲突，请重新读取', NOT_FOUND: '未找到文件',
           BAD_PATH: '无效的知识库路径', CANCELLED: '已取消', BUSY: '知识库任务已满',
           OFFICE_MISSING: '旧版 Office 需要安装 LibreOffice',
           OFFICE_OUTPUT: '旧版 Office 转换结果无效，请检查格式或另存为新版文档',
-          READER_TIMEOUT: '本地文档转换或识别超时',
+          READER_TIMEOUT: '本地文档转换或识别超时，可从已完成页继续',
+          FORMAT: '本地文档格式无效或解析进程中断，请检查原件和组件', LIMIT: '本地文档超出解析容量，请拆分后重试',
+          CHECKPOINT: '页面断点不可用，请检查磁盘空间并重试此文件',
         }[code]
         const local = code === 'MINERU_LOCAL' && /^本地 MinerU [^\r\n]{1,70}$/.test(msg.error.message) && msg.error.message
-        task.reject(new Error(reason || local || '知识库操作失败'))
+        task.reject(Object.assign(new Error(reason || local || '知识库操作失败'), { code }))
       } else task.resolve(msg.result)
     }
   }
@@ -179,7 +181,9 @@ export class Worker {
   request(method, params, signal, timeout = 900000, progress) {
     signal?.throwIfAborted()
     if (this.closed) throw new Error('知识库进程已关闭')
-    if (this.pending.size >= 16 || this.child.stdin.writableNeedDrain) throw new Error('知识库繁忙')
+    // Windows 管道中一次任务清单就可能超过 highWaterMark。限制实际排队字节，
+    // 允许紧随清单的短记录及取消请求进入同一条有序管道。
+    if (this.pending.size >= 16 || this.child.stdin.writableLength >= MAX_FRAME) throw new Error('知识库繁忙')
     const id = randomUUID()
     const frame = JSON.stringify({ v: 1, id, method, params, track: !!progress }) + '\n'
     if (Buffer.byteLength(frame) >= MAX_FRAME) throw new Error('请求超出限制')
@@ -197,7 +201,7 @@ export class Worker {
         cancelling = true
         clearTimeout(timer)
         // 写入有可能已经提交。先等原生事务终态，避免将成功提交误报为已取消。
-        if (progress && ['kb_reindex', 'kb_import', 'kb_update'].includes(method)) {
+        if (progress && ['kb_reindex', 'kb_import', 'kb_update', 'kb_save'].includes(method)) {
           timer = setTimeout(() => task.reject(new Error('任务结果未知，请检查索引')), 10000)
         } else task.reject(signal?.reason || new Error('知识库请求超时'))
         if (!this.closed) {

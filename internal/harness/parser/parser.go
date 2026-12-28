@@ -67,6 +67,7 @@ type SuspectCell struct {
 }
 
 type Page struct {
+	Issue              string                 `json:"issue,omitempty"`
 	Suspects           []SuspectCell          `json:"suspects,omitempty"`
 	Geometry           *Geometry              `json:"geometry,omitempty"`
 	TableSpans         []TableSpan            `json:"tableSpans,omitempty"`

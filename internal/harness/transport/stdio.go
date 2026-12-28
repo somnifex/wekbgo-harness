@@ -58,15 +58,22 @@ func serve(in io.Reader, out io.Writer, run Handler, disconnect func() error) er
 	session, stop := context.WithCancel(context.Background())
 	defer stop()
 	var mu, output sync.Mutex
-	enc := json.NewEncoder(out)
 	var writeErr error
-	write := func(frame any) {
+	write := func(frame map[string]any) {
 		output.Lock()
 		defer output.Unlock()
 		if writeErr != nil {
 			return
 		}
-		if writeErr = enc.Encode(frame); writeErr != nil {
+		data, err := json.Marshal(frame)
+		// 超大页图或目录只拒绝当前请求，避免宿主因超长帧关闭整个进程。
+		if err == nil && len(data) >= 24<<20 {
+			data, err = json.Marshal(map[string]any{"v": 1, "id": frame["id"], "error": map[string]string{"code": "TOO_LARGE", "message": "响应过大"}})
+		}
+		if err == nil {
+			_, err = out.Write(append(data, '\n'))
+		}
+		if writeErr = err; writeErr != nil {
 			stop()
 			if disconnect != nil {
 				_ = disconnect()
@@ -92,8 +99,10 @@ func serve(in io.Reader, out io.Writer, run Handler, disconnect func() error) er
 		ctx context.Context
 	}
 	queue := make(chan work, 16)
-	// 目录和原文只读文件，不使用索引和预览状态。单独排队，避免等待整份文档解析。
+	// 浏览只读取文件及已提交索引，不共享模型预览状态。单独排队，避免等待整份文档解析。
 	browse := make(chan work, cap(queue))
+	records := make(chan work, cap(queue))
+	queries := make(chan work, cap(queue))
 	var workers sync.WaitGroup
 
 	process := func(items <-chan work) {
@@ -125,6 +134,14 @@ func serve(in io.Reader, out io.Writer, run Handler, disconnect func() error) er
 					code, err = "OFFICE_MISSING", parser.ErrOfficeMissing
 				case errors.Is(err, parser.ErrOfficeOutput):
 					code, err = "OFFICE_OUTPUT", parser.ErrOfficeOutput
+				case errors.Is(err, parser.ErrCheckpoint):
+					code, err = "CHECKPOINT", parser.ErrCheckpoint
+				case errors.Is(err, parser.ErrFormat):
+					code, err = "FORMAT", parser.ErrFormat
+				case errors.Is(err, parser.ErrLimit):
+					code, err = "LIMIT", parser.ErrLimit
+				case errors.Is(err, parser.ErrStartupTimeout):
+					code, err = "READER_START_TIMEOUT", parser.ErrStartupTimeout
 				case errors.Is(err, parser.ErrReaderTimeout):
 					code, err = "READER_TIMEOUT", parser.ErrReaderTimeout
 				case search.IsFull(err):
@@ -142,7 +159,9 @@ func serve(in io.Reader, out io.Writer, run Handler, disconnect func() error) er
 			}
 		}
 	}
-	workers.Add(2)
+	workers.Add(4)
+	go process(records)
+	go process(queries)
 	go process(queue)
 	go process(browse)
 	scan := bufio.NewScanner(in)
@@ -167,7 +186,11 @@ func serve(in io.Reader, out io.Writer, run Handler, disconnect func() error) er
 			mu.Unlock()
 			send(r.ID, nil, "BUSY", "任务队列已满", 0)
 		} else {
-			ctx, cancel := context.WithTimeout(session, 15*time.Minute)
+			limit := 15 * time.Minute
+			if r.Method == "kb_import" || r.Method == "kb_reindex" {
+				limit = 6 * time.Hour
+			}
+			ctx, cancel := context.WithTimeout(session, limit)
 			if r.Track {
 				id := r.ID
 				ctx = progress.With(ctx, func(event progress.Event) {
@@ -181,7 +204,11 @@ func serve(in io.Reader, out io.Writer, run Handler, disconnect func() error) er
 			}
 			active[r.ID] = cancel
 			mu.Unlock()
-			if disconnect != nil && (r.Method == "kb_list" || r.Method == "kb_read") {
+			if disconnect != nil && r.Method == "kb_record" {
+				records <- work{r, ctx}
+			} else if disconnect != nil && r.Method == "kb_search" {
+				queries <- work{r, ctx}
+			} else if disconnect != nil && (r.Method == "kb_components" || r.Method == "kb_list" || r.Method == "kb_read" || r.Method == "kb_render" || r.Method == "kb_original") {
 				browse <- work{r, ctx}
 			} else {
 				queue <- work{r, ctx}
@@ -193,6 +220,8 @@ func serve(in io.Reader, out io.Writer, run Handler, disconnect func() error) er
 	}
 	close(queue)
 	close(browse)
+	close(records)
+	close(queries)
 	workers.Wait()
 	return errors.Join(scan.Err(), writeErr)
 }

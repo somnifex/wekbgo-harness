@@ -208,6 +208,12 @@ func (c *Core) preflight(ctx context.Context, a args) (any, error) {
 		return nil, vault.ErrConflict
 	}
 	out := result{"revision": rev, "size": len(data)}
+	if strings.EqualFold(filepath.Ext(a.Path), ".pdf") && a.Mode != "vision" {
+		if count, _, err := parser.PDFInfo(ctx, data); err == nil {
+			out["pages"] = count
+		}
+		return out, ctx.Err()
+	}
 	switch strings.ToLower(filepath.Ext(a.Path)) {
 	case ".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif":
 		doc, err := parser.Parse(ctx, a.Path, data, parser.Options{Mode: "local"})

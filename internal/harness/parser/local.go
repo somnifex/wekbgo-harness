@@ -42,7 +42,11 @@ func localEnv() []string {
 	return env
 }
 func runLocal(ctx context.Context, format string, b []byte, page int) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	limit := 5 * time.Minute
+	if format == "pdf" && page == 0 {
+		limit = 6 * time.Hour
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	if py := os.Getenv("WEKBGO_PYTHON"); py != "" {
 		return runReader(ctx, py, format, b, page)
@@ -72,9 +76,11 @@ func runLocal(ctx context.Context, format string, b []byte, page int) ([]byte, e
 var errDependency = errors.New("本地文档解析组件缺失")
 
 var (
-	ErrOfficeMissing = errors.New("旧版 Office 需要安装 LibreOffice")
-	ErrOfficeOutput  = errors.New("旧版 Office 转换结果无效，请检查格式或另存为新版文档")
-	ErrReaderTimeout = errors.New("本地文档转换或识别超时")
+	ErrCheckpoint     = errors.New("页面断点缺失或写入失败，请检查磁盘并重试整件")
+	ErrOfficeMissing  = errors.New("旧版 Office 需要安装 LibreOffice")
+	ErrOfficeOutput   = errors.New("旧版 Office 转换结果无效，请检查格式或另存为新版文档")
+	ErrStartupTimeout = errors.New("本地文档解析器启动超时，请检查 Python 组件")
+	ErrReaderTimeout  = errors.New("本地文档转换或识别超时")
 )
 
 type readerProcess struct {
@@ -96,7 +102,9 @@ type readerPool struct {
 
 var localReader = readerPool{slot: make(chan struct{}, 1), timeout: 30 * time.Second}
 
-func CloseReader() { localReader.close() }
+var previewReader = readerPool{slot: make(chan struct{}, 1), timeout: 30 * time.Second}
+
+func CloseReader() { localReader.close(); previewReader.close() }
 func (pool *readerPool) close() {
 	pool.slot <- struct{}{}
 	defer func() { <-pool.slot }()
@@ -140,6 +148,9 @@ func (pool *readerPool) start(py string) error {
 	return nil
 }
 func runReader(ctx context.Context, py, format string, data []byte, page int) ([]byte, error) {
+	if page > 0 || format == "pdfinfo" || format == "components" {
+		return previewReader.run(ctx, py, format, data, page)
+	}
 	return localReader.run(ctx, py, format, data, page)
 }
 func (pool *readerPool) run(ctx context.Context, py, format string, data []byte, page int) ([]byte, error) {
@@ -165,7 +176,22 @@ func (pool *readerPool) run(ctx context.Context, py, format string, data []byte,
 		p.idle.Stop()
 	}
 	cancel := context.AfterFunc(ctx, p.terminate)
-	out, err := p.exchange(format, data, page)
+	stream, _ := ctx.Value(streamKey{}).(*pdfStream)
+	if format != "pdf" || page != 0 {
+		stream = nil
+	}
+	window := 5 * time.Minute
+	if p.serial == 0 {
+		window = 30 * time.Second
+	}
+	idle := time.AfterFunc(window, p.terminate)
+	out, err := p.exchange(format, data, page, stream, idle)
+	if !idle.Stop() && ctx.Err() == nil {
+		err = ErrReaderTimeout
+		if p.serial == 0 {
+			err = ErrStartupTimeout
+		}
+	}
 	if !cancel() || err != nil {
 		pool.stop()
 		if ctx.Err() != nil {
@@ -183,7 +209,7 @@ func (pool *readerPool) run(ctx context.Context, py, format string, data []byte,
 	})
 	return out, nil
 }
-func (p *readerProcess) exchange(format string, data []byte, page int) ([]byte, error) {
+func (p *readerProcess) exchange(format string, data []byte, page int, stream *pdfStream, idle *time.Timer) ([]byte, error) {
 	if p.serial == 0 {
 		if _, err := io.WriteString(p.input, script); err != nil {
 			return nil, errDependency
@@ -192,17 +218,28 @@ func (p *readerProcess) exchange(format string, data []byte, page int) ([]byte, 
 		if _, err := io.ReadFull(p.output, hello[:]); err != nil || string(hello[:]) != "WKR1" {
 			return nil, errDependency
 		}
+		if !idle.Reset(5 * time.Minute) {
+			idle.Stop()
+			return nil, ErrStartupTimeout
+		}
 	}
 	p.serial++
-	if _, err := fmt.Fprintf(p.input, "%d %s %d %d\n", p.serial, format, len(data), page); err != nil {
+	var skip string
+	if stream != nil {
+		skip = string(stream.skip)
+	}
+	if _, err := fmt.Fprintf(p.input, "%d %s %d %d%s\n", p.serial, format, len(data), page, skip); err != nil {
 		return nil, ErrFormat
 	}
 	if _, err := p.input.Write(data); err != nil {
 		return nil, ErrFormat
 	}
-	return readFrames(p.output, p.serial, page)
+	return receiveFrames(p.output, p.serial, page, stream, idle)
 }
 func readFrames(r io.Reader, serial uint32, page int) ([]byte, error) {
+	return receiveFrames(r, serial, page, nil, nil)
+}
+func receiveFrames(r io.Reader, serial uint32, page int, stream *pdfStream, idle *time.Timer) ([]byte, error) {
 	var buf bytes.Buffer
 	count, begin, parts := 0, 0, 0
 	if page == 0 {
@@ -281,6 +318,25 @@ func readFrames(r io.Reader, serial uint32, page int) ([]byte, error) {
 			return nil, ErrFormat
 		}
 		count++
+		if stream != nil {
+			payload, err := stream.receive(count, buf.Bytes()[begin:])
+			if err != nil {
+				return nil, err
+			}
+			if payload != nil {
+				if begin+len(payload) > maxResult-2 {
+					return nil, ErrLimit
+				}
+				buf.Truncate(begin)
+				buf.Write(payload)
+			}
+		}
+		if idle != nil {
+			if !idle.Reset(5 * time.Minute) {
+				idle.Stop()
+				return nil, ErrReaderTimeout
+			}
+		}
 	}
 }
 func readLocal(ctx context.Context, format string, b []byte) ([]Page, error) {

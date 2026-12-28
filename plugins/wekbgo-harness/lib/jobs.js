@@ -5,6 +5,7 @@ import { visionImport } from './vision.js'
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const latest = hash('latest-job-v1')
+const recent = hash('recent-imports-v1')
 const active = job => job?.state === '进行中'
 const visualFile = /[.](pdf|png|jpe?g|bmp|tiff?|webp|gif)$/i
 export const usesVision = (config, path) => visualFile.test(path) && (config.parser === 'vlm' || config.parser === 'mineru' && config.mineruMode === 'compatible' && config.mineruLayout === 'vision')
@@ -12,13 +13,13 @@ const mb = size => (size / 1048576).toFixed(2) + ' MB'
 
 export async function estimate(config, method, args, run) {
   if (method === 'kb_import') {
-    const info = await run('kb_preflight', { path: args.path, revision: args.revision, confirm: config.parseAll })
+    const info = await run('kb_preflight', { path: args.path, revision: args.revision, confirm: config.parseAll, ...(usesVision(config, args.path) && { mode: 'vision' }) })
     const lines = [mb(info.size)]
     if (visualFile.test(args.path)) {
       lines.push(info.pages ? info.pages + ' 页' : '页数待核实')
       if (config.parser === 'mineru' && config.mineruMode === 'cloud') lines.push('最多上传 ' + config.parseBudget + ' 片')
       if (usesVision(config, args.path) || config.parser === 'mineru' && config.mineruMode === 'compatible') {
-        lines.push(info.pages ? '增强 ' + info.selected + ' 页' : '增强范围待核实', '最多调用 ' + config.parseBudget + ' 次')
+        lines.push(Number.isInteger(info.selected) ? '增强 ' + info.selected + ' 页' : '增强范围待核实', '最多调用 ' + config.parseBudget + ' 次')
         if (usesVision(config, args.path)) lines.push('最多输出 ' + config.outputBudget + ' 词元')
       }
     }
@@ -40,18 +41,37 @@ export function createJobs(config, getWorker, host = {}) {
   let current, running, controller, signature, stopped = false
   const record = async (mode, key, value, signal) => (await getWorker()).request('kb_record', { mode, key, record: value }, signal, 10000)
   const snapshot = () => current && structuredClone(current)
+  // 导入面板关闭后仍可从文件行回到最近的解析记录。完整报告按任务编号单独保存。
+  let history
+  async function imports() {
+    if (!history) {
+      const saved = await record('get', recent)
+      history ??= Array.isArray(saved) ? saved.slice(0, 200) : []
+    }
+    return history
+  }
   async function status(id) {
     if (current && (!id || id === current.id)) return snapshot()
     const job = await record('get', id ? hash(['job', id]) : latest)
     if (current && !id) return snapshot()
-    if (!job?.id || !['kb_import','kb_reindex','kb_update'].includes(job.method) || id && id !== job.id) return null
+    if (!job?.id || !['kb_import','kb_reindex','kb_update','kb_save'].includes(job.method) || id && id !== job.id) return null
     if (active(job)) job.state = '已中断'
     return job
   }
-  async function save(job) {
+  let writes = Promise.resolve()
+  function save(job) {
+    job.sequence++
+    job.updated = Date.now()
     const value = structuredClone(job)
-    await record('put', hash(['job', job.id]), value)
-    await record('put', latest, value)
+    value.persistence = '已保存'
+    const write = async () => {
+      await record('put', hash(['job', job.id]), value)
+      await record('put', latest, value)
+      if (job.sequence === value.sequence) job.persistence = '已保存'
+    }
+    job.persistence = '保存中'
+    writes = writes.catch(() => {}).then(write).catch(error => { job.persistence = '保存失败'; throw error })
+    return writes
   }
   function cancel(id) {
     if (active(current) && id === current.id) controller.abort()
@@ -66,13 +86,17 @@ export function createJobs(config, getWorker, host = {}) {
     signature = identity
     controller = new AbortController()
     const signal = exec?.signal ? AbortSignal.any([exec.signal, controller.signal]) : controller.signal
-    const job = current = { id: randomUUID(), method, mode: args.mode, path: args.path, revision: args.revision, state: '进行中',
-      stage: method === 'kb_import' ? '解析' : method === 'kb_update' ? '更新' : '扫描', done: 0, total: info.pages || info.documents || 0, started: Date.now(),
+    let lastSaved = Date.now()
+    const job = current = { schema: 2, sequence: 0, batch: exec?.batch, attempt: exec?.attempt, id: randomUUID(), method, mode: args.mode, path: args.path, revision: args.revision, state: '进行中',
+      stage: method === 'kb_import' ? '解析' : method === 'kb_update' || method === 'kb_save' ? '更新' : '扫描', done: 0, total: info.pages || info.documents || 0, started: Date.now(),
+      scope: args.page ? '第 ' + args.page + ' 页' : args.refresh ? '全部页面' : undefined,
+      queuedMs: exec?.queued ? Date.now() - exec.queued : 0,
       calls: 0, cached: 0, embeddings: 0, reused: 0, outputTokens: 0,
       usage: { inputTokens: 0, outputTokens: 0, inputReports: 0, outputReports: 0 } }
     function progress(event) {
       if (signal.aborted || !active(job)) return
       if (event.stage === '向量化') {
+        job.stage = '向量化'
         job.embeddings += event.calls || 0
         job.reused += event.cached || 0
         return
@@ -91,8 +115,17 @@ export function createJobs(config, getWorker, host = {}) {
         job.usage.outputTokens += event.usage.outputTokens
       }
       if (event.total) { job.done = event.done; job.total = event.total }
+      if (event.stage === '逐页解析') {
+        job.lastPage = event.done
+        job.scanMs = (job.scanMs || 0) + (event.scanMs || 0)
+        job.writeMs = (job.writeMs || 0) + (event.writeMs || 0)
+        if (Date.now() - lastSaved > 1200 || event.done === event.total) {
+          lastSaved = Date.now()
+          save(job).catch(() => {})
+        }
+      }
     }
-    const run = async (op, params) => (await getWorker()).request(op, params, signal, 900000, progress)
+    const run = async (op, params) => (await getWorker()).request(op, params, signal, ['kb_import','kb_reindex'].includes(op) ? 21600000 : 900000, progress)
     const checkpoint = {
       ref: (key, item, layout) => ({ key, page: item.page, layout, digest: hash([args.revision, key, Buffer.from(JSON.stringify(item)).toString('base64')]) }),
       load: async key => {
@@ -118,37 +151,53 @@ export function createJobs(config, getWorker, host = {}) {
         }
         signal.throwIfAborted()
         const result = await run(method, request)
+        if (result.revision) job.revision = result.revision
         // 最终对账在本地执行。只清除有冲突的页，保留已通过的断点。
         for (const ref of request.pageRefs || []) {
           if (result.review?.includes(ref.page)) {
             try { await record('remove', ref.key) } catch { job.warning = '待复核页缓存清理失败' }
           }
         }
-        job.report = { indexed: Number(result.indexed), review: result.review, engine: result.engine, pages: result.pages }
+        job.report = { indexed: Number(result.indexed), review: result.review, engine: result.engine, pages: result.pages, indexedPages: result.indexedPages, issues: result.issues, sources: result.sources, timing: result.timing }
         job.done = job.total = method === 'kb_reindex' ? result.indexed ?? job.total : result.pages || job.total || 1
-        if (method === 'kb_update') {
+        if (method === 'kb_update' || method === 'kb_save') {
+          job.path = result.path || job.path
           job.revision = result.revision
           job.warning = result.warning
         }
-        job.state = result.indexed === false && result.review?.length ? '待复核' : '已完成'
+        job.state = Array.isArray(result.review) && result.review.length ? '待复核' : '已完成'
         return { ...result, jobId: job.id, calls: job.calls, usage: { ...job.usage }, outputTokens: job.outputTokens, cacheHits: job.cached, embedded: job.embeddings, reused: job.reused }
       } catch (err) {
         const uncertain = /结果未知|连接中断/.test(err.message)
-        job.state = uncertain ? '已中断' : signal.aborted ? '已取消' : '失败'
+        job.state = stopped || uncertain ? '已中断' : signal.aborted ? '已取消' : '失败'
         if (!signal.aborted && (err.code === 'PARSE_BUDGET' || Number.isInteger(err.reviewPage))) {
           job.state = '待复核'
           if (Number.isInteger(err.reviewPage)) job.report = { review: [err.reviewPage] }
         }
-        job.reason = uncertain ? '请检查索引状态' : signal.aborted ? undefined : /^(解析预算|模型图片|视觉模型|请选择支持|请在会话|版本冲突|知识库操作|页面图像|文档版本|转录结果|版面结果|索引空间|本地 MinerU |本地文档|旧版 Office)/.test(err.message) ? err.message.slice(0, 80) : '检查原件与模型配置'
+        job.errorCode = err.code
+        job.reason = stopped ? '知识库运行时已关闭，请核对后重试' : uncertain ? '请检查索引状态' : signal.aborted ? undefined : /^(模型返回无效向量|向量维度|解析预算|模型图片|视觉模型|请选择支持|请在会话|版本冲突|知识库操作|知识库繁忙|页面图像|文档版本|转录结果|版面结果|索引空间|本地 MinerU |本地文档|页面断点|旧版 Office)/.test(err.message) ? err.message.slice(0, 80) : '检查原件与模型配置'
         throw err
       } finally {
         job.ended = Date.now()
-        try { await save(job) } catch { job.warning = '任务状态未保存' }
+        try {
+          await save(job)
+          if (method === 'kb_import' && job.revision) {
+            const { path, revision, id, state } = job
+            const previous = (await imports()).find(row => row.path === path && row.revision === revision)
+            const attempts = previous ? [previous.id, ...(previous.attempts || [])].slice(0, 10) : []
+            history = [{ path, revision, id, state, attempts, started: job.started, ended: job.ended, pages: job.report?.pages }, ...(await imports()).filter(row => row.path !== path).slice(0, 199)]
+            await record('put', recent, history)
+          }
+        } catch {
+          job.persistence = '保存失败'
+          job.warning = '任务记录未完整保存，请核对原件与索引后恢复'
+          await save(job).catch(() => {})
+        }
         running = undefined
       }
     }
     running = execute()
     return running
   }
-  return { start, status, snapshot, cancel, async close() { stopped = true; controller?.abort(); await running?.catch(() => {}) } }
+  return { start, status, snapshot, imports, cancel, async close() { stopped = true; controller?.abort(); await running?.catch(() => {}) } }
 }

@@ -79,9 +79,14 @@ func TestPendingRevision(t *testing.T) {
 	if len(r.Results) != 0 {
 		t.Fatal(r)
 	}
+	r, e = x.Search(ctx, Query{Query: "旧金额", Folder: "资料"})
+	must(t, e)
+	if len(r.Results) != 0 {
+		t.Fatal("受限检索暴露了待发布版本", r)
+	}
 	state, e := x.Inspect(ctx)
 	must(t, e)
-	if state["pending"] != 1 || state["queries"] != uint64(1) {
+	if state["pending"] != 1 || state["queries"] != uint64(2) {
 		t.Fatal(state)
 	}
 	versions, e := x.Versions(ctx)

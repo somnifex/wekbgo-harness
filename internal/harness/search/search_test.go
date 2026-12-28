@@ -66,6 +66,39 @@ func TestScopedHybrid(t *testing.T) {
 		}
 	}
 }
+
+func TestExactPhraseAcrossPunctuationAndCandidateLimit(t *testing.T) {
+	x := setup(t)
+	ctx := t.Context()
+	query := "well, flow rate; which were agreed"
+	docs := make([]Document, 0, 90)
+	for i := range 80 {
+		// Each term is frequent in the decoys, but the precise consecutive sequence is absent.
+		body := strings.Repeat("well flow rate agreed which rate flow well ", 24) + fmt.Sprint(i)
+		docs = append(docs, Document{Path: fmt.Sprintf("Archive/%03d.md", i), Revision: "r1", Title: "Archive", Pages: []Page{{Page: 1, Text: body}}})
+	}
+	docs = append(docs, Document{Path: "Reports/target.md", Revision: "r1", Title: "Target", Pages: []Page{{Page: 22, Text: "well, flow rate; which were agreed"}}})
+	must(t, x.Rebuild(ctx, docs))
+	for _, folder := range []string{"", "Reports"} {
+		for _, keywordOnly := range []bool{true, false} {
+			r, err := x.Search(ctx, Query{Query: query, Folder: folder, KeywordsOnly: keywordOnly, Limit: 10})
+			must(t, err)
+			if len(r.Results) == 0 {
+				t.Fatalf("folder %q keywordOnly=%v returned no results", folder, keywordOnly)
+			}
+			if h := r.Results[0]; h.Path != "Reports/target.md" || h.Page != 22 {
+				t.Fatalf("exact phrase lost across punctuation or candidate limit in folder %q keywordOnly=%v: %#v", folder, keywordOnly, r.Results)
+			}
+		}
+	}
+	r, err := x.Search(ctx, Query{Query: query, Folder: "Archive", KeywordsOnly: true, Limit: 10})
+	must(t, err)
+	for _, h := range r.Results {
+		if h.Path == "Reports/target.md" {
+			t.Fatalf("folder filter leaked exact phrase: %#v", r.Results)
+		}
+	}
+}
 func TestPublishAndRollback(t *testing.T) {
 	x := setup(t)
 	c := t.Context()

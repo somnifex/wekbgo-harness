@@ -59,6 +59,7 @@ p:has(img):has(+p img){margin-right:2%}
  main,section{padding:0;border:none}section+section{break-before:page}
  h1{font-size:26pt}h2{font-size:19pt}a{color:#245f53}
  img{max-height:89mm;object-fit:contain;width:auto}
+ section:has(img[alt*="关闭已修改"]) img,section:has(img[alt*="BGE"]) img{max-height:74mm}
  p:has(>img){break-inside:avoid}
  td,th{padding:.47em .6em}tr,pre,blockquote{break-inside:avoid}
 }

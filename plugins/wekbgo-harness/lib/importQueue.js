@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { estimate, usesVision } from './jobs.js'
+import { check } from './tools.js'
 
 const pageSize = 128
 const key = suffix => createHash('sha256').update('import-queue-v1:' + suffix).digest('hex')
@@ -7,15 +8,15 @@ const retryable = new Set(['failed', 'interrupted', 'cancelled', 'review'])
 const outcomes = { 已完成: 'done', 待复核: 'review', 已取消: 'cancelled', 已中断: 'interrupted' }
 
 // 每库一条队列。分段写入，避免大清单超过原生记录上限；每项结束只更新其所在页。
-export function createImportQueue(config, getWorker, jobs) {
+export function createImportQueue(config, getWorker, jobs, recordWorker = getWorker) {
   let loading
   async function record(mode, suffix, value) {
-    return (await getWorker()).request('kb_record', { mode, key: key(suffix), record: value }, undefined, 10000)
+    return (await recordWorker()).request('kb_record', { mode, key: key(suffix), record: value }, undefined, 10000)
   }
   function snapshot(batch) {
     if (!batch) return { entries: [], running: false }
     const job = jobs.snapshot()
-    return { id: batch.id, root: config.root, running: batch.running, warning: batch.warning,
+    return { id: batch.id, root: config.root, attempt: batch.attempt, approved: batch.approved, started: batch.started, running: batch.running, warning: batch.warning,
       entries: batch.entries.map(({ index, path, size, state, reason, saved, jobId }) => ({
         index, path, size, state, reason, saved, jobId,
         ...(state === 'running' && jobId && jobId === job?.id && { stage: job.stage, done: job.done, total: job.total }),
@@ -23,7 +24,7 @@ export function createImportQueue(config, getWorker, jobs) {
   }
   async function savePage(batch, offset) {
     const entries = batch.entries.slice(offset, offset + pageSize).map(({ path, size, state, reason, saved, jobId }) => ({
-      path, size, state, reason, revision: saved?.revision, jobId,
+      path, size, state, reason, revision: saved?.revision, original: saved?.path, jobId,
     }))
     await record('put', batch.id + ':' + offset, { entries })
   }
@@ -31,7 +32,7 @@ export function createImportQueue(config, getWorker, jobs) {
     const previous = await record('get', 'latest')
     const count = batch.entries.length
     for (let i = 0; i < count; i += pageSize) await savePage(batch, i)
-    await record('put', 'latest', { id: batch.id, count })
+    await record('put', 'latest', { id: batch.id, count, attempt: batch.attempt, schema: 2 })
     batch.persisted = true
     if (previous?.id && previous.id !== batch.id) await clear(previous, false).catch(() => {})
   }
@@ -46,9 +47,20 @@ export function createImportQueue(config, getWorker, jobs) {
     for (let i = 0; i < meta.count; i += pageSize) {
       const page = await record('get', meta.id + ':' + i)
       if (page?.entries?.length !== Math.min(pageSize, meta.count - i)) return
-      for (const { path, size, state, reason, revision, jobId } of page.entries) {
+      for (const { path, size, state, reason, revision, original, jobId } of page.entries) {
         if (typeof path !== 'string') return
-        const saved = revision && { path: '资料/' + path, revision }
+        if (revision && (!/^[0-9a-f]{64}$/.test(revision) || original && original !== path && original !== '资料/' + path)) return
+        const saved = revision && { path: original || '资料/' + path, revision }
+        if (saved) {
+          try { check('kb_import', saved) } catch { return }
+        }
+        if (state === 'running' && saved && jobId) {
+          const job = await jobs.status(jobId)
+          if (job?.path === saved.path && job.revision === saved.revision && outcomes[job.state]) {
+            entries.push({ index: entries.length, path, size, saved, jobId, reason: job.reason, state: outcomes[job.state] })
+            continue
+          }
+        }
         entries.push({ index: entries.length, path, size, reason, saved, jobId,
           state: ['running', 'queued', 'waiting'].includes(state) ? 'interrupted' : state })
       }
@@ -60,13 +72,16 @@ export function createImportQueue(config, getWorker, jobs) {
     const worker = await getWorker()
     const { info } = await estimate(config, 'kb_import', item.saved, (op, args) => worker.request(op, args, signal))
     signal.throwIfAborted()
-    const selected = usesVision(config, item.path) ? { provider: config.visionProvider, model: config.visionModel } : undefined
-    const task = jobs.start('kb_import', item.saved, info, { signal, selected })
+    if (info.revision !== item.saved.revision) throw new Error('版本冲突')
+    const selected = usesVision(config, item.saved.path) ? { provider: config.visionProvider, model: config.visionModel } : undefined
+    const task = jobs.start('kb_import', item.saved, info, { signal, selected, queued: batch.queued, batch: batch.id, attempt: batch.attempt }).catch(() => {})
     item.jobId = jobs.snapshot().id
+    await savePage(batch, item.index - item.index % pageSize).catch(() => { batch.warning = '清单未保存，任务仍在运行' })
     await task.catch(() => {}) // 以事务结算后的任务状态为准，包括取消和待复核。
     const result = await jobs.status(item.jobId)
     item.state = outcomes[result?.state] || 'failed'
-    item.reason = result ? result.reason || '' : '任务状态不可用'
+    if (result?.warning) batch.warning = result.warning
+    item.reason = result ? result.reason || (result.report?.review?.length ? result.report.review.length + ' 页待复核' : '') : '任务状态不可用'
   }
   async function run(batch) {
     try {
@@ -75,17 +90,19 @@ export function createImportQueue(config, getWorker, jobs) {
         if (item.state !== 'queued') continue
         item.state = 'running'; item.reason = ''; item.jobId = undefined
         try { await execute(batch, item) }
-        catch { item.state = batch.stopped ? 'cancelled' : 'failed'; item.reason = batch.stopped ? '' : '请检查原件与解析设置' }
+        catch { item.state = batch.interrupted ? 'interrupted' : batch.stopped ? 'cancelled' : 'failed'; item.reason = batch.stopped ? '' : '请检查原件与解析设置' }
         await savePage(batch, item.index - item.index % pageSize).catch(() => { batch.warning = '任务状态未保存' })
       }
       if (batch.stopped) {
-        for (const item of batch.entries) if (item.state === 'queued') item.state = 'cancelled'
+        for (const item of batch.entries) if (item.state === 'queued') item.state = batch.interrupted ? 'interrupted' : 'cancelled'
         await save(batch).catch(() => { batch.warning = '任务状态未保存' })
       }
     } finally { batch.running = false }
   }
   async function start(batch, indexes) {
     batch.approved = false
+    batch.interrupted = false
+    batch.queued = Date.now()
     batch.running = true
     batch.warning = ''
     batch.controller = new AbortController()
@@ -94,16 +111,18 @@ export function createImportQueue(config, getWorker, jobs) {
       if (indexes.has(item.index) && item.saved && (item.state === 'waiting' || retryable.has(item.state))) item.state = 'queued'
       else if (item.state === 'waiting') { item.state = 'failed'; item.reason = '上传失败' }
     }
-    try { await save(batch) }
+    const ready = save(batch)
+    batch.task = ready.then(() => run(batch), () => {})
+    try { await ready }
     catch (err) {
       for (const item of batch.entries) if (item.state === 'queued') item.state = 'interrupted'
       batch.running = false
       throw err
     }
-    batch.task = run(batch)
   }
-  function cancel(batch) {
+  function cancel(batch, interrupted = false) {
     if (!batch) return
+    batch.interrupted = interrupted
     batch.stopped = true
     batch.controller?.abort()
     if (!batch.running) {

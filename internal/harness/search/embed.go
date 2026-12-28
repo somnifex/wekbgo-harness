@@ -92,8 +92,18 @@ func localVector(text string) []float32 {
 		}
 		v[x%uint32(len(v))] += sign
 	}
+	// 短文本中的特征可能恰好相消，仅在本地编码时用整段文本回退。
+	nonzero := false
 	for i, x := range v {
-		v[i] = float32(math.Asinh(float64(x)))
+		if x != 0 {
+			nonzero = true
+			v[i] = float32(math.Asinh(float64(x)))
+		}
+	}
+	if !nonzero {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(text))
+		v[h.Sum32()%uint32(len(v))] = 1
 	}
 	return v
 }

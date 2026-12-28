@@ -6,7 +6,7 @@ import { webcrypto } from 'node:crypto'
 import { managementRoute } from '../lib/management.js'
 import { defaults } from '../lib/config.js'
 
-const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8').split('// DSH 的 Web 客户端')[0]
+const source = readFileSync(new URL('../bin/client.js', import.meta.url), 'utf8').split('// DSH 的 Web 客户端')[0]
 const { createImportQueue, collectImportFiles } = runInNewContext(source + ';({createImportQueue,collectImportFiles})', {
   crypto: webcrypto, Uint8Array, AbortController, AbortSignal, File, btoa, setTimeout,
 })
@@ -58,7 +58,7 @@ function fixture(config = {}, intercept) {
   async function raw(op, args = {}, options = {}) {
     const response = await route.fetch(new Request('http://localhost/api/wekbgo-harness', {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ op, args, session: options.session ?? session }), signal: options.signal,
+      body: JSON.stringify({ op, args, consent: options.consent, session: options.session ?? session }), signal: options.signal,
     }))
     return response.json()
   }
@@ -240,4 +240,120 @@ test('拖拽目录读取所有分页，保留层级、隐藏项和读取失败�
   assert.equal(result.skipped[0].path, '资料包/不可读')
   const fallback = await collectImportFiles({ dataTransfer: { files: [file('纯文件.md')] } })
   assert.equal(fallback.files[0].name, '纯文件.md')
+})
+
+test('确认与启动丢失回执，复用同一次提交且只解析一次', async () => {
+  const api = fixture(); await api.init()
+  const lost = new Set(['importApprove', 'importStart'])
+  let state
+  const queue = createImportQueue({ signal: new AbortController().signal, change: value => { state = value },
+    async request(op, args, signal) {
+      const result = await api.request(op, args, signal)
+      if (lost.delete(op)) throw new TypeError('断开')
+      return result
+    },
+  })
+  await queue.prepare([file('样例.md')]); await queue.start()
+  await settle(queue, () => state)
+  assert.equal(state.rows[0].state, 'done')
+  assert.equal(lost.size, 0)
+  assert.equal(api.calls.filter(call => call.op === 'kb_import').length, 1)
+  assert.equal(api.calls.filter(call => call.mode === 'finish').length, 1)
+})
+
+test('离页只继续解析已保存部分，清理未完成分片，重复通知无副作用', async () => {
+  const api = fixture(); await api.init()
+  const files = ['甲.md', '乙.md'].map(path => ({ path, size: 3 }))
+  const { id: batch } = await api.request('importPlan', { files })
+  await api.request('importApprove', { batch, attempt: 'first' })
+  const start = index => api.request('upload', { mode: 'start', name: files[index].path, size: 3, batch, index })
+  const { id } = await start(0)
+  await api.request('upload', { mode: 'append', id, offset: 0, data: btoa('abc') })
+  await api.request('upload', { mode: 'finish', id, revision: 'a'.repeat(64) })
+  await start(1)
+  let state
+  const queue = createImportQueue({ request: api.request, signal: new AbortController().signal, change: value => { state = value } })
+  await queue.refresh()
+  assert.equal(state.phase, 'pending')
+  for (let i = 0; i < 2; i++) await api.request('importCancel', { batch, uploadOnly: true, leave: true })
+  await queue.refresh(); await settle(queue, () => state)
+  assert.deepEqual(Array.from(state.rows, row => row.state), ['done', 'interrupted'])
+  assert.equal(api.uploads.size, 0)
+  assert.equal(api.calls.filter(call => call.op === 'kb_import').length, 1)
+  await api.restart()
+  const restored = await api.request('importState')
+  assert.deepEqual(restored.entries.map(row => row.state), ['done', 'interrupted'])
+})
+
+test('预检跨页双向检测文件和目录冲突', async () => {
+  for (const names of [['a.md','a.md/b.md'], ['a.md/b.md','a.md']]) {
+    const api = fixture(); await api.init()
+    const files = Array.from({ length: 251 }, (_, i) => ({ path: i === 0 ? names[0] : i === 250 ? names[1] : i + '.md', size: 1 }))
+    const plan = await api.request('importPlan', { files })
+    assert.equal(plan.entries[0].state, 'waiting')
+    assert.equal(plan.entries[250].state, 'skipped')
+  }
+})
+
+test('关闭结果并重启后，按版本找到较早的待复核文件，不能借另一任务读取页面', async () => {
+  const api = fixture({}, (op, args) => {
+    if (op === 'kb_import' && args.path.endsWith('.pdf')) return { indexed:false, review:[1] }
+    if (op === 'kb_list') return args.jobs
+    if (op === 'kb_render') return { image:'aW1hZ2U=' }
+  })
+  await api.init()
+  let state
+  const queue = createImportQueue({ request: api.request, signal: new AbortController().signal, change: value => { state = value } })
+  await queue.prepare([file('泵.pdf'),file('检查.md')]); await queue.start(); await settle(queue, () => state)
+  const { id: batch, entries } = await api.request('importState')
+  await api.request('importDismiss', { batch })
+  await api.restart()
+  const path = '资料/泵.pdf'
+  const jobs = await api.request('kb_list', {})
+  assert.equal(jobs[path].id, entries[0].jobId)
+  assert.equal(jobs[path].state, '待复核')
+  assert.equal((await api.request('review', { path, id:jobs[path].id, page:1 })).image, 'aW1hZ2U=')
+  assert.ok((await api.raw('review', { path, id:entries[1].jobId, page:1 })).error)
+})
+
+test('文件批处理绑定实例及清单，部分冲突不中止后续操作，明确取消停止余项', async () => {
+  const barrier = Promise.withResolvers(), entered = Promise.withResolvers()
+  const api = fixture({}, async (op, args) => {
+    if (op !== 'kb_file') return
+    if (args.confirm && args.path === '1.md') throw new Error('版本冲突')
+    if (args.confirm && args.path === '2.md') { entered.resolve(); await barrier.promise }
+    return { revision: 'b'.repeat(64) }
+  })
+  await api.init()
+  const args = { mode:'trash', files:['1.md','2.md','3.md'].map(path => ({ path })) }
+  const first = await api.raw('documents', args)
+  await api.restart()
+  assert.ok((await api.raw('documents',args,{ consent:first.token })).error)
+  const { token: consent } = await api.raw('documents', args)
+  assert.ok((await api.raw('documents',{...args, files:args.files.slice(1)}, { consent })).error)
+  const { data } = await api.raw('documents', args, { consent })
+  await entered.promise
+  assert.match((await api.raw('importPlan', { files:[{ path:'4.md',size:1 }] })).error, /等待/)
+  await api.request('stopDocuments',{ id:data.id }); barrier.resolve()
+  await tick()
+  const result = await api.request('documentStatus')
+  assert.equal(result.running, false)
+  assert.match(result.rows[0].state, /失败/)
+  assert.deepEqual(result.rows.slice(1).map(r => r.state), ['已完成','已取消'])
+  assert.ok((await api.raw('documents', args, { consent })).error)
+  await api.restart()
+  assert.deepEqual(await api.request('documentStatus'), result)
+})
+
+test('笔记写入确认与内容绑定，原件已存但索引失败时保留提示', async () => {
+  const api = fixture({}, op => op === 'kb_save' ? { revision:'v', indexed:false, warning:'已保存，索引未更新' } : undefined)
+  await api.init()
+  const args = { path:'Inbox/新.md',content:'原文' }
+  const preview = await api.raw('kb_save',args)
+  assert.ok((await api.raw('kb_save',{...args,content:'其他'}, { consent:preview.token })).error)
+  const { token:consent } = await api.raw('kb_save',args)
+  const response = await api.raw('kb_save',args,{ consent })
+  assert.match(response.data.warning,/已保存/)
+  assert.equal(api.calls.filter(row => row.op === 'kb_save').length,1)
+  assert.ok((await api.raw('kb_save',args,{ consent })).error)
 })

@@ -12,6 +12,10 @@ import (
 )
 
 type Entry struct {
+	Size  int64  `json:"size,omitempty"`
+	State string `json:"state,omitempty"`
+	JobID string `json:"jobId,omitempty"`
+
 	Type     string   `json:"type,omitempty"`
 	Path     string   `json:"path"`
 	Title    string   `json:"title"`
@@ -178,8 +182,8 @@ func (s *Store) relocate(from, to, rev string) error {
 	if e := s.Link(from, to); e != nil {
 		return e
 	}
-	b, e := s.Note(from)
-	if e != nil || Hash(b) != rev {
+	digest, e := s.digest(from)
+	if e != nil || digest != rev {
 		_ = s.Remove(to)
 		return ErrConflict
 	}

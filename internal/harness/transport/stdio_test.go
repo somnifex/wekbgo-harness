@@ -101,3 +101,19 @@ func TestSessionOutputClosed(t *testing.T) {
 		t.Fatal("输出断连后仍在等待输入")
 	}
 }
+
+func TestOversizedResponseDoesNotDisconnect(t *testing.T) {
+	in := strings.NewReader(`{"id":"x","v":1,"method":"kb_render"}
+{"id":"y","v":1,"method":"kb_list"}
+`)
+	var out bytes.Buffer
+	err := Serve(in, &out, func(_ context.Context, m string, _ json.RawMessage) (any, error) {
+		if m == "kb_render" {
+			return strings.Repeat("x", 24<<20), nil
+		}
+		return "ok", nil
+	})
+	if err != nil || out.Len() > 512 || !strings.Contains(out.String(), "TOO_LARGE") || !strings.Contains(out.String(), "ok") {
+		t.Fatal(err, out.Len())
+	}
+}

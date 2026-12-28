@@ -1,6 +1,6 @@
 // 先执行 npm pack，再用已安装的 DeepSeek Harness 桌面版离线验证插件。
 import { spawnSync, spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
@@ -233,11 +233,25 @@ try {
   }
   launch('install')
   if (upgradeFrom) {
+    // 原件、索引、历史和设置一并备份，旧版验证只使用独立还原的副本。
+    const backup = join(dir, 'backup')
+    const before = readFileSync(patch, 'utf8')
+    cpSync(join(dir, 'vault'), backup, { recursive: true })
     cli('plugin', '--profile', 'smoke', 'add', tarball)
     const installed = join(dir, 'profiles/smoke/node_modules', pkg.name, 'package.json')
     assert.equal(JSON.parse(readFileSync(installed)).version, pkg.version)
     launch('restart')
     console.log('旧版原地升级后，原有配置、笔记、任务和检索通过')
+    const upgraded = readFileSync(patch, 'utf8')
+    const restored = join(dir, 'restored')
+    cpSync(backup, restored, { recursive: true })
+    cli('plugin', '--profile', 'smoke', 'add', upgradeFrom)
+    writeFileSync(patch, before.replace(JSON.stringify(join(dir,'vault')), JSON.stringify(restored)))
+    launch('restart')
+    assert.deepEqual(readFileSync(join(restored,'收件箱','设备检查.md')), readFileSync(join(backup,'收件箱','设备检查.md')))
+    cli('plugin', '--profile', 'smoke', 'add', tarball)
+    writeFileSync(patch, upgraded)
+    console.log('旧版独立恢复备份后，原件、任务和检索通过')
   }
   launch('rollback')
   launch('restart')

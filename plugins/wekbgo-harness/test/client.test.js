@@ -34,7 +34,7 @@ function clientHarness({ fetch = async () => response({ ok: true }) } = {}) {
       instance.effects.push(() => { previous?.cleanup?.(); instance.hooks[slot] = { deps, cleanup: effect() } })
     },
   }
-  runInNewContext(readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'), {
+  runInNewContext(readFileSync(new URL('../bin/client.js', import.meta.url), 'utf8'), {
     window: { __ModuleLoader__: { load: value => { entry = value } }, confirm: () => true },
     fetch, AbortController, AbortSignal,
   })
@@ -90,7 +90,7 @@ test('配置页按模式展示字段，保留草稿并检查修改版本', async
       return [state[slot], next => { state[slot] = typeof next === 'function' ? next(state[slot]) : next }]
     },
   }
-  runInNewContext(readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'), {
+  runInNewContext(readFileSync(new URL('../bin/client.js', import.meta.url), 'utf8'), {
     window: { __ModuleLoader__: { load: value => { entry = value } }, confirm: () => true },
     AbortController, AbortSignal,
   })

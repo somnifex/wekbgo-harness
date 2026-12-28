@@ -4,15 +4,15 @@
 
 ## 版本与附件
 
-插件版本以 [package.json](../../plugins/wekbgo-harness/package.json) 为准。根目录 `VERSION`、前端版本和 Swagger 契约属于独立服务端，不随插件升级。**0.3.0** 的目标平台为 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。本版准备主包、两种格式的[用户手册](user-guide.md)和校验清单。
+插件版本以 [package.json](../../plugins/wekbgo-harness/package.json) 为准。根目录 `VERSION`、前端版本和 Swagger 契约属于独立服务端，不随插件升级。**0.5.0** 的目标平台为 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。本版准备主包、两种格式的[用户手册](user-guide.md)和校验清单。
 
 发布附件在仓库根目录按 `dist/wekbgo-harness/<版本号>/` 存放，不纳入 Git。每个版本的目录独立，不能用旧版的 `SHA256SUMS` 校验新包。
 
 | 附件 | 内容 |
 | --- | --- |
-| `wekbgo-harness-0.3.0.tgz` | DSH 插件、原生程序、两份技能、中文 BGE 模型及许可 |
-| `wekbgo-harness-user-guide-0.3.0.html` | 独立 HTML，内嵌操作截图，可离线阅读 |
-| `wekbgo-harness-user-guide-0.3.0.pdf` | A4 用户手册，带目录、书签和页码 |
+| `wekbgo-harness-0.5.0.tgz` | DSH 插件、原生程序、两份技能、中文 BGE 模型及许可 |
+| `wekbgo-harness-user-guide-0.5.0.html` | 独立 HTML，内嵌操作截图，可离线阅读 |
+| `wekbgo-harness-user-guide-0.5.0.pdf` | A4 用户手册，带目录、书签和页码 |
 | `wekbgo-components-win-x64-cp312.zip` | 可选的本地文档、OCR 和向量依赖，适用于 DSH 桌面版 CPython 3.12 |
 | `SHA256SUMS` | 当前目录待分发附件的 SHA-256 摘要 |
 
@@ -25,7 +25,10 @@
 node scripts/build-harness-guide.mjs
 Set-Location plugins/wekbgo-harness
 npm pack
+node test/install-smoke.mjs
+$env:WEKBGO_UPGRADE_FROM = (Resolve-Path "../../dist/wekbgo-harness/0.4.0/wekbgo-harness-0.4.0.tgz").Path
 node test/install-smoke.mjs --web
+Remove-Item Env:WEKBGO_UPGRADE_FROM
 ~~~
 
 3. 完整检查需要 Windows、DSH 桌面版、Chrome、`playwright-core` 和前端的 `marked`。不带 `--web` 只能覆盖基础安装流程，不能替代会话选库和浏览器验收。按[手册维护](../../CONTRIBUTING.md#插件手册维护)检查截图及两种离线格式。其余测试见[专项回归](README.md#复现)。
@@ -61,8 +64,8 @@ Copy-Item -LiteralPath $files -Destination $out
 
 - [ ] 从最终目录重新校验每个附件。核对[验证记录](README.md#交付范围)中的字节数、摘要、实际验证范围和已知限制。
 - [ ] 运行 `git status --short --untracked-files=all` 和 `git diff --check`。确认新增源码、技能、许可、测试和文档截图齐全，附件和临时目录没有进入 Git。
-- [ ] 正式发布时将更新日志中的“待发布”改为实际发布日期。发行说明列出兼容平台、升级步骤、已知限制及回退方法，只附上已通过检查的文件和对应的 `SHA256SUMS`。
+- [ ] 正式发布时将更新日志中的“待发布”改为实际发布日期，同步更新项目首页、验证记录和下载链接。发行说明列出兼容平台、升级步骤、已知限制及回退方法，只附上已通过检查的文件和对应的 `SHA256SUMS`。
 
-升级前停用插件，备份 DSH 配置和每个知识库的完整目录。若需回退，先单独保存升级后新增的资料，再停用当前插件并在独立目录恢复升级前的配置和数据，使用旧版核对笔记、原件和索引。仅变更向量模型时可参照[索引回退](../../plugins/wekbgo-harness/README.md#向量检索)恢复上一代检索配置。
+升级前等待后台任务完成，停用插件，备份 DSH 配置和每个知识库的完整目录。若需回退到 0.4.0 或 0.3.0，先在 0.5.0 中恢复回收站里要保留的文件，单独保存升级后新增的资料，先将需保留的本地草稿保存为笔记。停用当前插件，在独立目录恢复升级前的配置和数据，用旧版核对笔记、原件和索引。仅变更向量模型时可参照[索引回退](../../plugins/wekbgo-harness/README.md#向量检索)恢复上一代检索配置。
 
-0.3.0 的新配置默认目录为 `~/WeKnowledge`，旧配置中已保存的目录继续生效。此前依赖隐式默认目录的用户，可在设置中选择原来的 `~/Knowledge`。Windows 兼容模式默认关闭，保存开关会重启知识库进程，应在当前任务完成后操作。公开发布前先核对[已知问题](README.md#已知问题)，将本次验证记录存入对应版本的历史文档后再开始下一版。
+新配置默认目录为 `~/WeKnowledge`，旧配置中已保存的目录继续生效。此前依赖隐式默认目录的用户，可在设置中选择原来的 `~/Knowledge`。Windows 兼容模式默认关闭，保存开关会重启知识库进程，应在当前任务完成后操作。公开发布前先核对[已知问题](README.md#已知问题)，将本次验证记录存入对应版本的历史文档后再开始下一版。

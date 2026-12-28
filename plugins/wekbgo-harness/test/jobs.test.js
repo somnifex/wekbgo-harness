@@ -236,3 +236,33 @@ test('本地对账失败只重试冲突页，保留其余页的断点', async ()
   assert.equal((await run()).cacheHits, 3)
   assert.deepEqual(calls, [1, 2, 3, 2])
 })
+
+test('管理页显式指定视觉模型，不依赖当前会话，历史任务可按路径和编号找回', async () => {
+  const { create, calls } = fixture()
+  const jobs = create({})
+  const exec = { selected: { provider: 'synthetic', model: 'a' } }
+  const { jobId } = await jobs.start('kb_import', { path: '设备.pdf', revision: 'rev' }, { pages: 3 }, exec)
+  assert.deepEqual(calls, [1,2,3])
+  assert.equal((await create({}).imports())[0].id, jobId)
+  assert.equal((await create({}).status(jobId)).path, '设备.pdf')
+})
+
+test('会话撤权与关库分别结算为取消和中断，关库后拒绝新任务', async () => {
+  for (const close of [true, false]) {
+    const started = Promise.withResolvers()
+    const ctl = new AbortController()
+    const jobs = createJobs(defaults, async () => ({ async request(op, args, signal) {
+      if (op === 'kb_record') return null
+      started.resolve()
+      await new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once:true }))
+    } }))
+    const task = jobs.start('kb_reindex', {}, {}, { signal: ctl.signal })
+    const failure = assert.rejects(task)
+    await started.promise
+    if (close) await jobs.close()
+    else ctl.abort()
+    await failure
+    assert.equal(jobs.snapshot().state, close ? '已中断' : '已取消')
+    if (close) assert.throws(() => jobs.start('kb_reindex', {}, {}), /停用/)
+  }
+})

@@ -1,6 +1,6 @@
 {
   "name": "wekbgo-harness",
-  "version": "0.3.0",
+  "version": "0.5.0",
   "description": "DeepSeek Harness 本地多知识库插件，支持按会话选库、混合检索和原文核对",
   "homepage": "https://github.com/somnifex/wekbgo-harness#readme",
   "repository": {
@@ -14,7 +14,7 @@
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
-    "./client": "./lib/client.js",
+    "./client": "./bin/client.js",
     "./package.json": "./package.json"
   },
   "files": ["lib", "skills", "bin", "model", "cordis.patch.yml", "LICENSE", "LICENSE-WeKnora"],
@@ -24,5 +24,5 @@
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": { "inject": ["@deepseek-ai/dsh-client-ui-plugin-manager"], "platform": "web" }
   },
-  "scripts": { "test": "node --test test/*.test.js", "build": "node pack.js", "prepack": "npm run build" }
+  "scripts": { "test": "node build-client.mjs && node --test test/*.test.js", "build": "node pack.js", "prepack": "npm run build" }
 }

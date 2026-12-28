@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Apply both filters before limiting either candidate list. In particular
@@ -59,14 +60,42 @@ func collect(ctx context.Context, tx *sql.Tx, q Query, query string, vector []by
 		}
 		return rows.Err()
 	}
+	// 无过滤的常规检索直接使用 FTS 和向量索引。把所有块编号传入
+	// FTS 的 rowid IN 会使 SQLite 对每个块重做全文匹配。
 	f, t := q.Folder, q.Tag
+	var pending bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pending)").Scan(&pending); err != nil {
+		return err
+	}
+	filtered := pending || f != "" || t != ""
+	var filters []any
+	if filtered {
+		filters = []any{f, f, f, t, t}
+	}
 	if expr := match(query); expr != "" {
-		if e := fetch("SELECT rowid,bm25(lex,5,3,2,1) FROM lex WHERE lex MATCH ? AND rowid IN ("+scope+") ORDER BY 2,1 LIMIT ?", false, expr, f, f, f, t, t, k); e != nil {
-			return e
+		stmt := "SELECT rowid,bm25(lex,5,3,2,1) FROM lex WHERE lex MATCH ?"
+		if filtered {
+			stmt += " AND EXISTS (" + scope + " AND c.id=lex.rowid)"
+		}
+		stmt += " ORDER BY 2,1 LIMIT ?"
+		lex := func(expr string) error { return fetch(stmt, false, append(append([]any{expr}, filters...), k)...) }
+		// 和写入时使用相同的分词规则，保证逗号、换行等分隔的连续短语有机会进入候选集。
+		tokens := terms(query, false)
+		if len(tokens) > 1 && len(tokens) <= 128 {
+			if err := lex(`"` + strings.Join(tokens, " ") + `"`); err != nil {
+				return err
+			}
+		}
+		if err := lex(expr); err != nil {
+			return err
 		}
 	}
 	if len(vector) > 0 {
-		return fetch("SELECT rowid,distance FROM ann WHERE embedding MATCH ? AND k=? AND rowid IN ("+scope+") ORDER BY distance", true, vector, k, f, f, f, t, t)
+		stmt := "SELECT rowid,distance FROM ann WHERE embedding MATCH ? AND k=?"
+		if filtered {
+			stmt += " AND rowid IN (" + scope + ")"
+		}
+		return fetch(stmt+" ORDER BY distance", true, append([]any{vector, k}, filters...)...)
 	}
 	return nil
 }
@@ -176,7 +205,7 @@ func (x *Index) query(ctx context.Context, q Query) (Result, error) {
 		}
 		return a > b
 	})
-	top := q.Limit
+	top := max(64, q.Limit)
 	if !q.KeywordsOnly && x.m.rankURL != "" {
 		top = max(top, 30)
 	}
@@ -207,6 +236,37 @@ func (x *Index) query(ctx context.Context, q Query) (Result, error) {
 	if e = tx.Commit(); e != nil {
 		return res, e
 	}
+	// 先按连续短语匹配程度稳定排序，保留相同级别内原有的融合顺序。
+	normalize := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if unicode.IsSpace(r) || unicode.IsPunct(r) {
+				return -1
+			}
+			return unicode.ToLower(r)
+		}, s)
+	}
+	phrase := normalize(q.Query)
+	if len([]rune(phrase)) > 1 {
+		var groups [4][]Hit
+		for _, h := range res.Results {
+			text := normalize(h.Snippet)
+			level := 0
+			switch {
+			case strings.Contains(normalize(h.Title), phrase):
+				level = 3
+			case strings.Contains(text, phrase) || strings.Contains(normalize(h.Heading), phrase):
+				level = 2
+				if strings.Count(h.Snippet, "…") > 3 || strings.Contains(h.Snippet, ".....") {
+					level = 1
+				}
+			}
+			groups[level] = append(groups[level], h)
+		}
+		res.Results = res.Results[:0]
+		for i := len(groups) - 1; i >= 0; i-- {
+			res.Results = append(res.Results, groups[i]...)
+		}
+	}
 	if q.KeywordsOnly {
 		res.Warning = "仅检索已索引且原文未变的内容，未执行向量检索或重排"
 	} else if reranked, err := x.m.rerank(ctx, q.Query, res.Results); err != nil {
@@ -214,7 +274,37 @@ func (x *Index) query(ctx context.Context, q Query) (Result, error) {
 	} else {
 		res.Results = reranked
 	}
-	res.Results = MergeAdjacent(res.Results)
+	unique := res.Results[:0]
+	for _, h := range res.Results {
+		duplicate := false
+		for _, prev := range unique {
+			if h.Path != prev.Path || h.Page != prev.Page || h.Sheet != prev.Sheet || h.Page == 0 {
+				continue
+			}
+			if h.Kind == "ocr" || prev.Kind == "ocr" {
+				if (h.Kind == "" || h.Kind == "ocr") && (prev.Kind == "" || prev.Kind == "ocr") {
+					left, right := normalize(h.Snippet), normalize(prev.Snippet)
+					if len(left) > 0 && len(right) > 0 && (strings.Contains(left, right) || strings.Contains(right, left)) {
+						duplicate = true
+						break
+					}
+				}
+				continue
+			}
+			if h.Kind != "" || prev.Kind != "" {
+				continue
+			}
+			overlap := min(h.End, prev.End) - max(h.Start, prev.Start)
+			if h.Snippet == prev.Snippet || overlap > 0 && overlap*5 >= 4*min(h.End-h.Start, prev.End-prev.Start) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			unique = append(unique, h)
+		}
+	}
+	res.Results = MergeAdjacent(unique)
 	res.Results = res.Results[:min(len(res.Results), q.Limit)]
 	current, e = getState(ctx, x.db)
 	if e != nil {

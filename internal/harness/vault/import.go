@@ -49,7 +49,7 @@ func (s *Store) BeginUpload(name string, size int64) (*Upload, error) {
 }
 
 func (s *Store) beginUpload(name string, size int64, ttl time.Duration) (*Upload, error) {
-	if UploadPath(name) != nil || size <= 0 || size > 128<<20 {
+	if UploadPath(name) != nil || size <= 0 || size > 128<<20 || strings.EqualFold(path.Ext(name), ".md") && size > MaxNote {
 		return nil, ErrPath
 	}
 	p := "资料/" + name

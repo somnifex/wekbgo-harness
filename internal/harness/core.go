@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 var imageReference = regexp.MustCompile(`!\[[^\]]*\]\((?:attachment:|wekbgo://)[^)]*\)`)
@@ -21,6 +22,7 @@ var ErrSearchInit = errors.New("检索初始化失败")
 
 type Core struct {
 	store      *vault.Store
+	catalog    map[string]fileMetadata
 	index      *search.Index
 	previewDoc parser.Artifact
 	probes     map[string]any
@@ -83,6 +85,13 @@ func (c *Core) document(ctx context.Context, p string) (parser.Artifact, error) 
 	if e != nil {
 		return parser.Artifact{}, e
 	}
+	if strings.EqualFold(path.Ext(p), ".pdf") {
+		var cached parser.Artifact
+		if data, err := c.store.Cache(p); err == nil && json.Unmarshal(data, &cached) == nil && cached.Hash == vault.Hash(b) && cached.Version == 1 && retained(cached) {
+			return cached, nil
+		}
+		return parser.Artifact{}, parser.ErrReview
+	}
 	return c.parse(ctx, args{Path: p}, b, false)
 }
 func (c *Core) parse(ctx context.Context, a args, b []byte, explicit bool) (parser.Artifact, error) {
@@ -128,6 +137,9 @@ func (c *Core) parse(ctx context.Context, a args, b []byte, explicit bool) (pars
 
 	return doc, nil
 }
+func retained(doc parser.Artifact) bool {
+	return doc.OmitImages == (os.Getenv("WEKBGO_KEEP_IMAGES") == "false") && doc.OmitTables == (os.Getenv("WEKBGO_KEEP_TABLES") == "false")
+}
 func (c *Core) parseOriginal(ctx context.Context, a args, b []byte, explicit bool) (parser.Artifact, error) {
 	rev := vault.Hash(b)
 	var doc parser.Artifact
@@ -135,7 +147,7 @@ func (c *Core) parseOriginal(ctx context.Context, a args, b []byte, explicit boo
 		return doc, vault.ErrConflict
 	}
 	if !explicit && !markdown(a.Path) {
-		if data, e := c.store.Cache(a.Path); e == nil && json.Unmarshal(data, &doc) == nil && doc.Hash == rev && doc.Version == 1 && doc.Text != "" && doc.OmitImages == (os.Getenv("WEKBGO_KEEP_IMAGES") == "false") && doc.OmitTables == (os.Getenv("WEKBGO_KEEP_TABLES") == "false") {
+		if data, e := c.store.Cache(a.Path); e == nil && json.Unmarshal(data, &doc) == nil && doc.Hash == rev && doc.Version == 1 && (doc.Text != "" || len(doc.Review) > 0) && retained(doc) {
 			return doc, nil
 		}
 	}
@@ -157,6 +169,9 @@ func (c *Core) parseOriginal(ctx context.Context, a args, b []byte, explicit boo
 			}
 			o.MaxRequests -= a.LayoutCalls
 		}
+	}
+	if explicit && strings.EqualFold(path.Ext(a.Path), ".pdf") && len(a.Pages) == 0 && (o.Mode == "local" || o.Mode == "auto" || o.Mode == "") {
+		return c.parsePDF(ctx, a, b, o, rev)
 	}
 	doc, e := parser.Parse(ctx, a.Path, b, o)
 	if len(a.Pages) == 0 {
@@ -210,6 +225,29 @@ func (c *Core) preview(ctx context.Context, a args) (any, error) {
 	if a.Revision != "" && a.Revision != rev {
 		return nil, vault.ErrConflict
 	}
+	if a.Mode == "original" && strings.EqualFold(path.Ext(a.Path), ".pdf") {
+		page := max(1, a.Page)
+		count, _, err := parser.PDFInfo(ctx, b)
+		if err != nil {
+			return nil, err
+		}
+		if page > count {
+			return nil, parser.ErrFormat
+		}
+		image, err := parser.Render(ctx, a.Path, b, page)
+		if err != nil {
+			return nil, err
+		}
+		r := result{"image": image, "page": page, "pages": count, "revision": rev}
+		var cached parser.Artifact
+		if raw, e := c.store.Cache(a.Path); e == nil && json.Unmarshal(raw, &cached) == nil && cached.Hash == rev && cached.Version == 1 && retained(cached) && len(cached.Pages) == count {
+			pg := cached.Pages[page-1]
+			r["suspects"] = pg.Suspects
+			r["text"] = pg.Text
+			r["blank"] = pg.Blank
+		}
+		return r, nil
+	}
 	if c.previewDoc.Hash != rev {
 		doc, err := parser.Parse(ctx, a.Path, b, parser.Options{Mode: "local"})
 		if err != nil && !errors.Is(err, parser.ErrReview) {
@@ -259,7 +297,7 @@ func (c *Core) preview(ctx context.Context, a args) (any, error) {
 }
 func (c *Core) prepare(ctx context.Context, a args, b []byte, explicit bool) (search.Document, parser.Artifact, error) {
 	doc, e := c.parse(ctx, a, b, explicit)
-	if e != nil {
+	if e != nil && !(errors.Is(e, parser.ErrReview) && len(doc.Review) > 0) {
 		return search.Document{}, doc, e
 	}
 	d := search.Document{Path: a.Path, Revision: vault.Hash(b), Title: strings.TrimSuffix(path.Base(a.Path), path.Ext(a.Path))}
@@ -284,15 +322,12 @@ func (c *Core) prepare(ctx context.Context, a args, b []byte, explicit bool) (se
 			}
 		}
 		for _, region := range p.Regions {
-			if region.Margin {
+			if region.Margin || len(region.Characters) > 0 && strings.Contains(p.Text, strings.TrimSpace(region.Text)) {
 				continue
 			}
 			page.Regions = append(page.Regions, search.Region{Kind: "ocr", Text: region.Text, Box: region.Box})
 		}
 		d.Pages = append(d.Pages, page)
-	}
-	if len(d.Pages) == 0 {
-		return d, doc, parser.ErrReview
 	}
 	if !markdown(a.Path) {
 		latest, e := c.source(a.Path)
@@ -307,16 +342,31 @@ func (c *Core) prepare(ctx context.Context, a args, b []byte, explicit bool) (se
 			return d, doc, e
 		}
 	}
+	if len(d.Pages) == 0 {
+		return d, doc, parser.ErrReview
+	}
 	return d, doc, ctx.Err()
 }
 func (c *Core) ingest(ctx context.Context, a args) (any, error) {
+	started := time.Now()
 	b, e := c.source(a.Path)
 	if e != nil {
 		return nil, e
 	}
+	read := time.Now()
 	d, art, e := c.prepare(ctx, a, b, true)
+	parsed := time.Now()
+	summary := func(indexed int) result {
+		r := pageSummary(art, vault.Hash(b), indexed)
+		r["timing"] = map[string]int64{"read": read.Sub(started).Milliseconds(), "parse": parsed.Sub(read).Milliseconds(), "index": time.Since(parsed).Milliseconds()}
+		r["path"] = a.Path
+		return r
+	}
 	if errors.Is(e, parser.ErrReview) && len(art.Review) > 0 {
-		return result{"path": a.Path, "revision": vault.Hash(b), "pages": len(art.Pages), "review": art.Review, "engine": art.Engine, "indexed": false}, nil
+		if err := c.index.Remove(ctx, a.Path); err != nil {
+			return nil, err
+		}
+		return summary(0), nil
 	}
 	if e != nil {
 		return nil, e
@@ -324,7 +374,7 @@ func (c *Core) ingest(ctx context.Context, a args) (any, error) {
 	if e = c.index.Upsert(ctx, d); e != nil {
 		return nil, e
 	}
-	return result{"path": a.Path, "revision": d.Revision, "pages": len(art.Pages), "review": art.Review, "engine": art.Engine, "indexed": true}, nil
+	return summary(len(d.Pages)), nil
 }
 
 type syncReport struct {
@@ -385,6 +435,14 @@ func (c *Core) scan(ctx context.Context, batch *[]search.Document) (syncReport, 
 			}
 			r.Review[p] = art.Review
 		}
+		if errors.Is(e, parser.ErrReview) && len(art.Review) > 0 {
+			if batch != nil {
+				return errors.New("存在无法解析的文档，已保留旧索引。请先检查原件或解析组件")
+			}
+			delete(versions, p)
+			r.Skipped = append(r.Skipped, p)
+			return nil
+		}
 		if e != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -405,9 +463,6 @@ func (c *Core) scan(ctx context.Context, batch *[]search.Document) (syncReport, 
 		return r, e
 	}
 	if batch != nil {
-		if len(r.Skipped) > 0 {
-			return r, errors.New("存在无法解析的文档，已保留旧索引。请先检查原件或解析组件")
-		}
 		return r, nil
 	}
 	for p := range versions {
@@ -426,41 +481,57 @@ func (c *Core) query(ctx context.Context, a args) (any, error) {
 		return nil, errors.New("未知检索方式")
 	}
 	keyword := a.Mode == "keyword"
-	var r syncReport
-	var e error
-	if !keyword {
-		r, e = c.scan(ctx, nil)
-		if e != nil {
-			return nil, e
-		}
-	}
 	res, e := c.index.Search(ctx, search.Query{Query: a.Query, KeywordsOnly: keyword, Extensions: a.Extensions, Limit: a.Limit, Folder: a.Folder, Tag: a.Tag})
 	if e != nil {
 		return nil, e
 	}
 	out := result{"mode": res.Mode, "warning": res.Warning}
-	if keyword {
-		// 关键词模式不刷新索引，逐一剔除已删除或被修改的资料。
-		valid := res.Results[:0]
-		for _, h := range res.Results {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if b, err := c.source(h.Path); err == nil && vault.Hash(b) == h.Revision {
-				valid = append(valid, h)
-			}
+	// 两种查询均仅读已提交索引，同一路径在一次查询中只校验一次。
+	valid := res.Results[:0]
+	revisions := map[string]string{}
+	for _, hit := range res.Results {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		res.Results = valid
-		state, err := c.index.Inspect(ctx)
+		if _, ok := revisions[hit.Path]; !ok {
+			revisions[hit.Path], _ = c.store.Revision(hit.Path)
+		}
+		if hit.Revision != "" && revisions[hit.Path] == hit.Revision {
+			valid = append(valid, hit)
+		}
+	}
+	res.Results = valid
+	if keyword {
+		state, err := c.index.QueryStatus(ctx)
 		if err != nil {
 			return nil, err
 		}
-		for _, key := range []string{"missing", "pending", "rebuild"} {
-			out[key] = state[key]
+		for key, value := range state {
+			out[key] = value
 		}
-	} else {
-		out["sync"] = r
 	}
 	out["results"] = res.Results
 	return out, nil
+}
+
+func localIndex() bool {
+	switch os.Getenv("WEKBGO_EMBEDDING_PROVIDER") {
+	case "", "local", "bge":
+		return true
+	}
+	return false
+}
+func (c *Core) refreshOne(ctx context.Context, p string) error {
+	if !localIndex() {
+		return ErrSearchInit
+	}
+	b, e := c.source(p)
+	if e != nil {
+		return e
+	}
+	d, _, e := c.prepare(ctx, args{Path: p}, b, false)
+	if e != nil {
+		return e
+	}
+	return c.index.Upsert(ctx, d)
 }

@@ -15,7 +15,7 @@ import (
 	"unicode/utf8"
 )
 
-const maxNote = 16 << 20
+const MaxNote = 16 << 20
 
 var ErrConflict = errors.New("文件已变化，请重新读取后确认")
 var ErrPath = errors.New("请使用知识库内的相对路径")
@@ -78,7 +78,7 @@ func (s *Store) Load(p string, limit int64) ([]byte, error) {
 	}
 	return b, e
 }
-func (s *Store) Note(p string) ([]byte, error) { return s.Load(p, maxNote) }
+func (s *Store) Note(p string) ([]byte, error) { return s.Load(p, MaxNote) }
 func (s *Store) Walk(fn func(string, fs.FileInfo) error) error {
 	return fs.WalkDir(s.FS(), ".", func(p string, d fs.DirEntry, e error) error {
 		if e != nil {
@@ -133,7 +133,7 @@ func (s *Store) Save(p string, b []byte, revision string) (string, error) {
 	if s.Check(p) != nil || !strings.EqualFold(path.Ext(p), ".md") {
 		return "", ErrPath
 	}
-	if len(b) > maxNote || len(strings.TrimSpace(string(b))) == 0 || !utf8.Valid(b) {
+	if len(b) > MaxNote || len(strings.TrimSpace(string(b))) == 0 || !utf8.Valid(b) {
 		return "", errors.New("笔记为空、过大或编码无效")
 	}
 	if revision != "" {

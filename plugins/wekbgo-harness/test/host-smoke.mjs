@@ -85,8 +85,32 @@ try {
   const restored = await run('kb_update', { path, mode: 'restore', expectedHash: updated.revision, version: original.revision })
   assert.equal(restored.revision, original.revision)
   assert.equal((await run('kb_read', { path })).revision, original.revision)
+  const manage = async (op, args, session) => (await route.fetch(new Request('http://localhost' + route.path, {
+    method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify({ op, args, root, session }),
+  }))).json()
+  const { instance } = await manage('librarySession')
+  const plan = await manage('importPlan', { files:[{ path:'待上传.md', size:3 }] }, instance)
+  const batch = plan.data.id
+  await manage('importApprove', { batch }, instance)
+  await assert.rejects(run('kb_reindex', {}), /同库任务/)
+  await assert.rejects(run('kb_save', { path:'不应创建.md', content:'占用' }), /同库任务/)
+  await manage('importCancel', { batch }, instance)
   await run('kb_import', { path })
-  await run('kb_reindex', {})
+  // 已批准且无需外发的重建由库负责。对话被释放后，管理页仍可观察终态。
+  const task = run('kb_reindex', {})
+  const aborted = assert.rejects(task, /对话知识库选择已更改/)
+  let state
+  for (let i = 0; i < 150; i++) {
+    state = await manage('status')
+    if (state.method === 'kb_reindex') break
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.equal(state.method, 'kb_reindex')
+  events.get('agent/disposed')({ agent })
+  await aborted
+  assert.equal((await manage('status')).state, '已完成')
+  events.get('agent/created')({ agent })
+  await choose([a])
   assert.equal((await run('kb_list', { tag: '设备' })).total, 1)
   assert.equal((await run('kb_inspect', {})).notes, 1)
   const chat = async (method, args) => JSON.parse(await tools.get(method).execute(args, { agent, signal: AbortSignal.timeout(15000) }))

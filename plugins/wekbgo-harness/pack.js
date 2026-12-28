@@ -1,4 +1,5 @@
 import './model.js'
+import './build-client.mjs'
 import { createHash } from 'node:crypto'
 import { constants, copyFileSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, rmSync, rmdirSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
