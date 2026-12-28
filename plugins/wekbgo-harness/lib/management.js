@@ -5,6 +5,7 @@ import { probeVision } from './vision.js'
 import { check } from './tools.js'
 import { checkOverlap, checkRoot, routeNames, validateSettings } from './config.js'
 import { createJobs, estimate, usesVision } from './jobs.js'
+import { createImportQueue } from './importQueue.js'
 
 // 只写入当前配置档案下本插件创建的引用，已有的外部引用由其所有者管理。
 async function credential(host, config, { channel, value, name, replace }) {
@@ -43,15 +44,19 @@ export function registerManagement(ctx, config, getWorker, jobs) {
 export function managementRoute(config, getWorker, jobs = createJobs(config, getWorker), host = {}) {
   const instance = randomUUID()
   const historyKey = createHash('sha256').update('suggestions-v1').digest('hex')
-  let pendingLayout, pendingMove, pendingRequest, pendingSuggestions, pendingRoot, upload
+  const importQueue = createImportQueue(config, getWorker, jobs)
+  const importing = () => importBatch?.running || importBatch?.approved && importBatch.expires > Date.now()
+  let pendingLayout, pendingMove, pendingRequest, pendingSuggestions, upload, importBatch, importPlanning = false
+  const pendingRoots = new Map()
   const status = async () => ({ ...await jobs.status(), instance, root: config.root })
   const reply = data => Response.json(data, { headers: { 'Cache-Control': 'no-store' } })
   return {
     path: '/api/wekbgo-harness', methods: ['POST'], requestBody: 'buffered',
-    async fetch(request) {
+    close() { return importQueue.cancel(importBatch) },
+    async fetch(request, body) {
       if (request.headers.get('content-type') !== 'application/json') return new Response(null, { status: 415 })
       try {
-        const { op, args = {}, session, consent } = await request.json()
+        const { op, args = {}, session, consent } = body ?? await request.json()
         if (op === 'version') return reply({ version: pkg.version })
         if (op === 'selection' && host.selection) return reply(await host.selection(args))
         if (op === 'status') {
@@ -103,16 +108,16 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
             return reply({ ok: true })
           } catch (err) {
             if (err instanceof ProgramError) throw err
-            const safe = /^(请同时填写提供方和视觉模型|请选择支持图片的模型|找不到本地布局模型|请选择本地布局模型|请使用 HTTPS 地址|找不到所选凭据|请检查本地布局模型及 ONNX Runtime|布局服务需要 HTTPS 或本机地址|模型服务地址无效)$/
+            const safe = /^(请同时填写提供方和视觉模型|请选择支持图片的模型|找不到本地布局模型|请选择本地布局模型|找不到所选凭据|请检查本地布局模型及 ONNX Runtime|布局服务需要 HTTPS 或本机地址|模型服务地址无效)$/
             return reply({ error: safe.test(err.message) ? err.message : '请检查服务地址、模型和凭据' })
           }
         }
         if (op === 'checkRoot') {
           try {
             if (consent) {
-              const pending = pendingRoot
+              const pending = pendingRoots.get(consent)
               if (!pending || pending.token !== consent || pending.expires < Date.now()) return reply({ error: '请重新确认知识库目录' })
-              pendingRoot = undefined
+              pendingRoots.delete(consent)
               const error = await checkOverlap(pending.root, pending.others)
               if (error) return reply({ error })
               return reply({ root: await checkRoot(pending.root, true) })
@@ -122,8 +127,10 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
             const error = await checkOverlap(root, others)
             if (error) return reply({ error })
             if (process.platform !== 'win32') return reply({ root })
-            pendingRoot = { root, others, token: randomUUID(), expires: Date.now() + 60000 }
-            return reply({ root, token: pendingRoot.token })
+            for (const [id, entry] of pendingRoots) if (entry.expires <= Date.now()) pendingRoots.delete(id)
+            const token = randomUUID()
+            pendingRoots.set(token, { root, others, token, expires: Date.now() + 60000 })
+            return reply({ root, token })
           }
           catch (err) {
             if (err.message === '请选择知识库目录') return reply({ error: '请填写知识库目录的绝对路径或以 ~/ 开头的路径' })
@@ -133,7 +140,114 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
             return reply({ error: '请选择可读写的知识库目录' })
           }
         }
+        if (op === 'librarySession') return reply({ instance })
         if (session !== instance) return reply({ error: '设置已更改，请重新打开' })
+        if (op === 'removeLibrary' || op === 'deleteLibrary') {
+          const row = host.libraries?.find(item => item.root === config.root)
+          if (!row || args.root !== row.root || !host.deleteLibrary) return reply({ error: '知识库未登记' })
+          const permanent = op === 'deleteLibrary'
+          if (permanent && (!row.name || args.confirmName?.trim() !== row.name)) return reply({ error: '确认名称不匹配' })
+          try {
+            await host.deleteLibrary(row, permanent, args.revision)
+            return reply({ ok: true })
+          } catch (err) {
+            const safe = /^(该目录受保护|知识库目录无效|未找到知识库数据|设置已更新|知识库正在移除|当前设置只读)/
+            return reply({ error: safe.test(err.message) ? err.message : '操作失败，请检查目录权限和占用情况' })
+          }
+        }
+        if (op === 'importCancel') {
+          const batch = importBatch
+          if (!batch || batch.id !== args.batch) return reply({ error: '导入清单已失效' })
+          if (args.uploadOnly && !batch.approved) return reply({ data: { ok: true } })
+          const approved = batch.approved
+          importQueue.cancel(batch)
+          if (!batch.running && approved) await importQueue.save(batch).catch(() => { batch.warning = '任务状态未保存' })
+          if (upload?.batch === batch) {
+            const entry = upload; upload = undefined
+            if (entry.id) await (await getWorker()).request('kb_upload', { mode: 'cancel', key: entry.id }, undefined, 5000).catch(() => {})
+          }
+          return reply({ data: { ok: true } })
+        }
+        if (op === 'importState') {
+          if (importBatch === undefined) {
+            const previous = await importQueue.restore()
+            if (importBatch === undefined) importBatch = previous || null
+          }
+          return reply({ data: importQueue.snapshot(importBatch) })
+        }
+        if (op === 'importDismiss') {
+          if (!importBatch || args.batch !== importBatch.id || importing() || importPlanning) return reply({ error: '请重新读取导入进度' })
+          const batch = importBatch
+          importBatch = null
+          if (batch.restored || batch.persisted) await importQueue.clear(batch)
+          return reply({ data: { ok: true } })
+        }
+        if (op === 'importPlan') {
+          if (upload?.expires <= Date.now()) upload = undefined
+          if (importPlanning || upload || importing() || jobs.snapshot()?.state === '进行中') return reply({ error: '请等待当前任务完成' })
+          if (!Array.isArray(args.files) || !args.files.length || args.files.length > 10000 || args.files.some(file =>
+            typeof file?.path !== 'string' || file.path.length > 2048 || !Number.isSafeInteger(file.size) || file.size < 0)) return reply({ error: '每批请选择 1 至 10000 个文件，路径不能超过 2048 字符' })
+          importPlanning = true
+          try {
+            const worker = await getWorker()
+            // 分段预检，避免大量中文长路径超过原生通信的单帧上限。
+            const entries = [], seen = new Set()
+            for (let offset = 0; offset < args.files.length; offset += 250) {
+              const files = args.files.slice(offset, offset + 250).map(({ path, size }) => ({ path, size }))
+              const page = await worker.request('kb_upload', { mode: 'plan', files }, request.signal)
+              for (const item of page.entries) {
+                const key = item.path.toLowerCase()
+                if (seen.has(key) && ['waiting', 'existing'].includes(item.state)) { item.state = 'skipped'; item.reason = '本批次目标路径重复' }
+                seen.add(key); entries.push(item)
+              }
+            }
+            const waiting = entries.filter(item => item.state === 'waiting')
+            if (waiting.some(item => usesVision(config, item.path)) && (!config.visionProvider || !config.visionModel)) {
+              return reply({ error: '请先在文档解析中选择视觉模型，或在对话中导入' })
+            }
+            const channels = [...new Set(waiting.flatMap(item => routeNames(config, 'kb_import', { path: item.path })))]
+            const notices = []
+            if (waiting.some(item => usesVision(config, item.path) || config.parser === 'mineru')) {
+              notices.push('解析预算按每份文件单独计算：最多 ' + config.parseBudget + ' 次调用或上传分片；' + (config.parseAll ? '处理全部页面。' : '按配置选择需要增强的页面。'))
+              if (waiting.some(item => usesVision(config, item.path))) {
+                notices.push('视觉模型每份文件最多输出 ' + config.outputBudget + ' 词元。')
+                if (config.reviewPreset) notices.push('管理页使用同一视觉模型进行单次复核；智能体预设复核请在对话中执行。')
+              }
+            }
+            const batch = importBatch = { id: randomUUID(), root: config.root, entries: entries.map((item, index) => ({ ...item, index })), approved: false, stopped: false, running: false, expires: Date.now() + 1800000, controller: new AbortController() }
+            return reply({ data: { id: batch.id, entries, channels, notices, root: config.root } })
+          } finally { importPlanning = false }
+        }
+        if (op === 'importApprove' || op === 'importStart') {
+          const batch = importBatch
+          if (!batch || batch.id !== args.batch || !batch.persisted && !batch.restored && batch.expires < Date.now()) return reply({ error: '导入清单已过期，请重新选择文件' })
+          if (importPlanning || upload || batch.running || jobs.snapshot()?.state === '进行中') return reply({ error: '请等待当前任务完成' })
+          if (op === 'importApprove') {
+            if (batch.approved && batch.expires > Date.now()) return reply({ error: '已有导入进行中' })
+            const indexes = args.indexes ?? batch.entries.filter(item => item.state === 'waiting').map(item => item.index)
+            if (!Array.isArray(indexes) || !indexes.length || indexes.length > batch.entries.length || indexes.some(index => !Number.isInteger(index) ||
+              !['waiting','failed','cancelled','interrupted','review'].includes(batch.entries[index]?.state))) return reply({ error: '导入项无效' })
+            const files = indexes.map(index => batch.entries[index])
+            if (files.some(item => usesVision(config, item.path)) && (!config.visionProvider || !config.visionModel)) return reply({ error: '请先选择视觉模型' })
+            if (batch.restored) {
+              const channels = [...new Set(files.flatMap(item => routeNames(config, 'kb_import', item)))]
+              if (channels.length && !args.confirmed) return reply({ data: { channels } })
+            }
+            for (const item of files) if (!item.saved) item.state = 'waiting'
+            batch.indexes = new Set(indexes)
+            batch.stopped = false
+            importPlanning = true
+            try { await importQueue.save(batch) }
+            finally { importPlanning = false }
+            if (batch.stopped || batch !== importBatch) return reply({ error: '导入已取消' })
+            batch.expires = Date.now() + 1800000
+            batch.approved = true
+            return reply({ data: { ok: true } })
+          }
+          if (!batch.approved || batch.stopped || batch.expires < Date.now()) return reply({ error: '请先确认导入清单' })
+          await importQueue.start(batch, batch.indexes)
+          return reply({ data: importQueue.snapshot(batch) })
+        }
         if (op === 'review') {
           const job = await jobs.status()
           const review = job?.report?.review
@@ -156,11 +270,27 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
           if (args.mode === 'start') {
             if (upload && upload.expires > Date.now()) return reply({ error: '正在导入文件' })
             if (typeof args.name !== 'string' || !Number.isSafeInteger(args.size) || args.size < 1 || args.size > 128 * 1024 * 1024) return reply({ error: '文件无效或超过 128 MB' })
-            const entry = upload = { expires: Date.now() + 300000 }
+            const batch = args.batch && importBatch
+            const item = batch?.entries[args.index]
+            if (args.batch && (!batch || batch.id !== args.batch || !batch.approved || batch.stopped || batch.expires < Date.now() || !Number.isInteger(args.index) || !item || !batch.indexes.has(args.index) || item.state !== 'waiting' || item.path !== args.name || item.size !== args.size)) return reply({ error: '文件与已确认的导入清单不一致' })
+            if (importPlanning || !batch && importing() || jobs.snapshot()?.state === '进行中') return reply({ error: '请等待当前任务完成' })
+            if (batch) batch.expires = Date.now() + 1800000
+            if (item?.saving) await item.saving
+            if (batch?.stopped) return reply({ error: '导入已取消' })
+            if (item?.saved) return reply({ data: { saved: item.saved } })
+            const entry = upload = { expires: Date.now() + 300000, batch, item }
             try {
-              const { id } = await send({ mode: 'start', path: args.name, size: args.size })
-              entry.id = id
-              return reply({ data: { id } })
+              const result = await send({ mode: 'start', path: args.name, size: args.size })
+              if (request.signal.aborted || batch?.stopped || batch && importBatch !== batch) {
+                if (result.id) await worker.request('kb_upload', { mode: 'cancel', key: result.id }, undefined, 5000)
+                throw new Error('导入已取消')
+              }
+              if (result.exists) {
+                if (item) Object.assign(item, { state: 'existing', reason: '目标文件已存在' })
+                upload = undefined; return reply({ data: result })
+              }
+              entry.id = result.id
+              return reply({ data: result })
             } catch (err) { if (upload === entry) upload = undefined; throw err }
           }
           if (!upload?.id || upload.id !== args.id || upload.expires < Date.now()) return reply({ error: '请重新选择文件' })
@@ -168,10 +298,30 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
           const key = entry.id
           try {
             if (args.mode === 'append') {
+              if (entry.batch?.stopped) return reply({ error: '导入已取消' })
               if (typeof args.data !== 'string' || args.data.length > 350000 || !Number.isSafeInteger(args.offset)) throw new Error('文件分段无效')
-              return reply({ data: await send({ mode: 'append', key, offset: args.offset, data: args.data }) })
+              const result = await send({ mode: 'append', key, offset: args.offset, data: args.data })
+              entry.expires = Date.now() + 300000
+              if (entry.batch) entry.batch.expires = Date.now() + 1800000
+              return reply({ data: result })
             }
-            if (args.mode === 'finish') return reply({ data: await send({ mode: 'finish', key, revision: args.revision }) })
+            if (args.mode === 'finish') {
+              // 即使浏览器在回执前断开，也记录已保存的原件，重试时只需继续解析。
+              const saving = worker.request('kb_upload', { mode: 'finish', key, revision: args.revision }, undefined, 30000).then(async result => {
+                if (entry.item && !result.exists) {
+                  entry.item.saved = result
+                  await importQueue.saveItem(entry.batch, entry.item).catch(() => { entry.batch.warning = '原件已保存，队列状态未保存' })
+                }
+                if (entry.item && result.exists) {
+                  Object.assign(entry.item, { state: 'existing', reason: '目标文件已存在' })
+                  await importQueue.saveItem(entry.batch, entry.item).catch(() => {})
+                }
+                return result
+              })
+              if (entry.item) entry.item.saving = saving
+              const result = await saving
+              return reply({ data: result })
+            }
             return reply({ data: await send({ mode: 'cancel', key }) })
           } catch (err) {
             if (upload === entry) upload = undefined
@@ -179,6 +329,7 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
             if (err.message === '文件分段无效') return reply({ error: err.message })
             throw err
           } finally {
+            if (args.mode === 'finish' && entry.item) entry.item.saving = undefined
             if (args.mode !== 'append' && upload === entry) upload = undefined
           }
         }
@@ -233,8 +384,11 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
         }
         if (!['kb_search','kb_read','kb_inspect','kb_list','kb_reindex','kb_import'].includes(op)) return reply({ error: '操作无效' })
         check(op, args, true)
-        if (op === 'kb_inspect' && args.jobId) return reply({ data: await jobs.status(args.jobId) })
+        if (op === 'kb_inspect' && args.jobId) {
+          return reply({ data: await jobs.status(args.jobId) })
+        }
         const tracked = op === 'kb_import' || op === 'kb_reindex'
+        if (tracked && importing()) return reply({ error: '请等待批量导入完成' })
         if (tracked && jobs.snapshot()?.state === '进行中') {
           const active = jobs.snapshot()
           return !consent && op === 'kb_reindex' && active.method === op && active.mode === args.mode ? reply(await status()) : reply({ error: '已有任务进行中' })

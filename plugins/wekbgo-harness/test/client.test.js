@@ -82,7 +82,7 @@ test('配置页按模式展示字段，保留草稿并检查修改版本', async
   const state = []
   const react = {
     useEffect() {},
-    useRef: () => ({}),
+    useRef: current => ({ current }),
     createElement: (type, props, ...children) => ({ type, props, children }),
     useState(initial) {
       const slot = i++
@@ -92,6 +92,7 @@ test('配置页按模式展示字段，保留草稿并检查修改版本', async
   }
   runInNewContext(readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'), {
     window: { __ModuleLoader__: { load: value => { entry = value } }, confirm: () => true },
+    AbortController, AbortSignal,
   })
   assert.equal(entry.id, 'wekbgo-harness')
   const slots = new Map()
@@ -144,7 +145,7 @@ test('配置页按模式展示字段，保留草稿并检查修改版本', async
   find(draw(), 'rerank').props.onChange({ target: { checked: true } })
   assert.equal(example('rerankUrl'), 'https://api.example.com/v1/rerank')
   await draw().props.onSubmit({ preventDefault() {} })
-  assert.ok(JSON.stringify(draw()).includes('HTTPS'))
+  assert.ok(find(draw(), 'mineruSkipTlsVerify'))
   find(draw(), 'mineruUrl').props.onChange({ target: { value: 'https://example.org/v1' } })
   form.state.revision = 3
   await draw().props.onSubmit({ preventDefault() {} })

@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module'
 import { once } from 'node:events'
+import { createServer } from 'node:http'
 import { basename, join } from 'node:path'
 import { readFile, writeFile, mkdir } from 'node:fs/promises'
 import assert from 'node:assert/strict'
@@ -34,6 +35,18 @@ export async function webSmoke(server, dir) {
     const context = await browser.newContext({ locale: 'zh-CN', viewport: { width: 1280, height: 880 } })
     const page = await context.newPage()
     page.setDefaultTimeout(15000)
+    const isOp = (request, op) => request.url().endsWith('/api/wekbgo-harness') && request.postDataJSON()?.op === op
+    const api = '**/api/wekbgo-harness'
+    async function dismissIntro(tab) {
+      await tab.getByText('插件', { exact: true }).first().waitFor()
+      const intro = tab.getByText('开始使用', { exact: true })
+      const proceed = tab.getByText('继续', { exact: true })
+      await intro.or(proceed).first().waitFor({ timeout: 6000 }).catch(() => {})
+      if (await proceed.isVisible()) { await proceed.click(); await intro.waitFor() }
+      await tab.keyboard.press('Escape')
+      if (await intro.isVisible()) await tab.keyboard.press('Escape')
+      await intro.waitFor({ state: 'hidden' })
+    }
     const click = name => page.getByText(name, { exact: true }).first().click()
     const configure = () => page.getByRole('button', { name: '配置 wekbgo-harness' }).click()
     let cancelLayout = false
@@ -59,7 +72,7 @@ export async function webSmoke(server, dir) {
       assert.equal(await chatButton.getAttribute('aria-label'), '选择知识库 · 未选择知识库')
       await openWorkspace()
       const action = name => workspace.getByRole('button', { name, exact: true }).click()
-      const current = async () => (await (await page.request.post(new URL('/api/wekbgo-harness', page.url()).href, { data: { op: 'status' } })).json()).instance
+      const current = async root => (await (await page.request.post(new URL('/api/wekbgo-harness', page.url()).href, { data: { op: 'status', root } })).json()).instance
       const initial = await current()
       assert.ok(initial)
       await action('打开 WeKnowledge')
@@ -81,7 +94,8 @@ export async function webSmoke(server, dir) {
       await dialog.getByLabel('知识库目录').fill(second)
       await action('创建并打开')
       await workspace.locator('.kb-manager').waitFor()
-      assert.notEqual(await current(), initial)
+      assert.equal(await current(), initial)
+      assert.notEqual(await current(second), initial)
       await workspace.getByText('设备手册', { exact: true }).waitFor()
       await action('网格')
       await capture('documents')
@@ -91,6 +105,19 @@ export async function webSmoke(server, dir) {
       await action('知识库设置')
       await dialog.getByText('WeKBGo-Harness v' + pkg.version, { exact: true }).waitFor()
       assert.equal(await dialog.getByRole('checkbox', { name: 'Windows 兼容模式', exact: true }).isChecked(), false)
+      assert.equal(await dialog.locator('.wk-library').count(), 2)
+      await capture('catalog')
+      await action('文档解析')
+      await dialog.locator('[name=parser]').selectOption('mineru')
+      const skip = dialog.getByRole('checkbox', { name: '跳过 TLS 证书校验' })
+      await skip.uncheck()
+      await dialog.locator('[name=mineruMode]').selectOption('self')
+      await dialog.locator('[name=mineruUrl]').fill('http://192.168.1.12:8000')
+      assert.ok(await dialog.locator('[name=mineruUrl]').evaluate(el => el.checkValidity()))
+      assert.equal(await skip.isChecked(), false)
+      await dialog.locator('[name=mineruMode]').selectOption('cloud')
+      assert.equal(await skip.count(), 0)
+      await dialog.getByRole('button', { name: '重置' }).click()
       await action('混合检索')
       await dialog.locator('[name=embeddingProvider]').waitFor()
       await capture('settings')
@@ -106,11 +133,15 @@ export async function webSmoke(server, dir) {
       await dialog.getByRole('button', { name: '重置' }).click()
       await action('关闭')
       await action('知识库')
+      await action('更多操作 工程手册')
       await action('置顶 工程手册')
+      await action('更多操作 工程手册')
       await workspace.getByRole('button', { name: '取消置顶 工程手册' }).waitFor()
+      await action('更多操作 工程手册')
       await capture('libraries')
       if (process.env.WEKBGO_SCREENSHOTS) {
         // 文档截图只包含插件面板，使用示例名称和描述，避免显示本机路径。
+        await action('更多操作 WeKnowledge')
         await action('编辑 WeKnowledge')
         await dialog.getByLabel('知识库名称').fill('项目笔记')
         await dialog.getByLabel('描述').fill('会议纪要、调研记录与每周总结')
@@ -119,6 +150,7 @@ export async function webSmoke(server, dir) {
         await dialog.waitFor({ state: 'hidden' })
         assert.ok(!(await workspace.innerText()).includes(dir))
         await workspace.locator('.wk-content').screenshot({ path: join(process.env.WEKBGO_SCREENSHOTS, 'overview.png') })
+        await action('更多操作 项目笔记')
         await action('编辑 项目笔记')
         await dialog.getByLabel('知识库名称').fill('WeKnowledge')
         await dialog.getByLabel('描述').fill('')
@@ -144,12 +176,13 @@ export async function webSmoke(server, dir) {
       await page.setViewportSize({ width: 375, height: 800 })
       assert.ok(await chooser.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
       await page.setViewportSize({ width: 1280, height: 880 })
+      const chosen = page.waitForRequest(r => isOp(r, 'selection') && r.postDataJSON().args.ids?.length === 2)
       await chooser.getByText('确定', { exact: true }).click()
+      const { sessionId, ids } = (await chosen).postDataJSON().args
+      const selected = async () => (await (await page.request.post(new URL('/api/wekbgo-harness', page.url()).href, {
+        data: { op: 'selection', args: { sessionId } },
+      })).json()).ids
       await page.locator('.wk-chat .wk-trigger').filter({ hasText: '2' }).first().waitFor()
-      await chatButton.click()
-      await chooser.getByText('清空', { exact: true }).click()
-      await chooser.getByText('确定', { exact: true }).click()
-      await page.locator('.wk-chat .wk-trigger[aria-pressed=false]').first().waitFor()
       await openWorkspace()
       await page.emulateMedia({ colorScheme: 'dark' })
       await capture('libraries-dark')
@@ -159,13 +192,151 @@ export async function webSmoke(server, dir) {
         await capture('libraries-' + width)
         assert.ok(await workspace.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
       }
-      await action('打开 WeKnowledge')
-      await workspace.locator('.kb-manager').waitFor()
+      // 在原生程序收到解析结果之前检查原件落盘、同库浏览及跨库切换。
+      const received = Promise.withResolvers()
+      const parsing = Promise.withResolvers()
+      let submissions = 0
+      const miner = createServer(async (req, res) => {
+        if (req.url !== '/file_parse' || req.method !== 'POST') return res.writeHead(404).end()
+        submissions++
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        received.resolve(Buffer.concat(chunks))
+        await parsing.promise
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ results: { document: { md_content: '主泵轴承检修流程', images: {} } } }))
+      })
+      miner.listen(0, '127.0.0.1')
+      await once(miner, 'listening')
+      const dialogs = []
+      const onDialog = dialog => dialogs.push(dialog.message())
+      let defaultInstance
+      try {
+        await action('知识库设置')
+        await action('文档解析')
+        await dialog.locator('[name=parser]').selectOption('mineru')
+        await dialog.locator('[name=mineruMode]').selectOption('self')
+        await dialog.locator('[name=mineruUrl]').fill('http://127.0.0.1:' + miner.address().port)
+        await dialog.getByLabel('允许上传完整原件').check()
+        await action('保存')
+        await dialog.getByText('已保存', { exact: true }).waitFor()
+        await action('关闭')
+        defaultInstance = await current()
+        assert.ok(defaultInstance && defaultInstance !== initial)
+        await action('打开 工程手册')
+        await workspace.getByText('设备手册', { exact: true }).waitFor()
+        const instance = await current(second)
+        const sample = await context.newPage()
+        await sample.setContent('<p>Maintenance manual</p>')
+        const pdf = await sample.pdf()
+        await sample.close()
+        page.on('dialog', onDialog)
+        const source = page.waitForEvent('filechooser')
+        await action('导入文件')
+        await (await source).setFiles([
+          { name: '维护流程.pdf', mimeType: 'application/pdf', buffer: pdf },
+          { name: '后台继续.md', mimeType: 'text/markdown', buffer: Buffer.from('# 后台导入\n切换管理库后仍在当前知识库处理') },
+        ])
+        const started = page.waitForResponse(r => isOp(r.request(), 'importStart'))
+        await action('确认导入')
+        assert.equal((await (await started).json()).data.running, true)
+        const progress = workspace.locator('.wk-dock .wk-progress')
+        await progress.getByText('后台解析').waitFor()
+        const body = await Promise.race([received.promise, page.waitForTimeout(20000)])
+        assert.ok(body?.includes(pdf), await progress.innerText())
+        assert.deepEqual(await readFile(join(second, '资料/维护流程.pdf')), pdf)
+        assert.match(await readFile(join(second, '资料/后台继续.md'), 'utf8'), /切换管理库后仍在当前知识库处理/)
+        await workspace.locator('.kb-row').getByText('维护流程.pdf', { exact: true }).waitFor({ timeout: 5000 })
+        await workspace.getByText('设备手册', { exact: true }).click()
+        await workspace.locator('pre').filter({ hasText: '离心泵' }).waitFor({ timeout: 5000 })
+        await action('返回')
+        await action('知识库')
+        await action('打开 WeKnowledge')
+        await workspace.getByText('暂无结果').waitFor()
+        await progress.getByText('后台解析').waitFor()
+        assert.deepEqual(dialogs, [])
+        assert.deepEqual(await selected(), ids)
+        assert.equal(await current(second), instance)
+        await capture('background')
+        parsing.resolve()
+        await progress.getByText(/已完成 2/).waitFor({ timeout: 30000 })
+        await action('关闭结果')
+        await action('知识库')
+        await action('打开 工程手册')
+        await workspace.locator('.kb-row').getByText('维护流程.pdf', { exact: true }).click()
+        await workspace.locator('pre').filter({ hasText: '主泵轴承检修流程' }).waitFor()
+        assert.equal(submissions, 1)
+        await assert.rejects(readFile(join(dir, 'WeKnowledge/资料/后台继续.md')), { code: 'ENOENT' })
+        console.log('本机 HTTP 模拟 MinerU：整批保存、解析中同库浏览与切库、解析结果回读通过')
+      } finally {
+        parsing.resolve()
+        page.off('dialog', onDialog)
+        miner.close()
+      }
       await action('知识库')
-      await action('移除 工程手册')
+      await action('更多操作 工程手册')
+      await action('移除登记 工程手册')
+      await action('移除登记')
       await workspace.getByRole('button', { name: '打开 工程手册' }).waitFor({state:'detached'})
+      assert.equal((await selected()).length, 1)
       assert.match(await readFile(join(second, '设备手册.md'), 'utf8'), /离心泵/)
-      console.log('侧栏、多库切换、收藏不重启、移除保留原件通过')
+      await action('新建知识库')
+      await dialog.getByLabel('知识库名称').fill('删除测试')
+      await dialog.getByLabel('知识库目录').fill(second)
+      await action('创建并打开')
+      await workspace.getByText('设备手册', { exact: true }).waitFor()
+      await action('知识库')
+      await action('更多操作 删除测试')
+      await action('永久删除 删除测试')
+      const remove = dialog.getByRole('button', { name: '永久删除', exact: true })
+      assert.ok(await remove.isDisabled())
+      await dialog.getByLabel('输入知识库名称确认').fill('删除测试')
+      const stale = async route => {
+        const data = route.request().postDataJSON()
+        if (data.op === 'deleteLibrary') data.args.revision = -1
+        await route.continue({ postData: JSON.stringify(data) })
+      }
+      await page.route(api, stale)
+      await remove.click()
+      await dialog.getByText('设置已更新，请重新打开').waitFor()
+      assert.match(await readFile(join(second, '设备手册.md'), 'utf8'), /离心泵/)
+      await page.unroute(api, stale)
+      await remove.click()
+      await dialog.waitFor({ state: 'hidden' })
+      await assert.rejects(readFile(join(second, '设备手册.md')), { code: 'ENOENT' })
+      assert.equal(await current(), defaultInstance)
+      await action('知识库设置')
+      const settingsDialog = workspace.getByRole('dialog', { name: '知识库设置' })
+      const inSettings = name => settingsDialog.getByRole('button', { name, exact: true }).click()
+      await inSettings('文档解析')
+      await settingsDialog.locator('[name=parser]').selectOption('auto')
+      await inSettings('保存')
+      await settingsDialog.getByText('已保存', { exact: true }).waitFor()
+      await inSettings('基本信息')
+      await inSettings('更多操作 WeKnowledge')
+      await inSettings('移除登记 WeKnowledge')
+      await inSettings('移除登记')
+      await settingsDialog.getByText('暂无知识库').waitFor()
+      assert.equal(await current(), undefined)
+      assert.deepEqual(await selected(), [])
+      assert.equal(await settingsDialog.locator('[name=root]').count(), 0)
+      await inSettings('新建知识库')
+      const create = workspace.getByRole('dialog', { name: '新建知识库' })
+      await create.getByLabel('知识库名称').fill('重新登记')
+      await create.getByLabel('知识库目录').fill(join(dir, 'WeKnowledge'))
+      await create.getByRole('button', { name: '创建并打开' }).click()
+      const catalog = settingsDialog.locator('.wk-library')
+      await catalog.getByText('重新登记', { exact: true }).waitFor()
+      await inSettings('更多操作 重新登记')
+      await inSettings('编辑 重新登记')
+      const edit = workspace.getByRole('dialog', { name: '编辑知识库' })
+      await edit.getByLabel('知识库名称').fill('WeKnowledge')
+      await edit.getByRole('button', { name: '保存', exact: true }).click()
+      await edit.waitFor({ state: 'hidden' })
+      await catalog.getByText('WeKnowledge', { exact: true }).waitFor()
+      assert.ok(await current())
+      await inSettings('关闭')
+      console.log('跨库后台解析、选库保持、移除与永久删除、清空名录及设置页重新登记通过')
     } catch (err) {
       await capture('failure')
       console.error((await page.locator('body').innerText()).slice(0, 650))
@@ -177,8 +348,7 @@ export async function webSmoke(server, dir) {
     await click('管理知识库')
     await click('目录')
     await page.getByText('暂无结果').first().waitFor()
-    // 文件上传到一半收起面板。等待取消回执，再打开面板，确认可以立即开始下一次导入。
-    const api = '**/api/wekbgo-harness'
+    // 取消上传后可立即开始下一次导入。
     const resume = Promise.withResolvers()
     const pauseChunk = async route => {
       const { op, args } = route.request().postDataJSON()
@@ -189,24 +359,121 @@ export async function webSmoke(server, dir) {
     await page.route(api, pauseChunk)
     try {
       const firstChunk = page.waitForRequest(r => r.url().endsWith('/api/wekbgo-harness') && r.postDataJSON()?.args?.mode === 'append')
-      await page.locator('.kb-manager input[type=file]').setInputFiles({
+      await page.getByLabel('选择导入文件', { exact: true }).setInputFiles({
         name: '中断.md', mimeType: 'text/markdown', buffer: Buffer.alloc(256 * 1024, 65),
       })
+      await page.getByRole('button', { name: '确认导入', exact: true }).click()
       await firstChunk
-      const cancelled = page.waitForResponse(r => r.url().endsWith('/api/wekbgo-harness') && r.request().postDataJSON()?.args?.mode === 'cancel')
-      await click('收起')
-      assert.equal((await (await cancelled).json()).data, true)
+      const cancelled = page.waitForResponse(r => r.url().endsWith('/api/wekbgo-harness') && r.request().postDataJSON()?.op === 'importCancel')
+      await click('取消剩余导入')
+      const cancellation = await (await cancelled).json()
+      assert.equal(cancellation.data?.ok, true, JSON.stringify(cancellation))
     } finally {
       resume.resolve()
       await page.unroute(api, pauseChunk)
     }
-    await click('管理知识库')
-    await click('目录')
-    await page.getByText('暂无结果').first().waitFor()
-    await page.locator('.kb-manager input[type=file]').setInputFiles({
+    await click('关闭结果')
+    await page.getByLabel('选择导入文件', { exact: true }).setInputFiles({
       name: '样本.md', mimeType: 'text/markdown', buffer: Buffer.from('## 压力容器\n复核超压报警'),
     })
-    await page.locator('.kb-job').filter({ hasText: '已完成' }).waitFor()
+    await page.getByRole('button', { name: '确认导入', exact: true }).click()
+    await page.locator('.wk-import h3').filter({ hasText: '导入结果' }).waitFor()
+    assert.match(await page.locator('.wk-import').innerText(), /已完成 1/)
+    await click('关闭结果')
+    // 文件夹保留同名文件的不同目录；跳过项也分页展示，确认之前不写入资料。
+    const directory = join(dir, '批量样本')
+    await mkdir(join(directory, '甲'), { recursive: true })
+    await mkdir(join(directory, '乙'), { recursive: true })
+    await mkdir(join(directory, '空目录'))
+    await writeFile(join(directory, '甲/同名.md'), '# 甲手册\n青松设备维护规范')
+    await writeFile(join(directory, '乙/同名.md'), '# 乙手册\n白鹤设备维护规范')
+    await writeFile(join(directory, '空.txt'), '')
+    await writeFile(join(directory, '.隐藏.md'), '不应导入')
+    for (let i = 0; i < 52; i++) await writeFile(join(directory, '不支持' + i + '.bin'), 'binary')
+    await page.getByLabel('选择导入文件夹', { exact: true }).setInputFiles(directory)
+    const batch = page.locator('.wk-import')
+    await batch.getByRole('heading', { name: '确认导入' }).waitFor()
+    assert.match(await batch.innerText(), /共 56 项 · 等待导入 2 · 已跳过 54/)
+    await assert.rejects(readFile(join(dir, 'WeKnowledge/资料/批量样本/甲/同名.md')), { code: 'ENOENT' })
+    assert.equal(await batch.locator('li').count(), 50)
+    if (process.env.WEKBGO_SCREENSHOTS) await page.screenshot({ path: join(process.env.WEKBGO_SCREENSHOTS, 'batch-import.png') })
+    await batch.getByRole('button', { name: '下一页' }).click()
+    assert.equal(await batch.locator('li').count(), 6)
+    await page.setViewportSize({ width: 375, height: 880 })
+    assert.ok(await batch.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+    await page.emulateMedia({ colorScheme: 'dark' })
+    if (process.env.WEKBGO_SCREENSHOTS) await page.screenshot({ path: join(process.env.WEKBGO_SCREENSHOTS, 'batch-import-dark.png') })
+    await page.emulateMedia({ colorScheme: 'light' })
+    await page.setViewportSize({ width: 1280, height: 880 })
+    await batch.getByRole('button', { name: '确认导入', exact: true }).click()
+    await batch.getByRole('heading', { name: '导入结果' }).waitFor()
+    assert.match(await batch.innerText(), /已完成 2 · 已跳过 54/)
+    for (const group of ['甲', '乙']) assert.match(await readFile(join(dir, 'WeKnowledge/资料/批量样本', group, '同名.md'), 'utf8'), /维护规范/)
+    await assert.rejects(readFile(join(dir, 'WeKnowledge/资料/批量样本/空.txt')), { code: 'ENOENT' })
+    await click('关闭结果')
+    // 在原件落盘、浏览器尚未发起解析时刷新，重试不应再次上传。
+    const saved = Promise.withResolvers()
+    let uploadCount = 0
+    const holdFinish = async route => {
+      const { op, args } = route.request().postDataJSON()
+      if (op === 'upload' && args.mode === 'start') uploadCount++
+      if (op === 'upload' && args.mode === 'finish') {
+        const response = await route.fetch()
+        saved.resolve(await response.json())
+        return // 刷新会中断这次请求
+      }
+      await route.continue()
+    }
+    await page.route(api, holdFinish)
+    try {
+      await page.getByLabel('选择导入文件', { exact: true }).setInputFiles({
+        name: '刷新恢复.md', mimeType: 'text/markdown', buffer: Buffer.from('原件可续作解析'),
+      })
+      await batch.getByRole('button', { name: '确认导入', exact: true }).click()
+      const finished = await Promise.race([saved.promise, page.waitForTimeout(15000)])
+      assert.ok(finished?.data?.revision)
+      assert.match(await readFile(join(dir, 'WeKnowledge/资料/刷新恢复.md'), 'utf8'), /原件可续作解析/)
+      await page.reload()
+      await dismissIntro(page)
+      if (!(await page.locator('.wekbgo-settings').count())) {
+        await click('插件')
+        await click('wekbgo-harness')
+        await configure()
+      }
+      if (!(await page.locator('.kb-manager').count())) await click('管理知识库')
+      await batch.getByRole('heading', { name: '导入结果' }).waitFor()
+      await click('重试未成功项')
+      await batch.filter({ hasText: '已完成 1' }).waitFor()
+      assert.equal(uploadCount, 1)
+      await click('关闭结果')
+      console.log('原件落盘后刷新、复用原件重试通过')
+    } finally {
+      await page.unroute(api, holdFinish)
+    }
+    await page.getByLabel('选择导入文件夹', { exact: true }).setInputFiles(directory)
+    await batch.getByRole('heading', { name: '确认导入' }).waitFor()
+    assert.match(await batch.innerText(), /已存在 2 · 已跳过 54/)
+    assert.equal(await batch.getByRole('button', { name: '确认导入', exact: true }).isDisabled(), true)
+    await batch.getByRole('button', { name: '取消', exact: true }).click()
+    // 浏览器 FileList 的多选与真实 drop 事件走相同队列。
+    await page.getByLabel('选择导入文件', { exact: true }).setInputFiles([
+      { name: '多选一.md', mimeType: 'text/markdown', buffer: Buffer.from('# 多选一\n文件批量验证') },
+      { name: '多选二.md', mimeType: 'text/markdown', buffer: Buffer.from('# 多选二\n文件批量验证') },
+    ])
+    await batch.getByRole('button', { name: '确认导入', exact: true }).click()
+    await batch.getByRole('heading', { name: '导入结果' }).waitFor()
+    assert.match(await batch.innerText(), /已完成 2/)
+    await click('关闭结果')
+    await page.locator('.kb-manager').evaluate(el => {
+      const dataTransfer = new DataTransfer()
+      dataTransfer.items.add(new File(['# 拖入文件\n拖拽验证'], '拖拽.md', { type: 'text/markdown' }))
+      el.dispatchEvent(new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }))
+    })
+    await batch.getByRole('button', { name: '确认导入', exact: true }).click()
+    await batch.getByRole('heading', { name: '导入结果' }).waitFor()
+    assert.match(await batch.innerText(), /已完成 1/)
+    await click('关闭结果')
+    console.log('批量多选、文件夹递归、重名隔离、只读预检、跳过报告、分页、拖拽和窄屏通过')
     await page.getByRole('searchbox', { name: '检索知识库' }).fill('报警')
     await click('检索')
     await page.locator('.kb-row span').first().click()
@@ -239,14 +506,7 @@ export async function webSmoke(server, dir) {
     other.on('dialog', dialog => dialog.accept())
     await other.goto(page.url())
     const secondRoot = other.locator('.wekbgo-settings [name=root]')
-    await other.getByText('插件', { exact: true }).first().waitFor()
-    const intro = other.getByText('开始使用', { exact: true })
-    const proceed = other.getByText('继续', { exact: true })
-    await intro.or(proceed).first().waitFor({ timeout: 6000 }).catch(() => {})
-    if (await proceed.isVisible()) { await proceed.click(); await intro.waitFor() }
-    await other.keyboard.press('Escape')
-    if (await intro.isVisible()) await other.keyboard.press('Escape')
-    await intro.waitFor({ state: 'hidden' })
+    await dismissIntro(other)
     if (!(await secondRoot.count())) {
       await other.getByText('插件', { exact: true }).first().click()
       await other.keyboard.press('Escape')
@@ -263,6 +523,7 @@ export async function webSmoke(server, dir) {
     await other.locator('.wekbgo-settings button[type=submit]').click()
     await other.getByText(/设置已更新，未保存|未保存，请重新载入设置/).first().waitFor()
     await other.close()
+    await page.locator('.wk-library').filter({ hasText: '新库 A' }).getByText('管理知识库').click()
     await page.locator('.kb-manager').getByText('目录', { exact: true }).click()
     await page.getByText('暂无结果').first().waitFor()
     assert.equal(await page.locator('.kb-row').count(), 0)
@@ -274,7 +535,7 @@ export async function webSmoke(server, dir) {
     await writeFile(join(next, '记录.md'), '见 [[旧目录/设备]]')
     await writeFile(join(next, '备份.md'), '副本')
     await writeFile(join(next, '原文.md'), '副本')
-    await click('管理知识库')
+    await page.locator('.wk-library').filter({ hasText: '新库 A' }).getByText('管理知识库').click()
     await click('整理建议')
     await page.locator('label.kb-row').filter({ hasText: '修复链接' }).locator('input').check()
     await click('确认整理')
@@ -362,6 +623,7 @@ export async function webSmoke(server, dir) {
           const chosen = page.waitForEvent('filechooser')
           await click('导入文件')
           await (await chosen).setFiles(process.env.WEKBGO_TEST_MINERU_PDF)
+          await page.getByRole('button', { name: '确认导入', exact: true }).click()
           const job = page.locator('.kb-job').filter({ hasText: basename(process.env.WEKBGO_TEST_MINERU_PDF) })
           await job.filter({ hasText: /已完成|待复核|失败/ }).waitFor({ timeout: 120000 })
           assert.match(await job.innerText(), /已完成.*2 \/ 2/)

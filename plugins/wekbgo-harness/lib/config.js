@@ -9,6 +9,8 @@ import { isAbsolute, join, normalize, dirname, relative, sep } from 'node:path'
 export const defaults = {
   configVersion: 1, outputBudget: 131072, root: '~/WeKnowledge', windowsCompatibility: false, parser: 'auto', keepImages: true, keepTables: true, parseAll: false, parseBudget: 32,
   mineruLayout: 'auto', mineruMode: 'compatible', mineruUrl: '', mineruModel: 'MinerU-4.0', mineruCredential: '',
+  mineruSkipTlsVerify: true,
+  librariesInitialized: false,
   layoutUrl: '', layoutCredential: '', layoutModel: '',
   visionEdge: 2200, visionProvider: '', visionModel: '', reviewPreset: '',
   embeddingTokenizer: '', embeddingLimit: 8192, queryPrefix: '',
@@ -140,7 +142,6 @@ export async function validateSettings(host, config, patch, signal) {
   }
   const compatible = candidate.parser === 'mineru' && candidate.mineruMode === 'compatible'
   if (candidate.parser === 'mineru' && candidate.mineruMode === 'cloud' && !candidate.mineruCredential) throw new Error('找不到所选凭据')
-  if (compatible && !candidate.mineruUrl.startsWith('https://')) throw new Error('请使用 HTTPS 地址')
   if (candidate.parser === 'vlm' || compatible && candidate.mineruLayout === 'vision') {
     const { visionProvider, visionModel } = candidate
     if (!!visionProvider !== !!visionModel) throw new Error('请同时填写提供方和视觉模型')
@@ -240,11 +241,16 @@ export async function environment(ctx, config, checkOnly = false) {
     }
     if (config.mineruMode !== 'local') {
       await channel('mineru')
-      // 仅传递宿主已明确允许的当前 HTTPS 域名。插件配置和工具参数无法增加授权。
       const url = new URL(env.WEKBGO_MINERU_URL)
+      const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+      const strict = !/^(?:0|f|false)?$/i.test(process.env.SSRF_DNS_WHITELIST_ONLY?.trim() || '')
       const allowed = [process.env.SSRF_WHITELIST, process.env.SSRF_WHITELIST_EXTRA]
-        .some(list => list?.split(',').some(item => item.trim().toLowerCase() === url.hostname))
-      if (allowed && url.protocol === 'https:' && /^[a-z0-9.-]+$/.test(url.hostname)) env.SSRF_WHITELIST = url.hostname
+        .some(list => list?.split(',').some(item => item.trim().toLowerCase() === host))
+      const custom = ['compatible', 'self'].includes(config.mineruMode)
+      // 仅授权用户明确填写的单一主机，宿主启用白名单模式时沿用精确授权。
+      if (!/^[a-z0-9._:-]+$/.test(host)) throw new Error('模型服务地址无效')
+      if (allowed || custom && !strict) env.SSRF_WHITELIST = host
+      if (custom && url.protocol === 'https:') env.WEKBGO_MINERU_INSECURE_TLS = String(config.mineruSkipTlsVerify === true)
       env.WEKBGO_ALLOW_REMOTE_PARSE = 'true'
     }
   }

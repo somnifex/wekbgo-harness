@@ -2,37 +2,32 @@
 
 WeKBGo-Harness 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的本地知识库插件。把笔记和文档放在自己的文件夹里，在对话中选择要查阅的知识库，检索资料并核对原文。无需部署数据库或 WeKBGo 服务端。
 
-[快速开始](#快速开始) · [使用指南](plugins/wekbgo-harness/README.md) · [文档](docs/README.md) · [更新日志](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md)
+[图文用户手册](docs/harness/user-guide.md) · [快速开始](#快速开始) · [插件参考](plugins/wekbgo-harness/README.md) · [文档](docs/README.md) · [更新日志](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md)
 
 ![WeKBGo-Harness 知识库管理页，包含置顶、收藏和最近访问](docs/images/harness-overview.png)
 
 ## 功能
 
-- **多库管理**：从侧栏打开本地目录，收藏、置顶或按最近访问排序。各库独立保存索引和任务记录。
+- **多库管理**：从侧栏或设置页管理本地目录，支持收藏、置顶和最近访问排序。各库独立保存索引和任务记录，切换管理库不影响对话选库或后台任务。
 - **按对话选库**：默认不选，可单选或跨库查找。结果标注来源，写入时只操作指定的库。
 - **检索与阅读**：组合 SQLite 全文检索与向量检索，按目录或标签筛选，回到原文核对章节、页码和表格。
-- **导入与整理**：保留原件，查看解析进度和待复核页面。支持收件箱归档、重复笔记整理、链接修复和版本恢复。
+- **导入与整理**：多选文件或递归导入文件夹，先保存整批原件和目录结构，再后台解析。可查看逐项进度、跳过原因和待复核页面。支持失败重试、收件箱归档、重复笔记整理、链接修复和版本恢复。
 
 ## 快速开始
 
 ### 安装插件
 
-以下示例适用于 **Windows x64**，已在 DeepSeek Harness（DSH）`0.4.0-rc.1` 上验证。请先安装 DSH 桌面版，确认终端可执行 `dsh`。
+以下示例适用于 **Windows x64**，已在 DeepSeek Harness（DSH）`0.4.0-rc.1` 上验证。请先安装 DSH 桌面版。详细步骤见[图文用户手册](docs/harness/user-guide.md)，同版 HTML 和 PDF 可独立离线阅读。
 
-从 [Releases](https://github.com/somnifex/wekbgo-harness/releases) 下载同一版本的 Windows x64 插件包和 SHA256SUMS。以下以 0.2.2 为例，在下载目录打开 PowerShell，核对安装包摘要后安装。
+1. [下载插件压缩包](https://github.com/somnifex/wekbgo-harness/releases/download/v0.3.0/wekbgo-harness-0.3.0.tgz) `wekbgo-harness-0.3.0.tgz`，**无需解压**。
+2. 按住 Shift 并右键单击压缩包，复制文件路径。
+3. 在 DSH 打开 **插件 → 添加插件**，粘贴路径，去掉首尾的双引号，点 **安装 → 立即启用**。
 
-~~~powershell
-$package = 'wekbgo-harness-0.2.2.tgz'
-$hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256 -ErrorAction Stop).Hash
-if ((Get-Content SHA256SUMS -ErrorAction Stop) -notcontains "$hash  $package") {
-    throw '安装包校验失败'
-}
-dsh plugin add "./$package"
-~~~
+升级前请先[备份配置和知识库](docs/harness/user-guide.md#如何升级和回退)。
 
 ### 添加资料
 
-在 DSH 侧栏打开 **WeKBGo 知识库**。新配置默认使用当前用户的 `~/WeKnowledge`，也可选择 **新建知识库** 并指定已有文件夹。已有配置中保存的目录保持不变。打开目标库后，点击 **导入文件**，或直接将 Markdown 笔记放入库内。
+在 DSH 侧栏打开 **WeKBGo 知识库**。新配置默认使用当前用户的 `~/WeKnowledge`，也可选择 **新建知识库** 并指定已有文件夹。已有配置中保存的目录保持不变。打开目标库后，点击 **导入文件** 多选文件、点击 **导入文件夹**，或将文件和文件夹拖入管理页。核对清单后确认导入，原件保存到当前库的“资料”目录，文件夹层级保持不变。也可直接将 Markdown 笔记放入库内。
 
 Windows 下可使用普通账号运行，无需安装系统服务。遇到原生程序启动失败时，可在 **知识库设置 → 基本信息** 核对加载版本，并按需启用默认关闭的 **Windows 兼容模式**。适用范围和关闭方式见[Windows 启动与兼容性](plugins/wekbgo-harness/README.md#windows-启动与兼容性)。
 
@@ -46,14 +41,14 @@ Windows 下可使用普通账号运行，无需安装系统服务。遇到原生
 
 ## 可选组件
 
-Markdown、纯文本和默认词形匹配只需主包。0.2.2 主包包含原生程序和 BGE 模型，可选 Python 组件包单独构建。需要本地解析 PDF、Office 文档、扫描件或使用 BGE 语义模型时，可[按需安装依赖](plugins/wekbgo-harness/README.md#本地组件)或[自行生成离线包](plugins/wekbgo-harness/components/README.md#生成离线包)。旧版 Office 格式还需要 LibreOffice。
+Markdown、纯文本和默认词形匹配只需主包。主包包含原生程序和 BGE 模型，可选 Python 组件包单独构建。需要本地解析 PDF、Office 文档、扫描件或使用 BGE 语义模型时，可[按需安装依赖](plugins/wekbgo-harness/README.md#本地组件)或[自行生成离线包](plugins/wekbgo-harness/components/README.md#生成离线包)。旧版 Office 格式还需要 LibreOffice。
 
 检索也可接入 Ollama 或 OpenAI 兼容的嵌入服务。更换向量模型后需为各库重建索引。详见[向量检索与回退](plugins/wekbgo-harness/README.md#向量检索)。
 
 ## 数据与隐私
 
 - 笔记和原件保存在本地。隐藏目录 `.wekbgo` 包含索引、解析缓存、断点和笔记历史。升级前停用插件，备份 DSH 配置和完整知识库目录。
-- 移除知识库登记不会删除磁盘文件。清空选库不会删除已进入对话历史的内容。
+- **移除登记** 保留磁盘文件。**永久删除** 需输入库名确认，会删除整个目录及全部内容。清空选库不会删除已进入对话历史的内容。
 - 检索结果会交给当前聊天模型。远程嵌入和重排可能发送查询、资料或候选片段；远程解析可能发送页图或整份原件。授权前请核对范围与接收方，密钥交由 DSH 托管。
 
 ## 源码构建

@@ -4,6 +4,8 @@
 
 ## 个人知识库插件
 
+从[图文用户手册](harness/user-guide.md)开始：[安装插件](harness/user-guide.md#安装插件) → [导入文件](harness/user-guide.md#导入文件和文件夹) → [对话选库](harness/user-guide.md#在对话中选择资料)。离线分发请使用同版本的 HTML 或 PDF，生成方法见[手册维护](../CONTRIBUTING.md#插件手册维护)。
+
 | 任务 | 参考资料 |
 | --- | --- |
 | 首次使用 | [安装插件并检索资料](../README.md#快速开始) · [安装离线组件](../plugins/wekbgo-harness/components/README.md) |
@@ -13,7 +15,7 @@
 | 检索资料 | [选择向量模型、重建与回退](../plugins/wekbgo-harness/README.md#向量检索) · [会话工具](../plugins/wekbgo-harness/README.md#会话工具) |
 | 保护数据 | [备份与外部服务](../README.md#数据与隐私) · [模型来源](../plugins/wekbgo-harness/README.md#模型来源) |
 | 开发与发布 | [构建与测试](../CONTRIBUTING.md#插件开发) · [当前版本验证与摘要](harness/README.md) · [发布与回退](harness/release.md) |
-| 历史数据 | [0.2.0 验证](harness/verification-0.2.0.md) · [0.1.0 测试与检索基准](harness/verification-0.1.0.md) · [原始耗时数据](harness/benchmark.csv) |
+| 历史数据 | [0.2.2 验证](harness/verification-0.2.2.md) · [0.2.0 验证](harness/verification-0.2.0.md) · [0.1.0 测试与检索基准](harness/verification-0.1.0.md) · [原始耗时数据](harness/benchmark.csv) |
 
 ## WeKBGo 服务端
 

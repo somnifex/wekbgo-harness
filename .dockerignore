@@ -44,6 +44,7 @@ temp/
 /.resource-check/
 **/.wekbgo/
 /Knowledge/
+/WeKnowledge/
 /server
 /dist/
 /build/
@@ -85,3 +86,4 @@ fix-docker.sh
 
 # 注意:不要排除 docs/ —— 里面的 docs.go / swagger.json 是 Go 代码依赖的 swagger 包
 docs/images/
+docs/harness/

@@ -92,11 +92,13 @@ func serve(in io.Reader, out io.Writer, run Handler, disconnect func() error) er
 		ctx context.Context
 	}
 	queue := make(chan work, 16)
-	done := make(chan struct{})
+	// 目录和原文只读文件，不使用索引和预览状态。单独排队，避免等待整份文档解析。
+	browse := make(chan work, cap(queue))
+	var workers sync.WaitGroup
 
-	go func() {
-		defer close(done)
-		for r := range queue {
+	process := func(items <-chan work) {
+		defer workers.Done()
+		for r := range items {
 			ctx := r.ctx
 			var res any
 			err := ctx.Err()
@@ -139,7 +141,10 @@ func serve(in io.Reader, out io.Writer, run Handler, disconnect func() error) er
 				send(r.ID, nil, code, publicError(err), budget.Page)
 			}
 		}
-	}()
+	}
+	workers.Add(2)
+	go process(queue)
+	go process(browse)
 	scan := bufio.NewScanner(in)
 	scan.Buffer(make([]byte, 65536), 24<<20)
 	for session.Err() == nil && scan.Scan() {
@@ -176,13 +181,18 @@ func serve(in io.Reader, out io.Writer, run Handler, disconnect func() error) er
 			}
 			active[r.ID] = cancel
 			mu.Unlock()
-			queue <- work{r, ctx}
+			if disconnect != nil && (r.Method == "kb_list" || r.Method == "kb_read") {
+				browse <- work{r, ctx}
+			} else {
+				queue <- work{r, ctx}
+			}
 		}
 	}
 	if disconnect != nil || scan.Err() != nil {
 		stop()
 	}
 	close(queue)
-	<-done
+	close(browse)
+	workers.Wait()
 	return errors.Join(scan.Err(), writeErr)
 }

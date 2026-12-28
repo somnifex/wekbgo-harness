@@ -39,6 +39,9 @@ func (c *Core) pdfSource(a args) (any, error) {
 }
 
 func (c *Core) receive(ctx context.Context, a args) (any, error) {
+	if a.Mode == "plan" {
+		return c.planUpload(a.Files)
+	}
 	if a.Mode == "start" {
 		if !supported(a.Path) {
 			return nil, parser.ErrFormat
@@ -46,6 +49,9 @@ func (c *Core) receive(ctx context.Context, a args) (any, error) {
 		c.upload.Close()
 		c.upload, c.uploadID = nil, ""
 		up, err := c.store.BeginUpload(a.Path, a.Size)
+		if errors.Is(err, vault.ErrUploadExists) {
+			return result{"exists": true, "path": "资料/" + a.Path}, nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -67,6 +73,9 @@ func (c *Core) receive(ctx context.Context, a args) (any, error) {
 		return nil, vault.ErrPath
 	}
 	p, err := c.upload.Publish(ctx, a.Revision, parser.Validate)
+	if errors.Is(err, os.ErrExist) {
+		return result{"exists": true}, nil
+	}
 	if err != nil {
 		return nil, err
 	}

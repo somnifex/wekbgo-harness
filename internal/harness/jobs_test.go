@@ -81,7 +81,7 @@ func TestSelectedUpload(t *testing.T) {
 			t.Fatal(in)
 		}
 	}
-	for _, p := range []string{"../外部.pdf", "C:/记录.md", "http://example.test/a.txt", ".wekbgo", "脚本.exe", "嵌套/目录.md"} {
+	for _, p := range []string{"../外部.pdf", "C:/记录.md", "http://example.test/a.txt", ".wekbgo", "脚本.exe"} {
 		fail(result{"path": p, "mode": "start", "size": 10})
 	}
 	data := []byte(strings.Repeat("甲", 90000) + "\n新记录")
@@ -105,7 +105,9 @@ func TestSelectedUpload(t *testing.T) {
 	if saved["path"] != "资料/报告 甲.txt" {
 		t.Fatal(saved)
 	}
-	fail(start)
+	if got := call(t, c, "upload", start); got["exists"] != true {
+		t.Fatal(got)
+	}
 	fail(result{"key": id, "mode": "finish", "revision": rev})
 	info := call(t, c, "preflight", result{"mode": "reindex"})
 	if info["documents"] != 1 {

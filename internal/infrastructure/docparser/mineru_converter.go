@@ -3,6 +3,7 @@ package docparser
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -30,8 +32,22 @@ var minerUTransport = func() *http.Transport {
 	return tr
 }()
 
+var minerUInsecureTransport = func() *http.Transport {
+	tr := minerUTransport.Clone()
+	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // 仅自部署 MinerU 可选，限制重定向为同源。
+	return tr
+}()
+
 func minerUHTTPClient(config utils.SSRFSafeHTTPClientConfig) *http.Client {
 	return utils.NewSSRFSafeHTTPClientWithTransport(config, minerUTransport)
+}
+
+func minerUServiceClient(config utils.SSRFSafeHTTPClientConfig, insecure bool) *http.Client {
+	if !insecure {
+		return minerUHTTPClient(config)
+	}
+	config.SameOriginRedirectsOnly = true
+	return utils.NewSSRFSafeHTTPClientWithTransport(config, minerUInsecureTransport)
 }
 
 // defaultMinerUTimeout bounds one self-hosted parse; WEKBGO_MINERU_TIMEOUT
@@ -65,6 +81,7 @@ type MinerUReader struct {
 	language      string
 	// Shared: legacy parse_method / V1 ocr_mode take the same values.
 	parseMethod string
+	insecureTLS bool
 }
 
 // NewMinerUReader creates a reader from ParserEngineOverrides.
@@ -87,6 +104,7 @@ func NewMinerUReader(overrides map[string]string) *MinerUReader {
 		tableEnable:   parseBoolOr(overrides["mineru_enable_table"], true),
 		parseMethod:   types.ResolveMinerUParseMethod(overrides["mineru_parse_method"], legacyOCREnabled),
 		language:      stringOr(overrides["mineru_language"], "ch"),
+		insecureTLS:   parseBoolOr(overrides["mineru_insecure_tls"], os.Getenv("WEKBGO_MINERU_INSECURE_TLS") == "true"),
 	}
 	return c
 }
@@ -128,10 +146,10 @@ func (c *MinerUReader) Read(ctx context.Context, req *types.ReadRequest) (*types
 		return &types.ReadResult{Error: "no file content provided"}, nil
 	}
 
-	protocol, err := detectMinerUProtocol(ctx, minerUHTTPClient(utils.SSRFSafeHTTPClientConfig{
+	protocol, err := detectMinerUProtocol(ctx, minerUServiceClient(utils.SSRFSafeHTTPClientConfig{
 		Timeout:      mineruV1APITimeout,
 		MaxRedirects: 5,
-	}), c.endpoint, c.apiKey)
+	}, c.insecureTLS), c.endpoint, c.apiKey)
 	if err != nil {
 		return nil, fmt.Errorf("MinerU protocol detection: %w", err)
 	}
@@ -172,7 +190,7 @@ func (c *MinerUReader) Read(ctx context.Context, req *types.ReadRequest) (*types
 func (c *MinerUReader) readV1(
 	ctx context.Context, req *types.ReadRequest, protocol minerUProtocol,
 ) (*types.ReadResult, error) {
-	client := newMinerUV1Client(c.endpoint, c.apiKey, c.timeout)
+	client := newMinerUV1Client(c.endpoint, c.apiKey, c.timeout, c.insecureTLS)
 	client.jobs = c.Jobs
 	client.beforeSubmit = c.BeforeSubmit
 	parse := client.ParseWithLayout
@@ -360,10 +378,7 @@ func (c *MinerUReader) callFileParse(
 		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
 
-	client := minerUHTTPClient(utils.SSRFSafeHTTPClientConfig{
-		Timeout:      c.timeout,
-		MaxRedirects: 5,
-	})
+	client := minerUServiceClient(utils.SSRFSafeHTTPClientConfig{Timeout: c.timeout, MaxRedirects: 5}, c.insecureTLS)
 	if c.BeforeSubmit != nil {
 		if err := c.BeforeSubmit(); err != nil {
 			return "", nil, nil, err

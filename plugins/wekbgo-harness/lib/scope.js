@@ -14,13 +14,13 @@ export function createScopes(readLibraries) {
     sessions.delete(id)
     previous?.controller.abort(new Error('对话知识库选择已更改'))
   }
-  function prune(canKeep = () => true) {
+  function prune() {
     const valid = new Set(catalog().map(item => item.id))
     for (const [id, entry] of sessions) {
       if (entry.ids.some(key => !valid.has(key))) {
         clear(id)
         const ids = entry.ids.filter(key => valid.has(key))
-        if (ids.length && canKeep(id)) sessions.set(id, { ids, controller: new AbortController() })
+        if (ids.length) sessions.set(id, { ids, controller: new AbortController() })
       }
     }
   }

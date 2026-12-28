@@ -152,7 +152,7 @@ export async function visionImport(ctx, config, exec, run, path, revision, { che
   const pages = [], pageRefs = []
   const layout = config.parser === 'mineru'
   const { signal, agent } = exec
-  const selected = exec.selected || agent.model?.current()
+  const selected = exec.selected || agent?.model?.current()
   const provider = config.visionProvider || selected?.provider
   const model = config.visionModel || selected?.model
   if (exec.selected?.pdf) return readPdf(config, exec, run, path, revision, progress)
@@ -320,7 +320,7 @@ async function review(ctx, config, exec, item, role, attachment, route, progress
   const stop = () => { if (child) closing ??= Promise.resolve().then(() => child.dispose()).catch(() => {}) }
   try {
     const backend = ctx.subagents?.getProvider?.('spawn')
-    const isolated = ctx.restrictReview && backend?.continuable === true && backend.inheritsParentContext === false &&
+    const isolated = !!agent && ctx.restrictReview && backend?.continuable === true && backend.inheritsParentContext === false &&
       backend.capabilities?.agentPreset && backend.capabilities?.agentOptions
     const capacity = isolated && ctx.subagents.capacityOf(agent)
     const preset = capacity && capacity.running < capacity.limit && await ctx.agentPresets?.readDocument(config.reviewPreset).catch(() => null)

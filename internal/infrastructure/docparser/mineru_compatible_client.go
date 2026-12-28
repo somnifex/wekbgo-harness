@@ -57,8 +57,8 @@ func mcPreflight(ft string, isURL bool) error {
 }
 func MinerUCompatibleEndpoint(raw string) (string, error) {
 	u, e := url.Parse(strings.TrimRight(strings.TrimSpace(raw), "/"))
-	if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
-		return "", errors.New("需要 HTTPS 模型地址")
+	if e != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
+		return "", errors.New("模型服务地址无效")
 	}
 	u.Path = strings.TrimSuffix(u.Path, "/chat/completions")
 	if !strings.HasSuffix(u.Path, "/v1") {
@@ -84,7 +84,8 @@ func (e mcEngine) NewReader(_ context.Context, d ReaderDeps) (interfaces.DocRead
 	if strings.TrimSpace(d.MinerUCompatibleKey) == "" || validateMinerUOutboundURL(endpoint) != nil {
 		return nil, errors.New("模型配置不可用")
 	}
-	client := minerUHTTPClient(utils.SSRFSafeHTTPClientConfig{Timeout: 120 * time.Second, SameOriginRedirectsOnly: true})
+	insecure := parseBoolOr(d.Overrides["mineru_insecure_tls"], os.Getenv("WEKBGO_MINERU_INSECURE_TLS") == "true")
+	client := minerUServiceClient(utils.SSRFSafeHTTPClientConfig{Timeout: 120 * time.Second, SameOriginRedirectsOnly: true}, insecure)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &mcReader{endpoint: endpoint, model: d.Overrides["mineru_compatible_model"], key: d.MinerUCompatibleKey, client: client, beforeInference: d.BeforeInference}, nil
 }

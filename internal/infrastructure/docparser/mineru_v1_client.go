@@ -89,18 +89,13 @@ type minerUV1ParseOptions struct {
 	OCRMode string // auto, txt, ocr
 }
 
-func newMinerUV1Client(baseURL, apiKey string, jobTimeout time.Duration) *minerUV1Client {
+func newMinerUV1Client(baseURL, apiKey string, jobTimeout time.Duration, insecureTLS ...bool) *minerUV1Client {
+	allowInsecure := len(insecureTLS) > 0 && insecureTLS[0]
 	return &minerUV1Client{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		apiKey:  strings.TrimSpace(apiKey),
-		apiClient: minerUHTTPClient(utils.SSRFSafeHTTPClientConfig{
-			Timeout:      mineruV1APITimeout,
-			MaxRedirects: 5,
-		}),
-		bulkClient: minerUHTTPClient(utils.SSRFSafeHTTPClientConfig{
-			Timeout:      jobTimeout,
-			MaxRedirects: 5,
-		}),
+		baseURL:      strings.TrimRight(baseURL, "/"),
+		apiKey:       strings.TrimSpace(apiKey),
+		apiClient:    minerUServiceClient(utils.SSRFSafeHTTPClientConfig{Timeout: mineruV1APITimeout, MaxRedirects: 5}, allowInsecure),
+		bulkClient:   minerUServiceClient(utils.SSRFSafeHTTPClientConfig{Timeout: jobTimeout, MaxRedirects: 5}, allowInsecure),
 		pollInitial:  mineruV1PollInitial,
 		pollMax:      mineruV1PollMax,
 		jobTimeout:   jobTimeout,
@@ -109,8 +104,6 @@ func newMinerUV1Client(baseURL, apiKey string, jobTimeout time.Duration) *minerU
 		cancelBudget: mineruV1CancelBudget,
 	}
 }
-
-// --- wire types ---
 
 type minerUV1ErrorEnvelope struct {
 	Error struct {
@@ -167,8 +160,6 @@ func minerUV1JobTerminal(status string) bool {
 	}
 	return false
 }
-
-// --- protocol detection ---
 
 // A worker usually talks to one deployment. Keep only the latest validated
 // protocol, and always revalidate its representation before submitting files.
@@ -322,8 +313,6 @@ const rawResponseLogBytes = 4000
 func rawResponsePreview(raw string) string {
 	return truncateForLog(raw, rawResponseLogBytes)
 }
-
-// --- parse flow ---
 
 // Parse uploads content, runs a parse job and returns the markdown and
 // images extracted from the job's zip artifact.
@@ -623,8 +612,6 @@ func (c *minerUV1Client) downloadURL(ctx context.Context, rawURL string) ([]byte
 	}
 	return data, nil
 }
-
-// --- HTTP helpers ---
 
 type minerUV1APIError struct {
 	status int

@@ -12,7 +12,7 @@ function client(host, config = defaults, request = () => null) {
   }))).json()
 }
 
-test('企业解析仅传递当前 HTTPS 服务的精确域名授权', async t => {
+test('MinerU 支持内网 HTTP、自签 HTTPS，并遵守宿主的精确域名授权', async t => {
   const previous = { ...process.env }
   t.after(() => {
     for (const k of ['SSRF_WHITELIST','SSRF_WHITELIST_EXTRA','SSRF_DNS_WHITELIST_ONLY']) {
@@ -21,6 +21,15 @@ test('企业解析仅传递当前 HTTPS 服务的精确域名授权', async t =>
     }
   })
   const config = { ...defaults, parser:'mineru', mineruUrl:'https://docs.example.org/v1' }
+  delete process.env.SSRF_DNS_WHITELIST_ONLY
+  for (const mineruMode of ['compatible', 'self']) {
+    const env = await environment({}, { ...config, mineruMode, mineruUrl: 'http://[::1]:8000' })
+    assert.equal(env.SSRF_WHITELIST, '::1')
+    assert.equal(env.WEKBGO_MINERU_INSECURE_TLS, undefined)
+    assert.equal((await environment({}, { ...config, mineruMode })).WEKBGO_MINERU_INSECURE_TLS, 'true')
+    assert.equal((await environment({}, { ...config, mineruMode, mineruSkipTlsVerify: false })).WEKBGO_MINERU_INSECURE_TLS, 'false')
+  }
+  assert.equal((await environment({}, { ...config, mineruMode: 'cloud' })).WEKBGO_MINERU_INSECURE_TLS, undefined)
   process.env.SSRF_DNS_WHITELIST_ONLY = 'true'
   process.env.SSRF_WHITELIST = '*.example.org,other.example.org'
   process.env.SSRF_WHITELIST_EXTRA = 'docs.example.org.evil.invalid'
@@ -30,7 +39,7 @@ test('企业解析仅传递当前 HTTPS 服务的精确域名授权', async t =>
   assert.equal(env.SSRF_WHITELIST,'docs.example.org')
   assert.equal(env.SSRF_DNS_WHITELIST_ONLY,'true')
   assert.equal((await environment({},defaults)).SSRF_WHITELIST,undefined)
-  assert.equal((await environment({}, { ...config, mineruUrl:'http://docs.example.org/v1' })).SSRF_WHITELIST, undefined)
+  assert.equal((await environment({}, { ...config, mineruUrl:'http://docs.example.org/v1' })).SSRF_WHITELIST, 'docs.example.org')
 })
 
 test('MinerU 样张只允许设置页确认，拒绝会话工具、过期和重复请求', async () => {

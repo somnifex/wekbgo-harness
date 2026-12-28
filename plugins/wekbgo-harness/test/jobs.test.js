@@ -136,7 +136,7 @@ test('导入预估尊重复杂页范围，缺少页数标为待核实', async ()
 
 test('视觉复核固定提供方，受限预设走子代理，容量不足或预设携带工具时走无工具模型', async () => {
   const { visionImport } = await import('../lib/vision.js')
-  for (const mode of ['child', 'disposeError', 'full', 'tools', 'partial', 'invalid', 'inherited', 'unknown', 'unrestricted', 'unsafe']) {
+  for (const mode of ['child', 'disposeError', 'full', 'tools', 'partial', 'invalid', 'inherited', 'unknown', 'unrestricted', 'unsafe', 'manager']) {
     let disposed = 0, streams = 0, detached = 0
     const ctx = {
       llm: {
@@ -162,7 +162,7 @@ test('视觉复核固定提供方，受限预设走子代理，容量不足或�
       attachments:{saveImage:()=>({})},
     }
     const task=visionImport(ctx,{...defaults,parser:'vlm',reviewPreset:'review',visionProvider:'local',visionModel:'synthetic'},
-      {agent:{},signal:new AbortController().signal},()=>({page:1,complex:true,pages:1,image:'iVBORw0KGgo=',revision:'r'}),'页.pdf')
+      {agent:mode==='manager'?undefined:{},signal:new AbortController().signal},()=>({page:1,complex:true,pages:1,image:'iVBORw0KGgo=',revision:'r'}),'页.pdf')
     if(mode==='invalid'){ await assert.rejects(task,/未完成/);continue }
     const result = await task
     assert.equal(result.pages[0].review,['partial','unsafe'].includes(mode))

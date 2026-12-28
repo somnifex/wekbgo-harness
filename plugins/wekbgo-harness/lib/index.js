@@ -1,4 +1,5 @@
 import { managementRoute } from './management.js'
+import { catalog, rootKey, removeLibrary } from './libraries.js'
 import { createScopes } from './scope.js'
 import Schema from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -14,9 +15,11 @@ export const name = 'wekbgo-harness'
 export const inject = ['tools']
 export const Config = configSchema(Schema)
 
-function runtime(ctx, config, libraries, previous, selection) {
+function runtime(ctx, config, libraries, previous, selection, deleteLibrary) {
   const host = {
     selection,
+    get libraries() { return libraries() },
+    deleteLibrary,
     get profile() { return ctx.get('profileContext') },
     get approval() { return ctx.get('approval') },
     get credentials() { return ctx.get('credentials') },
@@ -64,7 +67,7 @@ function runtime(ctx, config, libraries, previous, selection) {
     // 等待取消后的事务与任务记录落盘，新实例启动前释放旧目录。
     let timer
     try {
-      await Promise.race([jobs.close(), new Promise(resolve => { timer = setTimeout(resolve, 32000) })])
+      await Promise.race([Promise.all([route.close(), jobs.close()]), new Promise(resolve => { timer = setTimeout(resolve, 32000) })])
     } finally { clearTimeout(timer) }
     disposed = true
     const worker = await starting?.catch(() => undefined)
@@ -73,12 +76,11 @@ function runtime(ctx, config, libraries, previous, selection) {
 }
 
 export function apply(ctx, settings) {
-  const readConfig = () => Object.fromEntries(Object.entries(defaults).map(([name, fallback]) => [name, settings[name]?.get?.() ?? settings[name] ?? fallback]))
-  function libraries() {
-    const rows = settings.libraries?.get?.() ?? settings.libraries ?? []
-    const { root } = readConfig()
-    return rows.some(row => row.root === root) ? rows : [{ root }, ...rows]
-  }
+  const readConfig = () => ({
+    ...Object.fromEntries(Object.entries(defaults).map(([name, fallback]) => [name, settings[name]?.get?.() ?? settings[name] ?? fallback])),
+    libraries: settings.libraries?.get?.() ?? settings.libraries ?? [],
+  })
+  const libraries = () => catalog(readConfig())
   const scopes = createScopes(libraries)
   const profile = ctx.get('profileContext')
   const bundles = profile?.startedBundles ?? []
@@ -105,62 +107,83 @@ export function apply(ctx, settings) {
     } catch { return { error: '请等当前对话完成后再修改知识库' } }
   }
   const closing = new Map()
-  const extra = new Map()
-  const create = config => runtime(ctx, config, libraries, closing.get(config.root), selection)
-  let active = create(readConfig())
-  function release(source) {
-    const { root } = source.config
+  const runtimes = new Map()
+  const removing = new Set()
+  let config = readConfig()
+  function sourceFor(root) {
+    const key = rootKey(root)
+    if (removing.has(key)) throw new Error('知识库正在移除')
+    if (!runtimes.has(key)) runtimes.set(key, runtime(ctx, { ...config, root }, libraries, closing.get(key), selection, deleteLibrary))
+    return runtimes.get(key)
+  }
+  function release(key) {
+    const source = runtimes.get(key)
+    if (!source) return closing.get(key)
+    runtimes.delete(key)
     const pending = source.close().finally(() => {
-      if (closing.get(root) === pending) closing.delete(root)
+      if (closing.get(key) === pending) closing.delete(key)
     })
-    closing.set(root, pending)
+    closing.set(key, pending)
     return pending
   }
   function releaseAll() {
-    release(active)
-    for (const entry of extra.values()) release(entry.source)
-    extra.clear()
+    for (const key of runtimes.keys()) release(key)
     return Promise.all(closing.values())
   }
   function refresh(force = false) {
-    scopes.prune(id => live(id)?.status === 'idle')
+    scopes.prune()
     for (const agent of ctx.get('agents')?.list() ?? []) sync(agent)
-    const config = readConfig()
-    if (!force && Object.keys(config).every(key => config[key] === active.config[key])) return
-    const previous = releaseAll()
-    active = create(config)
-    return previous
+    const previous = config
+    config = readConfig()
+    const restart = Object.keys(defaults).some(key => !['root','librariesInitialized'].includes(key) && config[key] !== previous[key])
+    if (force || restart) return releaseAll()
+    // 空名录配置请求可能用旧的 ~/ 路径创建实例。重新登记绝对路径后，
+    // 旧实例的会话和目录校验仍绑定原路径，不能仅凭同一磁盘位置复用。
+    const registered = new Set(libraries().map(row => row.root))
+    for (const [key, source] of runtimes) if (!registered.has(source.config.root)) release(key)
   }
   ctx.on('loader/volatile-update', () => refresh())
   ctx.on('credentials/reference-updated', ref => {
-    if (ref && Object.entries(active.config).some(([k,v]) => k.endsWith('Credential') && v === ref)) return refresh(true)
+    if (ref && Object.entries(config).some(([k,v]) => k.endsWith('Credential') && v === ref)) return refresh(true)
   })
   ctx.effect(() => () => { scopes.close(); return releaseAll() })
   ctx.inject(['skills'], registerSkills)
+  // 名录为空时仍允许配置服务和登记新库，禁止通过旧默认路径重建目录。
+  const globalOps = new Set(['version','selection','credential','visionModels','probeVision','probeLayout','validateSettings','checkRoot'])
   ctx.inject(['connection'], sub => sub.connection?.fetch.register({
-    ...active.route,
+    path: '/api/wekbgo-harness', methods: ['POST'], requestBody: 'buffered',
     async fetch(request) {
-      const source = active
-      const response = await source.route.fetch(request)
-      return source === active || response.headers.has('X-WeKBGo-Credential-Saved') ? response : Response.json({ error: '设置已更改，请重新打开' })
+      if (request.headers.get('content-type') !== 'application/json') return new Response(null, { status: 415 })
+      let data
+      try { data = await request.json() } catch { return new Response(null, { status: 400 }) }
+      const rows = libraries()
+      const root = data?.root ?? config.root
+      const row = rows.find(item => item.root === root)
+      if (!row && !globalOps.has(data?.op)) return Response.json({ error: '知识库未登记' })
+      const target = row?.root || rows[0]?.root || config.root
+      if (removing.has(rootKey(target))) return Response.json({ error: '知识库正在移除' })
+      return sourceFor(target).route.fetch(request, data)
     },
   }))
-  // 同一目录的并发工具共用一个进程，非管理库的最后一个调用退出时释放。
-  async function withLibrary(root, fn) {
-    if (root === active.config.root) return fn(active)
-    let entry = extra.get(root)
-    if (!entry) {
-      entry = { source: create({ ...active.config, root }), count: 0 }
-      extra.set(root, entry)
-    }
-    entry.count++
-    try { return await fn(entry.source) }
-    finally {
-      if (--entry.count === 0 && extra.get(root) === entry) {
-        extra.delete(root)
-        await release(entry.source)
-      }
-    }
+  async function deleteLibrary(row, permanent, revision) {
+    const key = rootKey(row.root)
+    if (removing.has(key)) throw new Error('知识库正在移除')
+    const service = ctx.get('settings')
+    if (!service?.mutate) throw new Error('当前设置只读')
+    const currentRevision = () => service.describe().find(item => item.ns === name)?.revision
+    if (revision === undefined || revision !== currentRevision()) throw new Error('设置已更新，请重新打开')
+    removing.add(key)
+    try {
+      await removeLibrary({ row, permanent, rows: libraries(), root: config.root, profile: profile?.dir,
+        release: () => release(key),
+        async update(libraries, root) {
+          const patch = { libraries, librariesInitialized: true, ...(root && { root }) }
+          const ops = Object.entries(patch).map(([field, value]) => ({ op: 'set', path: [field], value }))
+          await service.mutate(name, ops, revision)
+          revision = currentRevision()
+        },
+      })
+    } finally { removing.delete(key) }
   }
   for (const [method, [description, parameters]] of Object.entries(specs)) {
     registry.register(defineTool({
@@ -171,10 +194,11 @@ export function apply(ctx, settings) {
         exec.signal.throwIfAborted()
         const { library, ...args } = structuredClone(input)
         check(method, args)
-        const origin = active
         const sessionId = exec.agent?.session?.id
         if (headless && library === undefined) {
-          return JSON.stringify(await executeIn(origin, method, args, exec, origin))
+          const row = libraries().find(item => item.root === config.root)
+          if (!row) throw new Error('请先登记知识库')
+          return JSON.stringify(await executeIn(sourceFor(row.root), method, args, exec))
         }
         if (!sessionId || live(sessionId) !== exec.agent) throw new Error('无效会话')
         const { rows, signal } = scopes.resolve(sessionId, method, library)
@@ -183,10 +207,8 @@ export function apply(ctx, settings) {
         const results = []
         for (const row of rows) {
           scoped.signal.throwIfAborted()
-          if (origin !== active) throw new Error('设置已更改，请重新确认')
-          const data = await withLibrary(row.root, source => executeIn(source, method, { ...args }, scoped, origin))
+          const data = await executeIn(sourceFor(row.root), method, { ...args }, scoped)
           scoped.signal.throwIfAborted()
-          if (origin !== active) throw new Error('设置已更改，请重新确认')
           results.push({ ...data, library: row.id, libraryName: row.name })
         }
         return JSON.stringify(results.length === 1 ? results[0] : { libraries: results })
@@ -212,7 +234,7 @@ export function apply(ctx, settings) {
       },
     }))
   }
-  async function executeIn(source, method, args, exec, origin) {
+  async function executeIn(source, method, args, exec) {
     const { config, getWorker, jobs, host } = source
     const run = async (op, params) => (await getWorker()).request(op, params, exec.signal)
     if (method === 'kb_inspect' && args.jobId) return await jobs.status(args.jobId) || { state: '未找到任务' }
@@ -249,7 +271,6 @@ export function apply(ctx, settings) {
     if (channels.length || targets.length || method === 'kb_save' || method === 'kb_update' || method === 'kb_reindex') targets.unshift('知识库 · ' + config.root)
     await permit(host, exec, method, args, targets, channels)
     exec.signal.throwIfAborted()
-    if (origin !== active) throw new Error('设置已更改，请重新确认')
     if (tracked || method === 'kb_update' && args.mode !== 'move') {
       const task = jobs.start(method, args, estimateResult?.info ?? { documents: 1 }, { agent: exec.agent, signal: exec.signal, selected })
       return task

@@ -31,7 +31,15 @@ npm --prefix plugins/wekbgo-harness test
 
 在 Windows 上运行 `node test/install-smoke.mjs --web` 前，先在插件目录执行 `npm pack`，并确保本机已安装 DSH 桌面版、Chrome，且 Node 能解析 `playwright-core`。如需更新首页截图，将 `WEKBGO_SCREENSHOTS` 指向临时目录，仅选用检查过的 `overview.png`。安装包、校验清单和其他测试截图不提交到 Git。详细命令见[专项回归](docs/harness/README.md#复现)和[发布指南](docs/harness/release.md)。
 
-发布时将主包和 `SHA256SUMS` 放入 `dist/wekbgo-harness/<版本号>/`。清理插件目录的重复 `.tgz`、废弃的本地候选包和测试临时目录，保留正式历史版本及正在使用的 `bin/`、`model/`。Windows 构建临时生成的 `cmd/wekbgo-harness/manifest_windows.syso` 由脚本清理，不加入 Git。
+发布时将主包、离线手册和 `SHA256SUMS` 放入 `dist/wekbgo-harness/<版本号>/`。校验后清理已归档的中间副本，保留历史版本及正在使用的 `bin/`、`model/`。Windows 构建临时生成的 `cmd/wekbgo-harness/manifest_windows.syso` 由脚本清理，不加入 Git。
+
+### 插件手册维护
+
+开发者和 Agent 修改安装、设置、选库、导入、检索、数据管理或错误提示时，在同一变更中更新[图文用户手册](docs/harness/user-guide.md)和相关 README。手册是 HTML 和 PDF 的唯一内容源。对照实际界面检查按钮名称、默认值、操作结果和失败后的处理步骤；版本变化时同步安装包名、示例与版本截图。
+
+1. 使用隔离的 DSH 配置、示例库和合成文件重新操作。可参考 [Web 回归](plugins/wekbgo-harness/test/web-smoke.mjs) 的定位方式，以 1.5 倍像素密度采集面板。把使用中的脱敏 PNG 放在 [harness-user](docs/images/harness-user)，保留稳定的英文文件名。不要提交个人路径、令牌、真实原件或未引用的测试截图。
+2. 在仓库根目录执行 `node scripts/build-harness-guide.mjs`。需先安装前端依赖中的 `marked`，并确保根目录的 Node 能解析 `playwright-core`，本机安装 Chrome。可通过 `NODE_PATH` 指向已有的测试依赖目录。脚本读取插件版本，生成 `build/wekbgo-harness/` 下的单文件 HTML 和 A4 PDF。
+3. 断网打开 HTML，检查目录跳转、图片和窄屏排版。逐页检查 PDF 的中文、分页、截图与页脚。二级标题会另起一页，相邻的两张图在宽屏和打印时并排。按[发布指南](docs/harness/release.md)归档并重新计算摘要，不手改生成文件。
 
 ## WeKBGo 服务端
 

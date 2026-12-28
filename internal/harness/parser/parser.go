@@ -35,6 +35,7 @@ var ErrFormat = errors.New("文档格式不支持或内容损坏")
 type Options struct {
 	Mode, MinerUMode, LayoutMode string
 	Endpoint, Model, Key         string
+	InsecureTLS                  bool
 	AllowRemote, AllPages        bool
 	MaxRequests                  int
 	Authorize                    func(hash, service string, page int) bool
@@ -124,7 +125,7 @@ func FromEnv() Options {
 		prefix = "WEKBGO_VLM_"
 	}
 	budget, _ := strconv.Atoi(os.Getenv("WEKBGO_PARSE_BUDGET"))
-	return Options{Mode: mode, LayoutMode: os.Getenv("WEKBGO_MINERU_LAYOUT"), MinerUMode: os.Getenv("WEKBGO_MINERU_MODE"), Endpoint: os.Getenv(prefix + "URL"), Model: os.Getenv(prefix + "MODEL"), Key: os.Getenv(prefix + "KEY"), AllPages: os.Getenv("WEKBGO_PARSE_ALL") == "true", AllowRemote: os.Getenv("WEKBGO_ALLOW_REMOTE_PARSE") == "true", MaxRequests: budget}
+	return Options{Mode: mode, LayoutMode: os.Getenv("WEKBGO_MINERU_LAYOUT"), MinerUMode: os.Getenv("WEKBGO_MINERU_MODE"), Endpoint: os.Getenv(prefix + "URL"), Model: os.Getenv(prefix + "MODEL"), Key: os.Getenv(prefix + "KEY"), InsecureTLS: os.Getenv("WEKBGO_MINERU_INSECURE_TLS") == "true", AllPages: os.Getenv("WEKBGO_PARSE_ALL") == "true", AllowRemote: os.Getenv("WEKBGO_ALLOW_REMOTE_PARSE") == "true", MaxRequests: budget}
 }
 
 func ext(name string) string { return strings.ToLower(strings.TrimPrefix(filepath.Ext(name), ".")) }

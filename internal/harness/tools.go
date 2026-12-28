@@ -33,6 +33,7 @@ type pageRef struct {
 	Layout      bool
 }
 type args struct {
+	Files                                                               []uploadCandidate
 	Offset, Size                                                        int64
 	Data                                                                []byte
 	Key                                                                 string

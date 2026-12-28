@@ -143,7 +143,7 @@ func compatible(ctx context.Context, data []byte, digest, format string, o Optio
 	if o.Model == "" {
 		o.Model = "MinerU-4.0"
 	}
-	over := map[string]string{"mineru_compatible_base_url": o.Endpoint, "mineru_compatible_model": o.Model, "mineru_compatible_configured": "true"}
+	over := map[string]string{"mineru_compatible_base_url": o.Endpoint, "mineru_compatible_model": o.Model, "mineru_compatible_configured": "true", "mineru_insecure_tls": strconv.FormatBool(o.InsecureTLS)}
 	r, e := docparser.NewReader(ctx, docparser.MinerUCompatibleEngineName, format, false, docparser.ReaderDeps{MinerUCompatibleKey: o.Key, Overrides: over, BeforeInference: reserve})
 	if e != nil {
 		return nil, e
@@ -242,7 +242,7 @@ func miner(ctx context.Context, format string, b []byte, o Options) ([]Page, err
 	}
 	switch o.MinerUMode {
 	case "server", "self":
-		reader := docparser.NewMinerUReader(map[string]string{"mineru_endpoint": o.Endpoint, "mineru_server_api_key": o.Key})
+		reader := docparser.NewMinerUReader(map[string]string{"mineru_endpoint": o.Endpoint, "mineru_server_api_key": o.Key, "mineru_insecure_tls": strconv.FormatBool(o.InsecureTLS)})
 		reader.OmitResponseLog = true
 		reader.BeforeSubmit = func() error { return reserve(1, 1) }
 		store, err := openCheckpoints(ctx, "jobs-"+format+"-"+digest, o)

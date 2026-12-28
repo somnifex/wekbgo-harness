@@ -42,8 +42,14 @@
 /api.html
 /cmd/wekbgo-harness/manifest_windows.syso
 
-# 按版本整理的本地发布附件和校验清单
+# 本地发布附件统一归入 dist/。避免从仓库根目录打包时误提交副本。
 /dist/
+/wekbgo-harness-*.tgz
+/wekbgo-harness-*.tgz.sha256
+/wekbgo-harness-user-guide-*.html
+/wekbgo-harness-user-guide-*.pdf
+/wekbgo-components-*.zip
+/SHA256SUMS
 
 # JavaScript 依赖与工具缓存
 node_modules/
