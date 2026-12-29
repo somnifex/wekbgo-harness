@@ -12,6 +12,8 @@ export const defaults = {
   mineruSkipTlsVerify: true,
   librariesInitialized: false,
   layoutUrl: '', layoutCredential: '', layoutModel: '',
+  visionSelection: 'auto', recognitionScope: 'complex', recognitionQuality: 'balanced', offlineOcr: 'fallback',
+  allowWholeDocument: false, splitDelivery: false,
   visionEdge: 2200, visionProvider: '', visionModel: '', reviewPreset: '',
   embeddingTokenizer: '', embeddingLimit: 8192, queryPrefix: '',
   embeddingProvider: 'local', embeddingPackage: '', embeddingDigest: '', queryExpansion: true, embeddingUrl: '', embeddingModel: '', embeddingCredential: '',
@@ -19,11 +21,15 @@ export const defaults = {
 }
 
 export const choices = {
-  parser: ['auto', 'local', 'mineru', 'vlm'],
+  visionSelection: ['auto','current','fixed'], recognitionScope: ['scan','complex','all'],
+  recognitionQuality: ['fast','balanced','precise','custom'], offlineOcr: ['off','prefer','fallback'],
+  parser: ['smart','auto', 'local', 'mineru', 'vlm'],
   mineruLayout: ['auto', 'native', 'page', 'local', 'service', 'vision'],
   mineruMode: ['compatible', 'self', 'cloud', 'local'],
   embeddingProvider: ['local', 'bge', 'openai', 'ollama'],
 }
+
+export const recognitionFields = ['parser','visionProvider','visionModel','visionSelection','offlineOcr','recognitionScope','recognitionQuality','visionEdge','parseBudget','outputBudget','reviewPreset','keepTables','keepImages']
 
 export function configSchema(Schema) {
   // 名录仅供界面使用，不参与运行时比对，收藏和置顶不会中止任务。
@@ -33,6 +39,8 @@ export function configSchema(Schema) {
   }))
   fields.libraries = Schema.array(Schema.object({
     root: Schema.string().required(), name: Schema.string().required(), description: Schema.string(),
+    registration: Schema.string(), smartDefault: Schema.boolean(), pageGrant: Schema.string(),
+    recognition: Schema.object(Object.fromEntries(recognitionFields.map(k => [k, choices[k] ? Schema.union(choices[k]) : Schema[typeof defaults[k]]()]))),
     favorite: Schema.boolean(), pinned: Schema.boolean(), opened: Schema.number(),
   })).default([]).volatile()
   return Schema.object(fields)
@@ -67,7 +75,7 @@ export function routeNames(config, method, args = {}) {
     }
     else targets.push('上传完整原件 · ' + (config.mineruMode === 'cloud' ? cloud : endpoint('mineru')))
   }
-  if (method === 'kb_import' && config.parser === 'vlm') {
+  if (method === 'kb_import' && config.parser === 'vlm' && !config.splitDelivery) {
     targets.push('页图 · ' + (config.visionModel || '当前视觉模型'))
     if (config.reviewPreset) targets.push('原图与转录复核 · ' + config.reviewPreset)
   }
@@ -143,8 +151,9 @@ export async function validateSettings(host, config, patch, signal) {
   if (![30, 50, 100].includes(candidate.listPageSize)) throw new Error('分页数量无效')
   const compatible = candidate.parser === 'mineru' && candidate.mineruMode === 'compatible'
   if (candidate.parser === 'mineru' && candidate.mineruMode === 'cloud' && !candidate.mineruCredential) throw new Error('找不到所选凭据')
-  if (candidate.parser === 'vlm' || compatible && candidate.mineruLayout === 'vision') {
+  if (candidate.parser === 'smart' || candidate.parser === 'vlm' || compatible && candidate.mineruLayout === 'vision') {
     const { visionProvider, visionModel } = candidate
+    if (candidate.visionSelection === 'fixed' && !visionProvider) throw new Error('请选择指定的视觉模型')
     if (!!visionProvider !== !!visionModel) throw new Error('请同时填写提供方和视觉模型')
     if (visionProvider) {
       const info = await host.llm?.resolveModelInfo(visionProvider, visionModel, signal)
@@ -195,10 +204,18 @@ export async function environment(ctx, config, checkOnly = false) {
       env.WEKBGO_PYTHON = python
     }
   }
+  if (process.platform === 'win32' && process.arch === 'x64') {
+    const modules = fileURLToPath(new URL('../bin/reader/', import.meta.url))
+    if (await access(join(modules, 'pypdf', '__init__.py')).then(() => true, () => false)) {
+      env.WEKBGO_READER_LIB = modules
+      const python = join(dirname(process.execPath), 'resources/runtime/primary-runtime/dependencies/python/python.exe')
+      if (!env.WEKBGO_PYTHON && await access(python).then(() => true, () => false)) env.WEKBGO_PYTHON = python
+    }
+  }
   if (!Number.isSafeInteger(config.visionEdge) || config.visionEdge < 256 || config.visionEdge > 4096) throw new Error('分区边长须为 256 至 4096 像素')
   const limits = ctx.attachments?.imageLimits
   const edge = Math.min(config.visionEdge, limits?.maxImageDimension ?? Infinity, Math.floor(Math.sqrt(limits?.maxImagePixels ?? Infinity)))
-  if (edge < 256 && config.parser === 'vlm') throw new Error('宿主图片尺寸上限过低')
+  if (edge < 256 && ['smart','vlm'].includes(config.parser)) throw new Error('宿主图片尺寸上限过低')
   env.WEKBGO_VLM_MAX_EDGE = String(Math.max(256, edge))
   env.WEKBGO_ROOT = root
   env.WEKBGO_EMBEDDING_PROVIDER = config.embeddingProvider
@@ -220,7 +237,8 @@ export async function environment(ctx, config, checkOnly = false) {
     env.WEKBGO_EMBEDDING_MANIFEST_SHA256 = config.embeddingDigest.toLowerCase()
   }
   if (config.rerank) await channel('rerank')
-  env.WEKBGO_PARSER = config.parser === 'vlm' ? 'local' : config.parser
+  if (['smart','vlm'].includes(config.parser) && config.offlineOcr === 'off') env.WEKBGO_NATIVE_ONLY = 'true'
+  env.WEKBGO_PARSER = ['smart','vlm'].includes(config.parser) ? 'local' : config.parser
   env.WEKBGO_KEEP_IMAGES = String(config.keepImages !== false)
   env.WEKBGO_KEEP_TABLES = String(config.keepTables !== false)
   env.WEKBGO_PARSE_BUDGET = String(config.parseBudget)

@@ -93,7 +93,7 @@
             h('header', { className: 'wk-bar' }, h('div', { className: 'wk-crumb' },
               h('button', { type: 'button', onClick: () => open(null) }, icon('Library', 20), '知识库'), icon('ChevronRight'), h('h2', null, current.name)), gear),
             h('p', { className: 'wk-muted' }, current.root),
-            h(Manager, { key: current.root, root: current.root, name: current.name, imports, taskView, pageSize: value.listPageSize, full: true, compatible: value.parser === 'mineru' && value.mineruMode === 'compatible' })) :
+            h(Manager, { openRecognitionSettings: () => configure(current.root), key: current.root, root: current.root, name: current.name, imports, taskView, pageSize: value.listPageSize, full: true, compatible: value.parser === 'mineru' && value.mineruMode === 'compatible' })) :
           h('div', null,
             h('header', { className: 'wk-bar' }, h('h1', null, icon('Library', 24), '知识库'),
               h('div', { className: 'wk-tools' }, gear,
@@ -126,5 +126,5 @@
           imports.panels(libraries),
           settings && h(Modal, { title: '知识库设置', busy: saving, close: () => {
             if (!dirty || window.confirm('放弃尚未保存的设置？')) { configure(false); setDirty(false) }
-          } }, h(Settings, { ctx, form, standalone: true, onDirty: setDirty, onSaving: setSaving, sharedImports: imports }))))
+          } }, h(Settings, { ctx, form, recognitionRoot: typeof settings === 'string' ? settings : '', standalone: true, onDirty: setDirty, onSaving: setSaving, sharedImports: imports }))))
     }

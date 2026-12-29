@@ -1,4 +1,4 @@
-    function Manager({ compatible, full, root, name, imports, taskView, pageSize = 50 }) {
+    function Manager({ openRecognitionSettings, compatible, full, root, name, imports, taskView, pageSize = 50 }) {
       const [tab, setTab] = useState('文档')
       const [grid, setGrid] = useState(false)
       const [folder, setFolder] = useState('')
@@ -91,6 +91,8 @@
       const [total, setTotal] = useState(0)
       const listing = useRef({})
       const lastView = useRef(null)
+      const returnTo = useRef()
+      const [capabilities, showCapabilities] = useState(null)
       const [instance, setInstance] = useState('')
       const [connectionError, setConnectionError] = useState('')
       const [search, setSearch] = useState('')
@@ -257,7 +259,7 @@
             await openEditor(await readNote(args.path, args.revision)); return
           }
           const data = await request(op, args, undefined, signal)
-          if (op === 'components') { report(data.message); window.alert(data.message); return }
+          if (op === 'components') { showCapabilities(data); return }
           if (op === 'sync') { report('更新 ' + data.indexed + ' 份 · 移除 ' + data.removed + ' 份 · 跳过 ' + (data.skipped?.length || 0) + ' 份'); return }
           if (op === 'retryPDF') { inspectJob(null); select(null); setJob(data); return }
           if (op === 'documents') {
@@ -435,6 +437,17 @@
       const organizing = !full || tab === '整理'
       const tasks = !full || tab === '任务与索引'
       const blocked = busy || !instance
+      const configureRecognition = () => {
+        returnTo.current = { instance, id:task.id, review:selected?.reviewPages && selected.args }
+        openRecognitionSettings?.()
+      }
+      useEffect(() => {
+        const pending = returnTo.current
+        if (!pending || !instance || pending.instance === instance) return
+        returnTo.current = null
+        if (pending.review) run('review', pending.review)
+        else if (pending.id) run('kb_inspect', { jobId:pending.id })
+      }, [instance])
       const task = jobDetail && jobDetail.id !== job.id ? jobDetail : job
       const timing = task.report?.timing
       const attempts = recent.find(row => row.id === task.id)?.attempts
@@ -446,7 +459,7 @@
       const review = task.report?.review
       const groups = Object.entries(Array.isArray(review) ? { [task.path]: review } : review || {}).filter(([,pages]) => pages.length)
       const retry = row => h('div', { className:'kb-actions' }, button(row.report?.engine === 'local' && /[.]pdf$/i.test(row.path) ? '重试未完成和待复核页' : '重试此文件', () => submitFiles('parse', [row]), blocked || importing || job.state === '进行中'),
-        row.report?.engine === 'local' && /[.]pdf$/i.test(row.path) && button('重新解析全部页面', () => run('retryPDF', { id: row.id, path: row.path }), blocked || importing || job.state === '进行中'))
+        ['local','dsh-vlm'].includes(row.report?.engine) && /[.]pdf$/i.test(row.path) && button('重新解析全部页面', () => run('retryPDF', { id: row.id, path: row.path }), blocked || importing || job.state === '进行中'))
       const importer = h('div', { className: 'kb-actions' },
         full && button('新建笔记', () => openEditor({ path: (folder || 'Inbox') + '/新笔记.md', content: '', tags: '' }).catch(() => report('无法读取本地草稿，请重新打开知识库')), blocked),
         h('input', { ref: filePicker, hidden: true, type: 'file', multiple: true, 'aria-label': '选择导入文件', onChange: e => { const files = Array.from(e.target.files); e.target.value = ''; chooseFiles(files) } }),
@@ -454,7 +467,10 @@
         h('button', { type: 'button', className: 'wk-primary', onClick: () => filePicker.current.click(), disabled: blocked || importing || job.state === '进行中' }, icon('Upload'), '导入文件'),
         button('导入文件夹', () => folderPicker.current.click(), blocked || importing || job.state === '进行中'))
       return h('section', { className: 'kb-manager', ref: manager, onDragOver: event => event.preventDefault(), onDrop: dropFiles },
-        selected?.reviewPages ? h(ReviewReader, { item: selected, run, request, busy, back, image: reviewImage, report }) : selected ? h('div', { className: 'wk-reader' }, button('返回', back, busy), h('h3', null, selected.path, selected.page && ' · 第 ' + selected.page + ' 页'),
+        capabilities && h(Modal, { title:'文档识别能力', close: () => showCapabilities(null) },
+          h(CapabilityList, { info:capabilities }), h('footer', null, button('关闭', () => showCapabilities(null)),
+            button('文字识别设置', () => { showCapabilities(null); configureRecognition() }))),
+        selected?.reviewPages ? h(ReviewReader, { openRecognitionSettings:configureRecognition, item: selected, run, request, busy, back, image: reviewImage, report }) : selected ? h('div', { className: 'wk-reader' }, button('返回', back, busy), h('h3', null, selected.path, selected.page && ' · 第 ' + selected.page + ' 页'),
           selected.continuationReview && h('output', null, selected.continuationReview),
           selected.url ? (selected.pdf ? h('iframe', { title: 'PDF 原件预览', src: selected.url, style: { width: '100%', height: '65vh', border: 0 } }) : h('img', { src: selected.url, alt: selected.path, onError: () => report('无法解码图片，请用本地阅读器打开'), style: { maxWidth: '100%' } })) : selected.image
             ? reviewImage(selected)
@@ -481,6 +497,7 @@
           batch && h(Modal, { key: 'move', title: '移动或重命名', close: () => setBatch(null), busy }, h('div', { className: 'wk-editor' },
             h('label', null, batch.rows.length === 1 ? '目标相对路径（保留扩展名）' : '目标目录（留空为根目录）', h('input', { value: batch.destination, onChange: e => setBatch({ ...batch, destination: e.target.value }) })),
             message && h('output', null, message), button('预览移动', () => submitFiles('move', batch.rows, batch.destination.trim()), busy))),
+          full && browsing && job.parser === 'auto' && h('div', { className:'wk-recognition-info', key:'legacy' }, '本库沿用旧版本机解析。可启用智能解析，按需识别扫描件和图片。', button('文字识别设置', openRecognitionSettings, blocked)),
           full && h('div', { className: 'wk-bar wk-filter', key: 'tabs' }, h('div', { className: 'wk-segments' },
             ['文档','收件箱','整理','任务与索引','回收站'].map(name => h('button', { type: 'button', key: name, disabled: blocked,
               'aria-pressed': tab === name, onClick: () => navigate(name) }, name, name === '任务与索引' && job.state === '进行中' && ' · 进行中'))), importer),
@@ -539,11 +556,11 @@
               timing && h('small',null,'排队 ' + task.queuedMs + ' · 读取 ' + timing.read + ' · 解析与保存 ' + timing.parse + '（扫描页含 OCR ' + (task.scanMs || 0) + '，断点写入 ' + (task.writeMs || 0) + '） · 索引 ' + timing.index + ' 毫秒'),
               attempts?.map((id, index) => h('button', {type:'button', key:id, disabled:blocked, onClick:()=>run('kb_inspect',{jobId:id})}, '查看前 ' + (index + 1) + ' 次的记录')),
               task.report?.pages && h('ul', null, Array.from({length:task.report.pages}, (_,i) => h('li', {key:i},'第 ' + (i+1) + ' 页 · ' + [task.report.sources?.[i+1], task.report.issues?.[i+1] || (task.report.indexedPages != null ? '已索引' : '已处理')].filter(Boolean).join(' · '))))),
-            groups.map(([path,pages]) => h(ReviewSummary, { key: task.id + path, task, path, pages, request, run, retry, blocked })),
+            groups.map(([path,pages]) => h(ReviewSummary, { key: task.id + path, task, path, pages, request, run, retry, blocked, openRecognitionSettings:configureRecognition })),
             !groups.length && task.method === 'kb_import' && task.state !== '进行中' && retry(task)),
           tasks && h('div', { className: 'kb-actions', key: 'job' },
             job.state === '进行中' ? action('取消任务', 'cancel', { id: job.id }) : [action('更新变更索引','sync'), action('重建索引', 'kb_reindex')],
-            action('检测向量模型','kb_inspect',{probe:'embedding'}), !groups.length && action('检查 OCR 环境','components')),
+            action('检测向量模型','kb_inspect',{probe:'embedding'}), !groups.length && action('检查文字识别能力','components')),
           tasks && full && h('section', { key: 'history', className:'wk-history' }, h('h3',null,'最近导入'),
             h('div',{className:'kb-actions'},h('input',{type:'search', 'aria-label':'筛选任务', placeholder:'按文件名查找', value:historyFilter,onChange:e=>filterHistory(e.target.value)}),
               h('select',{'aria-label':'任务状态',value:historyState,onChange:e=>filterHistoryState(e.target.value)},

@@ -1,3 +1,5 @@
+import { createParsePlan, isRecognition } from './parsePlan.js'
+import { visionModels, resolveVisionRoute } from './recognition.js'
 import { createHash, randomUUID } from 'node:crypto'
 import pkg from '../package.json' with { type: 'json' }
 import { checkLayoutService, ProgramError } from './worker.js'
@@ -25,18 +27,6 @@ async function credential(host, config, { channel, value, name, replace }) {
   return { name: ref, configured: true, writable, saved: true }
 }
 
-async function visionModels(llm, signal) {
-  const providers = llm?.listProviders() || []
-  const groups = await Promise.allSettled(providers.map(async provider => {
-    const models = await llm.listModels(provider.id)
-    signal.throwIfAborted()
-    return models.filter(m => m.inputModalities?.includes('image')).map(m => ({
-      provider: provider.id, model: m.id, label: (provider.name || provider.id) + ' · ' + (m.name || m.id),
-    }))
-  }))
-  return groups.flatMap(group => group.value || [])
-}
-
 // DSH restricts exact Fetch routes to the profile owner. Agent calls always use tools.
 export function registerManagement(ctx, config, getWorker, jobs) {
   ctx.connection?.fetch.register(managementRoute(config, getWorker, jobs))
@@ -45,7 +35,8 @@ export function registerManagement(ctx, config, getWorker, jobs) {
 export function managementRoute(config, getWorker, jobs = createJobs(config, getWorker), host = {}, recordWorker = getWorker) {
   const instance = randomUUID()
   const historyKey = createHash('sha256').update('suggestions-v1').digest('hex')
-  const importQueue = createImportQueue(config, getWorker, jobs, recordWorker)
+  const importQueue = createImportQueue(config, getWorker, jobs, recordWorker, host)
+  const planned = isRecognition(config) && (config.parser === 'smart' || config.splitDelivery)
   let stats, organizing
   const importing = () => importBatch?.running || importBatch?.approved && importBatch.expires > Date.now()
   let pendingLayout, pendingMove, pendingRequest, pendingSuggestions, upload, importBatch, importPlanning = false
@@ -88,7 +79,7 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
     return { updates }
   }
   const pendingRoots = new Map()
-  const status = async () => ({ ...await jobs.status(), instance, root: config.root })
+  const status = async () => ({ ...await jobs.status(), instance, root: config.root, parser:config.parser })
   const reply = data => Response.json(data, { headers: { 'Cache-Control': 'no-store' } })
   return {
     path: '/api/wekbgo-harness', methods: ['POST'], requestBody: 'buffered',
@@ -148,7 +139,7 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
         if (op === 'validateSettings') {
           pendingLayout = undefined
           try {
-            const layout = await validateSettings(host, config, args, request.signal)
+            const layout = await validateSettings(host, host.readConfig?.() || config, args, request.signal)
             if (layout) {
               if (layout.ref) await credential(host, config, { channel: 'layout', name: layout.ref })
               pendingLayout = { ...layout, token: randomUUID(), expires: Date.now() + 60000 }
@@ -157,7 +148,7 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
             return reply({ ok: true })
           } catch (err) {
             if (err instanceof ProgramError) throw err
-            const safe = /^(请同时填写提供方和视觉模型|请选择支持图片的模型|找不到本地布局模型|请选择本地布局模型|找不到所选凭据|请检查本地布局模型及 ONNX Runtime|布局服务需要 HTTPS 或本机地址|模型服务地址无效)$/
+            const safe = /^(请同时填写提供方和视觉模型|请选择支持图片的模型|请选择指定的视觉模型|找不到本地布局模型|请选择本地布局模型|找不到所选凭据|请检查本地布局模型及 ONNX Runtime|布局服务需要 HTTPS 或本机地址|模型服务地址无效)$/
             return reply({ error: safe.test(err.message) ? err.message : '请检查服务地址、模型和凭据' })
           }
         }
@@ -227,9 +218,15 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
         }
         if (op === 'components') {
           const info = await (await getWorker()).request('kb_components', {}, request.signal)
-          const state = Object.entries({pdf:'PDF', image:'图片', ocr:'OCR', vectors:'本地向量依赖'}).map(([key,label])=>label + (info[key] ? ' 已检测到' : ' 缺失'))
-          if (!info.image || !info.pdf || !info.ocr) state.push('请安装离线组件 documents 和 ocr，重启 DSH 后重试此文件')
-          return reply({ data: { message: state.join(' · ') } })
+          const route = isRecognition(config) && await resolveVisionRoute(host, config, null, request.signal).catch(() => null)
+          return reply({ data: { ...info, model: route ? route.provider + ' · ' + route.model : '',
+            mode: config.parser, offlineOcr: config.offlineOcr, granted: !!route && host.hasPageGrant?.(route) } })
+        }
+        if (op === 'recognitionDecision') {
+          const batch = importBatch
+          if (!batch?.decide || batch.id !== args.batch || batch.prompt.token !== args.token || !['once','remember','skip'].includes(args.choice) || args.choice === 'remember' && !batch.prompt.canRemember) return reply({ error: '请重新核对识别范围' })
+          batch.decide(args.choice)
+          return reply({ data: { ok: true } })
         }
         if (op === 'sync') {
           if (busy() || jobs.snapshot()?.state === '进行中') return reply({ error: '请等待当前导入完成' })
@@ -344,15 +341,16 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
               }
             }
             const waiting = entries.filter(item => item.state === 'waiting')
-            if (waiting.some(item => usesVision(config, item.path)) && (!config.visionProvider || !config.visionModel)) {
+            if (!planned && waiting.some(item => usesVision(config, item.path)) && (!config.visionProvider || !config.visionModel)) {
               return reply({ error: '请先在文档解析中选择视觉模型，或在对话中导入' })
             }
             const channels = [...new Set(waiting.flatMap(item => routeNames(config, 'kb_import', { path: item.path })))]
             const notices = []
+            if (planned && waiting.some(item => usesVision(config, item.path))) notices.push('保存原件后在本机检查页面，按需确认 AI 识别范围。')
             if (['local','auto'].includes(config.parser) && waiting.some(item => /[.]pdf$/i.test(item.path))) {
               const features = await (await getWorker()).request('kb_components', {}, request.signal).catch(() => null)
-              if (features && !features.pdf) notices.push('未检测到 PDF 组件，原件可保存，解析前请安装文档组件。')
-              else if (features && !features.ocr) notices.push('未检测到本地 OCR，扫描页可能需要安装组件后重试。')
+              if (features && !features.pdf) notices.push('本机暂时无法读取 PDF。原件会保留，请在文档解析中检查读取能力。')
+              else if (features && !features.ocr) notices.push('当前仅在本机解析，扫描页可能无法搜索。可在文档解析中启用智能解析，或安装离线文字识别。')
             }
             if (waiting.some(item => usesVision(config, item.path) || config.parser === 'mineru')) {
               notices.push('解析预算按每份文件单独计算：最多 ' + config.parseBudget + ' 次调用或上传分片；' + (config.parseAll ? '处理全部页面。' : '按配置选择需要增强的页面。'))
@@ -378,9 +376,9 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
             if (batch.approved && batch.expires > Date.now()) return reply({ error: '已有导入进行中' })
             const indexes = args.indexes ?? batch.entries.filter(item => item.state === 'waiting').map(item => item.index)
             if (!Array.isArray(indexes) || !indexes.length || indexes.length > batch.entries.length || indexes.some(index => !Number.isInteger(index) ||
-              !['waiting','failed','cancelled','interrupted','review'].includes(batch.entries[index]?.state))) return reply({ error: '导入项无效' })
+              !['waiting','retained','failed','cancelled','interrupted','review'].includes(batch.entries[index]?.state))) return reply({ error: '导入项无效' })
             const files = indexes.map(index => batch.entries[index])
-            if (files.some(item => usesVision(config, item.path)) && (!config.visionProvider || !config.visionModel)) return reply({ error: '请先选择视觉模型' })
+            if (!planned && files.some(item => usesVision(config, item.path)) && (!config.visionProvider || !config.visionModel)) return reply({ error: '请先选择视觉模型' })
             if (batch.restored || batch.started) {
               const channels = [...new Set(files.flatMap(item => routeNames(config, 'kb_import', item.saved || item)))]
               if (channels.length && !args.confirmed) return reply({ data: { channels } })
@@ -415,7 +413,7 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
           const ratio = header.length >= 24 ? header.readUInt32BE(16) / header.readUInt32BE(20) : 1
           return reply({ data: { path: args.path, page: args.page, image: frame.image, suspects: frame.suspects, ratio,
             revision: frame.revision || job.revision, pages: frame.pages || job.report.pages, reviewPages: pages,
-            text: frame.text, issue: job.report.issues?.[args.page], localPDF: /[.]pdf$/i.test(args.path) && ['auto','local'].includes(config.parser) && job.report.engine === 'local' } })
+            text: frame.text, issue: job.report.issues?.[args.page], localPDF: /[.]pdf$/i.test(args.path) && (planned || ['auto','local'].includes(config.parser) && job.report.engine === 'local') } })
         }
         if (op === 'cancel') {
           jobs.cancel(args.id)
@@ -530,7 +528,7 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
         if (op === 'retryPDF') {
           if (typeof args.path !== 'string' || typeof args.id !== 'string') return reply({error:'任务无效'})
           const job = await jobs.status(args.id)
-          if (!job?.revision || job.path !== args.path || !/[.]pdf$/i.test(job.path) || !['local','auto'].includes(config.parser) || job.report?.engine !== 'local') return reply({ error: '请重新打开本地 PDF 任务' })
+          if (!job?.revision || job.path !== args.path || !/[.]pdf$/i.test(job.path) || !planned && (!['local','auto'].includes(config.parser) || job.report?.engine !== 'local')) return reply({ error: '请重新打开本地 PDF 任务' })
           if (args.page && !job.report.review?.includes(args.page)) return reply({ error: '页码已失效' })
           args.revision = job.revision
           delete args.id
@@ -554,9 +552,9 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
         }
         const channels = routeNames(config, op, args)
         const targets = note ? [(op === 'kb_save' ? '新建笔记 · ' : '替换笔记 · ') + args.path] : []
-        let info
+        let info, selected
         if (op === 'kb_import') {
-          if (usesVision(config, args.path)) return reply({ error: '原件已保留，请在会话中使用视觉模型导入' })
+          if (!planned && usesVision(config, args.path)) return reply({ error: '原件已保留，请在会话中使用视觉模型导入' })
           targets.unshift((args.page ? '仅重新识别第 ' + args.page + ' 页' : args.refresh ? '重新解析全部页面' : '继续处理未完成或待复核页') + ' · ' + args.path + ' · 使用库内原件，无需重传')
         }
         if (op === 'kb_reindex') targets.unshift(args.mode === 'rollback' ? '回退索引' : '重建索引')
@@ -569,9 +567,13 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
               const preview = await estimate(config, op, args, (method, params) => worker.request(method, params, request.signal))
               info = preview.info
               targets.push(...preview.lines)
+              if (planned && op === 'kb_import' && usesVision(config, args.path)) {
+                selected = await createParsePlan(host, config, args, info, (op,a) => worker.request(op,a,request.signal), request.signal)
+                targets.push(...(selected.summary || [selected.reason]))
+              }
             }
             const context = ['知识库 · ' + config.root, ...targets]
-            pendingRequest = { token, signature, info, context, index: 1, expires: Date.now() + 60000 }
+            pendingRequest = { token, signature, info, selected, context, index: 1, expires: Date.now() + 60000 }
             return reply({ targets: context.concat(channels.slice(0, 1)), token })
           }
           const pending = pendingRequest
@@ -584,17 +586,19 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
             return reply({ targets: [...pending.context, channel], nextChannel: true, token })
           }
           info = pending.info
+          selected = pending.selected
         }
         if (note) return reply({ data: await jobs.start(op, args, { documents: 1 }) })
         if (tracked) {
           if (op === 'kb_import') args.revision = info.revision
-          jobs.start(op, args, info).catch(() => {})
+          jobs.start(op, args, info, selected ? { selected } : undefined).catch(() => {})
           return reply(await status())
         }
         const worker = await getWorker()
         return reply({ data: await worker.request(op, args, request.signal) })
       } catch (err) {
         if (err instanceof ProgramError) return reply({ error: err.message })
+        if (/^(请选择支持图片的模型(?:，指定模型不可用)?|无法确认识别范围|当前页不需要识别|文档版本已变化)$/.test(err.message)) return reply({ error:err.message })
         if (err.message.startsWith('索引空间不足') || err.message.startsWith('响应过大')) return reply({ error: err.message })
         if (err.message === '版本冲突，请重新读取') return reply({ error: '文件已存在或版本冲突' })
         if (op === 'render') return reply({ error: '页图不可用，请检查本地解析组件或打开原件' })

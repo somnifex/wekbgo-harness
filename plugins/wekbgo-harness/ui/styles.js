@@ -135,6 +135,10 @@
       .wk-app progress{width:100%;height:6px;accent-color:var(--app-brand)}
       .wk-app .wk-reader pre{font:inherit;white-space:pre-wrap;line-height:1.85;max-width:75ch;margin:16px auto;overflow-wrap:anywhere}
       .wk-reader h3{margin:16px 0}
+      .wk-app .wk-capabilities{display:grid;gap:10px;padding:12px 0;overflow-wrap:anywhere}
+      .wk-app .wk-capabilities .wk-bar{justify-content:space-between;flex-wrap:wrap}
+      .wekbgo-settings details{margin:10px 0}.wekbgo-settings summary{cursor:pointer;color:var(--app-brand-ink);padding:6px 0}
+      .wk-app .wk-recognition-info{line-height:1.6;padding:12px;border:1px solid var(--app-divider);border-radius:8px;margin:6px 0 12px}
       .wekbgo-settings{width:100%;max-width:800px;padding:8px 4px 16px}
       .wekbgo-settings input:not([type=checkbox]),.wekbgo-settings select{width:100%;min-height:36px}
       .wekbgo-settings .wk-url-format{display:block;overflow-wrap:anywhere;margin-bottom:6px}

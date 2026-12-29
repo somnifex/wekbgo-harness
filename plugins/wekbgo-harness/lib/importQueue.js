@@ -1,14 +1,15 @@
 import { createHash } from 'node:crypto'
 import { estimate, usesVision } from './jobs.js'
+import { createParsePlan, isRecognition } from './parsePlan.js'
 import { check } from './tools.js'
 
 const pageSize = 128
 const key = suffix => createHash('sha256').update('import-queue-v1:' + suffix).digest('hex')
-const retryable = new Set(['failed', 'interrupted', 'cancelled', 'review'])
+const retryable = new Set(['retained','failed', 'interrupted', 'cancelled', 'review'])
 const outcomes = { 已完成: 'done', 待复核: 'review', 已取消: 'cancelled', 已中断: 'interrupted' }
 
 // 每库一条队列。分段写入，避免大清单超过原生记录上限；每项结束只更新其所在页。
-export function createImportQueue(config, getWorker, jobs, recordWorker = getWorker) {
+export function createImportQueue(config, getWorker, jobs, recordWorker = getWorker, host = {}) {
   let loading
   async function record(mode, suffix, value) {
     return (await recordWorker()).request('kb_record', { mode, key: key(suffix), record: value }, undefined, 10000)
@@ -16,7 +17,7 @@ export function createImportQueue(config, getWorker, jobs, recordWorker = getWor
   function snapshot(batch) {
     if (!batch) return { entries: [], running: false }
     const job = jobs.snapshot()
-    return { id: batch.id, root: config.root, attempt: batch.attempt, approved: batch.approved, started: batch.started, running: batch.running, warning: batch.warning,
+    return { id: batch.id, root: config.root, attempt: batch.attempt, approved: batch.approved, started: batch.started, running: batch.running, warning: batch.warning, recognition: batch.prompt,
       entries: batch.entries.map(({ index, path, size, state, reason, saved, jobId }) => ({
         index, path, size, state, reason, saved, jobId,
         ...(state === 'running' && jobId && jobId === job?.id && { stage: job.stage, done: job.done, total: job.total }),
@@ -67,13 +68,41 @@ export function createImportQueue(config, getWorker, jobs, recordWorker = getWor
     }
     return { id: meta.id, entries, running: false, restored: true }
   }
+  async function authorize(batch, item, selected) {
+    if (selected.localOnly || !config.reviewPreset && host.hasPageGrant?.(selected)) return
+    const { signal } = batch.controller
+    signal.throwIfAborted()
+    const token = crypto.randomUUID()
+    batch.prompt = { token, path: item.saved.path, summary: selected.summary, canRemember: !!config.registration && !config.reviewPreset }
+    const abort = () => batch.decide?.('stop')
+    const timer = setTimeout(() => batch.decide?.('skip'), 10 * 60 * 1000)
+    const choice = await new Promise(resolve => {
+      batch.decide = resolve
+      signal.addEventListener('abort', abort, { once: true })
+    })
+    clearTimeout(timer)
+    signal.removeEventListener('abort', abort)
+    batch.prompt = batch.decide = undefined
+    signal.throwIfAborted()
+    if (choice === 'remember') await host.rememberPages(selected)
+    else if (choice !== 'once') return false
+  }
   async function execute(batch, item) {
     const { signal } = batch.controller
     const worker = await getWorker()
     const { info } = await estimate(config, 'kb_import', item.saved, (op, args) => worker.request(op, args, signal))
     signal.throwIfAborted()
     if (info.revision !== item.saved.revision) throw new Error('版本冲突')
-    const selected = usesVision(config, item.saved.path) ? { provider: config.visionProvider, model: config.visionModel } : undefined
+    let selected = usesVision(config, item.saved.path) ? { provider: config.visionProvider, model: config.visionModel } : undefined
+    if (selected && isRecognition(config) && (config.parser === 'smart' || config.splitDelivery)) {
+      selected = await createParsePlan(host, config, item.saved, info, (op,args) => worker.request(op,args,signal), signal)
+      if (await authorize(batch, item, selected) === false) {
+        item.state = 'retained'
+        item.reason = '未授权发送页图，可稍后重试'
+        return
+      }
+      signal.throwIfAborted()
+    }
     const task = jobs.start('kb_import', item.saved, info, { signal, selected, queued: batch.queued, batch: batch.id, attempt: batch.attempt }).catch(() => {})
     item.jobId = jobs.snapshot().id
     await savePage(batch, item.index - item.index % pageSize).catch(() => { batch.warning = '清单未保存，任务仍在运行' })
@@ -81,7 +110,7 @@ export function createImportQueue(config, getWorker, jobs, recordWorker = getWor
     const result = await jobs.status(item.jobId)
     item.state = outcomes[result?.state] || 'failed'
     if (result?.warning) batch.warning = result.warning
-    item.reason = result ? result.reason || (result.report?.review?.length ? result.report.review.length + ' 页待复核' : '') : '任务状态不可用'
+    item.reason = result ? result.reason || [Number.isInteger(result.report?.indexedPages) && result.report.indexedPages + ' 页可搜索', result.report?.review?.length && result.report.review.length + ' 页待复核'].filter(Boolean).join(' · ') : '任务状态不可用'
   }
   async function run(batch) {
     try {
@@ -90,7 +119,7 @@ export function createImportQueue(config, getWorker, jobs, recordWorker = getWor
         if (item.state !== 'queued') continue
         item.state = 'running'; item.reason = ''; item.jobId = undefined
         try { await execute(batch, item) }
-        catch { item.state = batch.interrupted ? 'interrupted' : batch.stopped ? 'cancelled' : 'failed'; item.reason = batch.stopped ? '' : '请检查原件与解析设置' }
+        catch (err) { item.state = batch.interrupted ? 'interrupted' : batch.stopped ? 'cancelled' : 'failed'; item.reason = batch.stopped ? '' : /^(已保留原件|请选择支持图片|无法确认识别范围|请先保存知识库)/.test(err.message) ? err.message : '请检查原件与解析设置' }
         await savePage(batch, item.index - item.index % pageSize).catch(() => { batch.warning = '任务状态未保存' })
       }
       if (batch.stopped) {

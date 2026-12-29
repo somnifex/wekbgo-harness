@@ -72,6 +72,8 @@ window.__ModuleLoader__.load({
       const libraries = catalog(value)
       const ops = []
       if (target) {
+        target.registration = crypto.randomUUID()
+        target.smartDefault = true
         target.root = await checkedRoot(target.root, libraries)
         if (!libraries.length) ops.push(setting('root', target.root))
       }
@@ -83,6 +85,7 @@ window.__ModuleLoader__.load({
 // @include workspace
 // @include review
 // @include manager
+// @include recognition
 // @include settings
 // @include styles
     return {

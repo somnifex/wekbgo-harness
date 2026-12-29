@@ -86,13 +86,16 @@ func pageSummary(art parser.Artifact, rev string, indexed int) result {
 				sources[pg.Number] = "文字层"
 			}
 		}
+		if pg.Source != "" {
+			sources[pg.Number] = map[string]string{"native": "文字层", "mixed": "图文混排", "table": "表格", "scan": "扫描页", "vision": "AI 识别"}[pg.Source]
+		}
 		switch {
 		case pg.Issue != "":
 			issues[pg.Number] = pg.Issue
 		case pg.Blank:
 			issues[pg.Number] = "空白页，未建立索引"
 		case strings.TrimSpace(pg.Text) == "":
-			issues[pg.Number] = "未提取有效文字，请检查 OCR 组件"
+			issues[pg.Number] = "此页尚无可搜索文字，请配置 AI 或离线文字识别"
 			if len(pg.Regions) > 0 {
 				onlyMargins := true
 				for _, region := range pg.Regions {

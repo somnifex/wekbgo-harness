@@ -1,3 +1,8 @@
+import { lstat } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { effectiveConfig, executionChanged } from './recognition.js'
+import { pageConsent } from './parseConsent.js'
+import { createParsePlan, isRecognition } from './parsePlan.js'
 import { managementRoute } from './management.js'
 import { catalog, rootKey, removeLibrary } from './libraries.js'
 import { createScopes } from './scope.js'
@@ -15,8 +20,10 @@ export const name = 'wekbgo-harness'
 export const inject = ['tools']
 export const Config = configSchema(Schema)
 
-function runtime(ctx, config, libraries, previous, selection, deleteLibrary) {
+function runtime(ctx, config, libraries, previous, selection, deleteLibrary, readConfig, saveGrant) {
   const host = {
+    ...pageConsent(config, libraries, saveGrant),
+    readConfig,
     selection,
     get libraries() { return libraries() },
     deleteLibrary,
@@ -110,10 +117,27 @@ export function apply(ctx, settings) {
   const runtimes = new Map()
   const removing = new Set()
   let config = readConfig()
+  // 旧档案可能从未显式保存 parser。只在默认目录尚不存在的空档案中初始化智能解析。
+  let initializing
+  async function initializeDefault() {
+    const service = ctx.get('settings')
+    const revision = service?.describe?.().find(item => item.ns === name)?.revision
+    const { root, parser, librariesInitialized, libraries: saved } = readConfig()
+    if (revision === undefined || !service.mutate || saved.length || librariesInitialized || root !== defaults.root || parser !== 'auto') return
+    try { await lstat(libraryRoot(root)); return }
+    catch (err) { if (err.code !== 'ENOENT') return }
+    const row = { root, name:'WeKnowledge', registration:randomUUID(), smartDefault:true }
+    await service.mutate(name, Object.entries({ parser:'smart', splitDelivery:true, libraries:[row], librariesInitialized:true })
+      .map(([key,value]) => ({ op:'set', path:[key], value })), revision)
+  }
+  function ensureDefaults() {
+    // 只读或已有其他窗口先保存时沿用宿主设置。瞬时写入失败后允许下次请求重试。
+    return initializing ??= initializeDefault().catch(() => { initializing = undefined })
+  }
   function sourceFor(root) {
     const key = rootKey(root)
     if (removing.has(key)) throw new Error('知识库正在移除')
-    if (!runtimes.has(key)) runtimes.set(key, runtime(ctx, { ...config, root }, libraries, closing.get(key), selection, deleteLibrary))
+    if (!runtimes.has(key)) runtimes.set(key, runtime(ctx, effectiveConfig(config, libraries().find(row => row.root === root) || { root }), libraries, closing.get(key), selection, deleteLibrary, readConfig, saveGrant))
     return runtimes.get(key)
   }
   function release(key) {
@@ -133,14 +157,16 @@ export function apply(ctx, settings) {
   function refresh(force = false) {
     scopes.prune()
     for (const agent of ctx.get('agents')?.list() ?? []) sync(agent)
-    const previous = config
     config = readConfig()
-    const restart = Object.keys(defaults).some(key => !['root','librariesInitialized','listPageSize'].includes(key) && config[key] !== previous[key])
-    if (force || restart) return releaseAll()
+    if (force) return releaseAll()
     // 空名录配置请求可能用旧的 ~/ 路径创建实例。重新登记绝对路径后，
     // 旧实例的会话和目录校验仍绑定原路径，不能仅凭同一磁盘位置复用。
-    const registered = new Set(libraries().map(row => row.root))
-    for (const [key, source] of runtimes) if (!registered.has(source.config.root)) release(key)
+    const registered = new Map(libraries().map(row => [row.root,row]))
+    for (const [key, source] of runtimes) {
+      const row = registered.get(source.config.root)
+      if (!row || executionChanged(source.config, effectiveConfig(config, row)) || source.config.libraries?.some(item => item.root === row.root && item.pageGrant && !row.pageGrant)) release(key)
+      else source.config.libraries = config.libraries
+    }
   }
   ctx.on('loader/volatile-update', () => refresh())
   ctx.on('credentials/reference-updated', ref => {
@@ -156,7 +182,12 @@ export function apply(ctx, settings) {
       if (request.headers.get('content-type') !== 'application/json') return new Response(null, { status: 415 })
       let data
       try { data = await request.json() } catch { return new Response(null, { status: 400 }) }
+      if (['status','selection','librarySession','version'].includes(data?.op)) await ensureDefaults()
       const rows = libraries()
+      if (data?.op === 'validateSettings' && data.args?.parser && [...runtimes.values()].some(s => s.route.busy() || s.jobs.snapshot()?.state === '进行中')) {
+        const affected = data.scopeRoot ? [data.scopeRoot] : rows.filter(row => !row.recognition?.parser).map(row => row.root)
+        if ([...runtimes.values()].some(s => affected.includes(s.config.root) && (s.route.busy() || s.jobs.snapshot()?.state === '进行中'))) return Response.json({ error:'请等待相关知识库任务结束后保存解析设置' })
+      }
       if (data?.op === 'overview') {
         // 只汇总已经打开的实例，避免为了显示库卡片启动所有原生进程。
         return Response.json({ rows: rows.flatMap(({ root, name }) => {
@@ -172,6 +203,14 @@ export function apply(ctx, settings) {
       return sourceFor(target).route.fetch(request, data)
     },
   }))
+  async function saveGrant(root, registration, pageGrant) {
+    const service = ctx.get('settings')
+    const revision = service?.describe().find(item => item.ns === name)?.revision
+    const rows = libraries()
+    const row = rows.find(item => item.root === root && item.registration === registration)
+    if (!row || revision === undefined) throw new Error('无法更新授权，请重新打开知识库')
+    await service.mutate(name, [{ op: 'set', path: ['libraries'], value: rows.map(item => item === row ? { ...row, pageGrant } : item) }], revision)
+  }
   async function deleteLibrary(row, permanent, revision) {
     const key = rootKey(row.root)
     if (removing.has(key)) throw new Error('知识库正在移除')
@@ -201,6 +240,7 @@ export function apply(ctx, settings) {
         exec.signal.throwIfAborted()
         const { library, ...args } = structuredClone(input)
         check(method, args)
+        await ensureDefaults()
         const sessionId = exec.agent?.session?.id
         if (headless && library === undefined) {
           const row = libraries().find(item => item.root === config.root)
@@ -254,7 +294,19 @@ export function apply(ctx, settings) {
       targets.push(...estimateResult.lines)
       if (method === 'kb_import') {
         args.revision = estimateResult.info.revision
-        if (usesVision(config, args.path)) {
+        if (usesVision(config, args.path) && isRecognition(config) && (config.parser === 'smart' || config.splitDelivery)) {
+          selected = await createParsePlan(host, config, args, estimateResult.info, run, exec.signal, exec.agent)
+          channels = routeNames({ ...config, parser: 'local' }, method, args)
+          if (selected.localOnly) targets.push(selected.reason)
+          else {
+            targets.push(...selected.summary)
+            const info = await host.llm.resolveModelInfo(selected.provider, selected.model, exec.signal)
+            if (config.allowWholeDocument) selected.pdf = await preparePdf(host.llm, config, args, estimateResult.info, selected, info, exec.signal)
+            if (selected.pdf) targets.splice(2, targets.length-2, '发送完整 PDF 原件 · ' + selected.provider + ' · ' + selected.model)
+            channels.push(selected.pdf ? '发送完整 PDF 原件' : '页图 · ' + selected.provider + ' · ' + selected.model)
+            if (config.reviewPreset) channels.push('原图与转录复核 · ' + config.reviewPreset)
+          }
+        } else if (usesVision(config, args.path)) {
           const route = exec.agent.model?.current()
           selected = { provider: config.visionProvider || route?.provider, model: config.visionModel || route?.model }
           const info = selected.provider && selected.model && await host.llm?.resolveModelInfo(selected.provider, selected.model, exec.signal)

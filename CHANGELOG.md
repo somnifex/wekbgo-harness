@@ -2,6 +2,19 @@
 
 [插件首页](README.md) · [发布指南](docs/harness/release.md) · [服务端历史](#wekbgo-服务端)
 
+## WeKBGo-Harness 0.7.0（候选）
+
+- 整理 0.6.0 智能解析候选版的发布内容，默认使用智能解析并按需调用 DSH 视觉模型。
+- 保留 OCR、页图授权、逐页复核、离线 OCR 回退、混合检索和重排配置。
+- 清理构建中间文件，统一候选附件、手册和校验清单的归档位置。
+
+## WeKBGo-Harness 0.6.0（候选）
+
+- 新库默认智能解析，新增范围、质量、模型来源、离线 OCR、预算和单库授权。
+- 主包增加 PDF、图像和页图渲染基础依赖。纯文字页与空白页不发送视觉模型。
+- 拒绝发送后保留原件，支持跨页读取、复核、单页重试和索引缓存恢复。
+- 增加 DSH 浏览器和识别端到端验证。
+
 ## WeKBGo-Harness 0.5.0（2026-12-29）
 
 [下载发行版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.5.0) · [升级与回退](docs/harness/user-guide.md#如何升级和回退) · [验证记录](docs/harness/README.md)

@@ -34,7 +34,7 @@ func (b *limitedOutput) Write(p []byte) (int, error) {
 func (b *limitedOutput) Bytes() []byte { return b.buf.Bytes() }
 func localEnv() []string {
 	var env []string
-	for _, k := range []string{"PATH", "ProgramFiles", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP", "WINDIR", "LANG", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TESSDATA_PREFIX", "WEKBGO_SHEET_ROWS"} {
+	for _, k := range []string{"PATH", "ProgramFiles", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP", "WINDIR", "LANG", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TESSDATA_PREFIX", "WEKBGO_SHEET_ROWS", "WEKBGO_READER_LIB"} {
 		if v := os.Getenv(k); v != "" {
 			env = append(env, k+"="+v)
 		}
@@ -43,7 +43,7 @@ func localEnv() []string {
 }
 func runLocal(ctx context.Context, format string, b []byte, page int) ([]byte, error) {
 	limit := 5 * time.Minute
-	if format == "pdf" && page == 0 {
+	if (format == "pdf" || format == "native-pdf") && page == 0 {
 		limit = 6 * time.Hour
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)

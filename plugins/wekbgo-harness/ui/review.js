@@ -1,4 +1,4 @@
-    function ReviewSummary({ task, path, pages, request, run, retry, blocked }) {
+    function ReviewSummary({ task, path, pages, request, run, retry, blocked, openRecognitionSettings }) {
       const [record, setRecord] = useState({})
       const revision = task.revision
       useEffect(() => {
@@ -18,13 +18,13 @@
         h('p', null, report.issues?.[start] || task.reason || '请对照原件检查文字和表格。确认仅记录核对进度。'),
         h('div', { className: 'kb-actions' },
           h('button', { type: 'button', className: 'wk-primary', onClick: () => open(start), disabled: blocked }, record.page ? '继续复核' : '开始复核'),
-          task.path && retry(task), button('检查 OCR 环境', () => run('components'), blocked)),
+          task.path && retry(task), button('文字识别设置', openRecognitionSettings, blocked), button('检查文字识别能力', () => run('components'), blocked)),
         h('label', null, '定位待复核页 ', h('select', { value: start, disabled: blocked, onChange: e => open(Number(e.target.value)) },
           pages.map(page => h('option', { key: page, value: page }, '第 ' + page + ' 页 · ' + ({ 查看: '已查看', 确认: '已确认', 跳过: '已跳过' }[record.marks?.[page]] || '未查看'))))),
         Object.keys(report.issues || {}).length > 0 && h('details', null, h('summary', null, '查看页面处理说明'),
           Object.entries(report.issues).map(([n, reason]) => h('div', { key: n }, '第 ' + n + ' 页 · ' + reason))))
     }
-    function ReviewReader({ item, run, request, busy, back, image, report }) {
+    function ReviewReader({ openRecognitionSettings, item, run, request, busy, back, image, report }) {
       const { path, page, revision, reviewPages: pages, args } = item
       const [zoom, scale] = useState(100)
       const [record, update] = useState({})
@@ -72,6 +72,7 @@
           h('div', { className: 'kb-actions' }, button('缩小', () => scale(zoom - 25), zoom <= 50), button('适应宽度', () => scale(100)), button('放大', () => scale(zoom + 25), zoom >= 300), zoom + '%'),
           h('div', { className: 'wk-scan' }, h('div', { style: { width: zoom + '%' } }, image(item)))),
           h('aside', null, h('strong', null, path), h('p', null, item.issue || '请核对原页'),
+            button('文字识别设置', openRecognitionSettings, disabled),
             item.localPDF && button('重新识别此页', () => run('retryPDF', { id: args.id, path, page }), disabled),
             h('p', null, '确认只记录核对进度，不修改原件或索引。'),
             h('pre', null, item.text || '暂无识别文字'))))

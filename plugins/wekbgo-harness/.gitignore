@@ -24,3 +24,9 @@
 /test/vault-*/
 /test/screenshots/
 /test/user-mode-vault/
+
+# DSH 隔离配置和测试生成文件
+/test/fixtures/
+/test/recordings/
+/test/*.log
+/test/.cache/

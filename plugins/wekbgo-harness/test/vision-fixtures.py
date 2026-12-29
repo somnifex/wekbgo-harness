@@ -124,3 +124,19 @@ with pymupdf.open() as doc:
         for x, value in zip(xs, values):
             sheet.insert_text((x + 14, 53 + 54 * row), value, fontsize=20)
     doc.save(out / 'wide.pdf')
+
+with pymupdf.open(out / 'source.pdf') as doc, pymupdf.open(out / 'scan.pdf') as scan:
+    doc.insert_pdf(scan, start_at=1)
+    doc.insert_pdf(scan)
+    doc.save(out / 'mix.pdf')
+
+# 小标志、带长页眉的扫描页、空白页、矢量表格。
+with pymupdf.open() as doc, pymupdf.open(out / 'scan.pdf') as scan, pymupdf.open(out / 'wide.pdf') as wide:
+    sheet = doc.new_page(width=800, height=480)
+    sheet.insert_text((100, 150), 'Service note')
+    sheet.insert_image(pymupdf.Rect(10, 10, 45, 30), filename=str(out / 'bars.png'))
+    doc.insert_pdf(scan)
+    doc[1].insert_text((10, 25), 'Example inspection manual - header repeated across all pages')
+    doc.new_page()
+    doc.insert_pdf(wide)
+    doc.save(out / 'features.pdf')

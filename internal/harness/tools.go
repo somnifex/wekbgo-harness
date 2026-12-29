@@ -39,7 +39,8 @@ type args struct {
 	Record                                                              json.RawMessage
 	Path, Content, Title, ExpectedHash, Version, Mode, Question, Answer string
 	Query, Folder, Tag, Heading, Revision, Sort                         string
-	Probe                                                               string
+	Probe, Scope                                                        string
+	NativeOnly                                                          bool
 	Layouts                                                             []parser.Layout
 	LayoutCalls                                                         int
 	Details                                                             bool
@@ -144,7 +145,7 @@ func (c *Core) Run(ctx context.Context, method string, raw json.RawMessage) (any
 		return c.record(ctx, a)
 	case "kb_import":
 		// 预检与逐页预览共享的解析结果到此已用完。
-		c.previewDoc = parser.Artifact{}
+		defer func() { c.previewDoc = parser.Artifact{} }()
 		if err := c.resolvePages(ctx, &a); err != nil {
 			return nil, err
 		}

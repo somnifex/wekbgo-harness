@@ -9,6 +9,13 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import os
+
+# 只追加随当前插件构建的 CPython 依赖，尊重显式指定的解释器与已有包。
+if sys.platform == 'win32' and sys.version_info[:2] == (3, 12) and os.environ.get('WEKBGO_READER_LIB'):
+    sys.path.append(os.environ['WEKBGO_READER_LIB'])
+
+native_only = False
 
 
 MAX_PIXELS = 40_000_000
@@ -263,6 +270,8 @@ def original_box(item, im, source, angle):
 
 
 def scan(n, im):
+    if native_only:
+        return page(n, '', source='scan', complex=True, review=True, geometry=dict(frame=n))
     source = im
     im, angle = straighten_grid(source)
     words = ocr(im)
@@ -302,6 +311,9 @@ def photo_frames(source, render):
         im.thumbnail((2200, 2200))
         if render:
             return output_image(im)
+        if native_only and im.convert('L').getextrema()[0] == 255:
+            pages.append(page(n, '', blank=True))
+            continue
         item = scan(n, im)
         item['geometry'].update(orientation=orientation, pixels=list(im.size))
         pages.append(item)
@@ -470,20 +482,48 @@ def pdf_info(data):
                 raise ValueError()
             count = len(doc)
     except ModuleNotFoundError:
-        from pypdf import PdfReader
-        with contextlib.closing(PdfReader(io.BytesIO(data))) as doc:
-            if doc.is_encrypted:
-                raise ValueError()
-            count = len(doc.pages)
+        try:
+            import pypdfium2 as pdfium
+            with pdfium.PdfDocument(data) as doc:
+                count = len(doc)
+        except ImportError:
+            from pypdf import PdfReader
+            with contextlib.closing(PdfReader(io.BytesIO(data))) as doc:
+                if doc.is_encrypted:
+                    raise ValueError()
+                count = len(doc.pages)
     if not 0 < count <= 2000:
         raise ValueError()
     versions = [sys.version, sys.executable, shutil.which('tesseract')]
-    for module in ('pymupdf', 'pypdf', 'rapidocr-onnxruntime', 'onnxruntime', 'pillow'):
+    for module in ('pymupdf', 'pypdf', 'pypdfium2', 'rapidocr-onnxruntime', 'onnxruntime', 'pillow'):
         try:
             versions.append(module + metadata.version(module))
         except metadata.PackageNotFoundError:
             pass
     return dict(count=count, engine=versions)
+
+
+def page_features(doc, number, source):
+    if doc is None:
+        resources = source.get('/Resources')
+        objects = resources.get_object().get('/XObject') if resources else None
+        return bool(objects), False, True
+    with contextlib.closing(doc[number-1]) as sheet:
+        width, height = sheet.get_size()
+        from pypdfium2 import raw
+        picture = body = False
+        horizontal = vertical = 0
+        for obj in sheet.get_objects():
+            left, bottom, right, top = obj.get_bounds()
+            w, h = right-left, top-bottom
+            if obj.type == raw.FPDF_PAGEOBJ_IMAGE and w*h > width*height*.35:
+                picture = True
+            elif obj.type == raw.FPDF_PAGEOBJ_TEXT and top > height*.12 and bottom < height*.88:
+                body = True
+            elif obj.type == raw.FPDF_PAGEOBJ_PATH:
+                horizontal += w > width*.1 and h < 4
+                vertical += h > height*.1 and w < 4
+        return picture, horizontal >= 3 and vertical >= 3, body
 
 
 def pdf(data, render, emit, skip=''):
@@ -498,7 +538,15 @@ def pdf(data, render, emit, skip=''):
         if render:
             return render_poppler(data, render)
         from pypdf import PdfReader
-        with contextlib.closing(PdfReader(io.BytesIO(data))) as reader:
+        with contextlib.ExitStack() as stack:
+            reader = stack.enter_context(contextlib.closing(PdfReader(io.BytesIO(data))))
+            try:
+                import pypdfium2 as pdfium
+                render_doc = stack.enter_context(pdfium.PdfDocument(data))
+                if len(render_doc) != len(reader.pages):
+                    raise ValueError()
+            except ImportError:
+                render_doc = None
             if reader.is_encrypted or len(reader.pages) > 2000:
                 raise ValueError()
             for n, source in enumerate(reader.pages, 1):
@@ -506,7 +554,23 @@ def pdf(data, render, emit, skip=''):
                     emit(page(n, '', cached=True))
                     continue
                 text = source.extract_text(extraction_mode='layout').strip()
-                emit(page(n, text, complex=not text, review=not text))
+                picture, grid, body = page_features(render_doc, n, source)
+                scanlike = not text or text.count(chr(65533))*5 > len(text) or (picture and (len(text) < 36 or not body))
+                if scanlike and (native_only or picture):
+                    try:
+                        from PIL import Image
+                        with Image.open(io.BytesIO(render_pdfium(data, n))) as im:
+                            if im.convert('L').getextrema()[0] == 255:
+                                emit(page(n, '', blank=True))
+                                continue
+                            if not native_only:
+                                item = scan(n, im)
+                                item['geometry'].update(pixels=list(im.size))
+                                emit(item)
+                                continue
+                    except (ImportError, ValueError):
+                        pass
+                emit(page(n, text, source='scan' if scanlike else 'mixed' if picture else 'table' if grid else 'native', complex=scanlike or picture or grid, review=scanlike))
         return
     pdf.TOOLS.mupdf_display_errors(False)
     pdf.TOOLS.mupdf_display_warnings(False)
@@ -584,6 +648,9 @@ def pdf_page(pdf, p, n, margins, png):
         except (RuntimeError, ValueError, IndexError):
             pass
     scanned = not text or text.count('\ufffd') * 5 > len(text)
+    large_image = native_only and any(pdf.Rect(pic['bbox']).get_area() > rect.get_area()*.35 for pic in p.get_image_info())
+    if large_image and (len(text) < 36 or not any(b[6] == 0 and b[3] > rect.height*.12 and b[1] < rect.height*.88 for b in blocks)):
+        scanned = True
     if scanned:
         from PIL import Image
         with contextlib.closing(Image.open(io.BytesIO(png(p)))) as im:
@@ -601,7 +668,7 @@ def pdf_page(pdf, p, n, margins, png):
         issues = []
         text = reading_order(parts, p.cropbox.width, issues)
         review |= bool(issues)
-    return page(n, text, complex=bool(rows), review=review, images=images, geometry=geometry,
+    return page(n, text, source='mixed' if large_image else 'table' if rows else 'native', complex=bool(rows) or large_image, review=review, images=images, geometry=geometry,
                       regions=regions, tables=rows, tableLayouts=layouts)
 
 
@@ -988,11 +1055,20 @@ def emit_page(item, send, batch):
 
 
 def read_document(fmt, data, render, send, emit):
+    global native_only
+    native_only = fmt.startswith('native-')
+    fmt = fmt.removeprefix('native-')
     with contextlib.redirect_stdout(io.StringIO()):
         if fmt == 'components':
             import importlib.util
-            available = lambda name: importlib.util.find_spec(name) is not None
+            def available(name):
+                try:
+                    __import__(name)
+                    return True
+                except Exception:
+                    return False
             emit(dict(pdf=available('pymupdf') or available('pypdf'),
+                      render=available('pymupdf') or (available('pypdfium2') and available('PIL')) or bool(shutil.which('pdftoppm')),
                       ocr=bool(shutil.which('tesseract')) or available('rapidocr_onnxruntime'),
                       image=available('PIL'), vectors=available('onnxruntime') and available('tokenizers')))
         elif fmt == 'pdfinfo':

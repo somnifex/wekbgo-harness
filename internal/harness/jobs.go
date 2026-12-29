@@ -128,12 +128,12 @@ func (c *Core) resolvePages(ctx context.Context, a *args) error {
 	if len(a.PageRefs) == 0 {
 		return nil
 	}
-	if len(a.PageRefs) > 1024 || len(a.Revision) != 64 {
+	if len(a.PageRefs) > 2000 || len(a.Revision) != 64 {
 		return parser.ErrLimit
 	}
 	total, last := 0, 0
 	for _, ref := range a.PageRefs {
-		if ref.Page <= last || ref.Page > 1024 || ref.Layout != a.PageRefs[0].Layout || (ref.Layout && len(a.Pages) > 0) || (!ref.Layout && len(a.Layouts) > 0) {
+		if ref.Page <= last || ref.Page > 2000 || ref.Layout != a.PageRefs[0].Layout || (ref.Layout && len(a.Pages) > 0) || (!ref.Layout && len(a.Layouts) > 0) {
 			return parser.ErrFormat
 		}
 		last = ref.Page
@@ -216,18 +216,38 @@ func (c *Core) preflight(ctx context.Context, a args) (any, error) {
 	}
 	switch strings.ToLower(filepath.Ext(a.Path)) {
 	case ".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif":
-		doc, err := parser.Parse(ctx, a.Path, data, parser.Options{Mode: "local"})
+		doc, err := parser.Parse(ctx, a.Path, data, parser.Options{Mode: "local", NativeOnly: a.NativeOnly})
 		if err != nil && !errors.Is(err, parser.ErrReview) {
-			return out, nil
+			return nil, err
 		}
+		c.previewNative = a.NativeOnly
 		c.previewDoc = doc
-		selected := 0
-		for _, p := range doc.Pages {
-			if !p.Blank && (p.Complex || p.Review || a.Confirm) {
-				selected++
+		selected := []int{}
+		reasons := map[int]string{}
+		if a.Page > 0 {
+			var last parser.Artifact
+			raw, err := c.store.Cache(a.Path)
+			if err != nil || json.Unmarshal(raw, &last) != nil || last.Hash != rev || last.Version != 1 || !retained(last) || len(last.Pages) != len(doc.Pages) {
+				return nil, parser.ErrCheckpoint
 			}
 		}
-		out["pages"], out["selected"] = len(doc.Pages), selected
+		if a.Page < 0 || a.Page > len(doc.Pages) {
+			return nil, parser.ErrFormat
+		}
+		for _, p := range doc.Pages {
+			if p.Blank || (a.Page > 0 && a.Page != p.Number) {
+				continue
+			}
+			reason := p.Source
+			if reason == "" {
+				reason = "unreliable"
+			}
+			if a.Page > 0 || a.Confirm || p.Review || (p.Complex && a.Scope != "scan") {
+				selected = append(selected, p.Number)
+				reasons[p.Number] = reason
+			}
+		}
+		out["pages"], out["selected"], out["pageNumbers"], out["reasons"] = len(doc.Pages), len(selected), selected, reasons
 	}
 	return out, nil
 }

@@ -5,7 +5,7 @@ import { usesVision } from './jobs.js'
 
 const key = createHash('sha256').update('document-actions-v1').digest('hex')
 const labels = { move: '移动或重命名', trash: '移入回收站', restore: '恢复', parse: '重新解析' }
-const states = { queued: '等待解析', running: '进行中', done: '已完成', failed: '失败', interrupted: '已中断', cancelled: '已取消', review: '待复核' }
+const states = { queued: '等待解析', running: '进行中', done: '已完成', retained: '已保留原件', failed: '失败', interrupted: '已中断', cancelled: '已取消', review: '待复核' }
 
 export function browseParams(args, batch, job, history = []) {
   const { types, tags, state, sort, refresh, ...base } = args
@@ -75,7 +75,7 @@ export function createDocuments(config, getWorker) {
           destinations.add(to.toLowerCase())
         }
         if (mode === 'parse') {
-          if (usesVision(config, path) && (!config.visionProvider || !config.visionModel)) return { error: '请先选择视觉模型' }
+          if (config.parser !== 'smart' && !config.splitDelivery && usesVision(config, path) && (!config.visionProvider || !config.visionModel)) return { error: '请先选择视觉模型' }
           for (const recipient of routeNames(config, 'kb_import', { path })) channels.add(recipient)
         }
         let item

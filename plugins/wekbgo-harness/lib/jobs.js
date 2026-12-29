@@ -1,19 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { statfs } from 'node:fs/promises'
 import { libraryRoot } from './config.js'
+import { isRecognition, visualFile } from './parsePlan.js'
 import { visionImport } from './vision.js'
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const latest = hash('latest-job-v1')
 const recent = hash('recent-imports-v1')
 const active = job => job?.state === '进行中'
-const visualFile = /[.](pdf|png|jpe?g|bmp|tiff?|webp|gif)$/i
-export const usesVision = (config, path) => visualFile.test(path) && (config.parser === 'vlm' || config.parser === 'mineru' && config.mineruMode === 'compatible' && config.mineruLayout === 'vision')
+export const usesVision = (config, path) => visualFile.test(path) && (isRecognition(config) || config.parser === 'mineru' && config.mineruMode === 'compatible' && config.mineruLayout === 'vision')
 const mb = size => (size / 1048576).toFixed(2) + ' MB'
 
 export async function estimate(config, method, args, run) {
   if (method === 'kb_import') {
-    const info = await run('kb_preflight', { path: args.path, revision: args.revision, confirm: config.parseAll, ...(usesVision(config, args.path) && { mode: 'vision' }) })
+    const info = await run('kb_preflight', { path: args.path, revision: args.revision, confirm: config.parseAll, ...(usesVision(config, args.path) && { mode: 'vision', ...(isRecognition(config) && (config.parser === 'smart' || config.splitDelivery) && { nativeOnly: true, scope: config.recognitionScope, page: args.page }) }) })
     const lines = [mb(info.size)]
     if (visualFile.test(args.path)) {
       lines.push(info.pages ? info.pages + ' 页' : '页数待核实')
@@ -144,8 +144,11 @@ export function createJobs(config, getWorker, host = {}) {
       try {
         await save(job)
         signal.throwIfAborted()
-        let request = args
+        let request = exec?.selected?.nativeOnly ? { ...args, nativeOnly: true } : args
+        if (exec?.selected?.reason) job.warning = exec.selected.reason
+        if (exec?.selected?.model) job.model = exec.selected.provider + ' · ' + exec.selected.model
         if (method === 'kb_import' && usesVision(config, args.path) && !exec?.selected?.localOnly) {
+          if (isRecognition(config) && (config.parser === 'smart' || config.splitDelivery) && (!exec?.selected?.pages || exec.selected.path !== args.path || exec.selected.revision !== args.revision)) throw new Error('请重新确认识别范围')
           if (!exec) throw new Error('请在会话中使用视觉模型导入')
           request = await visionImport(host, config, { jobId: job.id, agent: exec.agent, signal, selected: exec.selected, source: info }, run, args.path, args.revision, { checkpoint, progress })
         }

@@ -18,7 +18,7 @@ WeKBGo-Harness 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-ha
 - **笔记与原件**　在管理页新建和编辑 Markdown，查看 PDF 和图片，批量移动、重新解析或移入回收站。回收站位于库内的隐藏目录，恢复时不会覆盖同名文件。
 - **任务中心**　跨库查看当前进度，按文件回查解析报告。切库不停止任务。离页时已保存的文件可继续解析，未传完的文件需重新选择。
 
-0.5.0 支持本地 PDF 逐页处理和断点恢复。可在任务中连续核对原页、识别文字和待复核原因。后台导入期间可检索已完成资料。编辑笔记时可保留本地草稿，回收站支持预览和改名恢复。
+0.7.0 候选版延续智能解析能力。DSH 视觉模型按需识别扫描页和图片，显示页码与接收方，并可撤销授权。Windows x64 主包附带 PDF 读取、渲染和图片基础组件，离线 OCR 可选安装。旧库保留原设置。
 
 ## 快速开始
 
@@ -26,7 +26,7 @@ WeKBGo-Harness 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-ha
 
 以下示例适用于 **Windows x64**，已在 DeepSeek Harness（DSH）`0.4.0-rc.1` 上验证。请先安装 DSH 桌面版。详细步骤见[图文用户手册](docs/harness/user-guide.md)，同版 HTML 和 PDF 可独立离线阅读。
 
-1. 准备插件包 `wekbgo-harness-0.5.0.tgz`，**无需解压**。
+1. 准备插件包 `wekbgo-harness-0.7.0.tgz`，**无需解压**。候选附件位于 `dist/wekbgo-harness/0.7.0/`。
 2. 按住 Shift 并右键单击压缩包，复制文件路径。
 3. 在 DSH 打开 **插件 → 添加插件**，粘贴路径，去掉首尾的双引号，点 **安装 → 立即启用**。
 
@@ -48,7 +48,7 @@ Windows 下可使用普通账号运行，无需安装系统服务。遇到原生
 
 ## 可选组件
 
-Markdown、纯文本和默认词形匹配只需主包。主包包含原生程序和 BGE 模型，可选 Python 组件包单独构建。需要本地解析 PDF、Office 文档、扫描件或使用 BGE 语义模型时，可[按需安装依赖](plugins/wekbgo-harness/README.md#本地组件)或[自行生成离线包](plugins/wekbgo-harness/components/README.md#生成离线包)。旧版 Office 格式还需要 LibreOffice。
+新库默认智能解析。Windows x64 主包包含 PDF 读取、页图渲染和图片处理。扫描页可经确认后交给 DSH 视觉模型。离线 OCR、Office 支持和 BGE 语义模型可按需安装。可[按需安装依赖](plugins/wekbgo-harness/README.md#本地组件)或[自行生成离线包](plugins/wekbgo-harness/components/README.md#生成离线包)。旧版 Office 格式还需要 LibreOffice。
 
 检索也可接入 Ollama 或 OpenAI 兼容的嵌入服务。更换向量模型后需为各库重建索引。详见[向量检索与回退](plugins/wekbgo-harness/README.md#向量检索)。
 

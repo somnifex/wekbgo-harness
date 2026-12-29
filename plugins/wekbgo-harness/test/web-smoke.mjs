@@ -42,7 +42,7 @@ export async function webSmoke(server, dir) {
       const intro = tab.getByText('开始使用', { exact: true })
       const proceed = tab.getByText('继续', { exact: true })
       await intro.or(proceed).first().waitFor({ timeout: 6000 }).catch(() => {})
-      if (await proceed.isVisible()) { await proceed.click(); await intro.waitFor() }
+      if (await proceed.isVisible()) { await proceed.click(); await intro.waitFor({timeout:2000}).catch(()=>{}) }
       await tab.keyboard.press('Escape')
       if (await intro.isVisible()) await tab.keyboard.press('Escape')
       await intro.waitFor({ state: 'hidden' })
@@ -53,9 +53,7 @@ export async function webSmoke(server, dir) {
     page.on('dialog', dialog => cancelLayout && dialog.message().includes('检测布局服务') ? dialog.dismiss() : dialog.accept())
     await page.addInitScript(() => { globalThis.__DSH_DIRECTORY_PICKER__ = { pick: async () => null } })
     await openHost(server, page)
-    await click('继续')
-    await page.getByText('开始使用', { exact: true }).waitFor()
-    await page.keyboard.press('Escape')
+    await dismissIntro(page)
     const workspace = page.locator('.wk-panel')
     const capture = async name => {
       if (process.env.WEKBGO_SCREENSHOTS) await page.screenshot({ path: join(process.env.WEKBGO_SCREENSHOTS, name + '.png') })
@@ -84,12 +82,16 @@ export async function webSmoke(server, dir) {
     }
     try {
       const chatButton = page.locator('.wk-chat .wk-trigger').first()
-      await chatButton.waitFor()
-      assert.equal(await chatButton.getAttribute('aria-label'), '选择知识库 · 未选择知识库')
+      if (!process.argv.includes('--browser-only')) {
+        await chatButton.waitFor()
+        assert.equal(await chatButton.getAttribute('aria-label'), '选择知识库 · 未选择知识库')
+      }
       await openWorkspace()
       const action = name => workspace.getByRole('button', { name, exact: true }).click()
       const current = async root => (await (await page.request.post(new URL('/api/wekbgo-harness', page.url()).href, { data: { op: 'status', root } })).json()).instance
       const initial = await current()
+      const fresh = await page.request.post(new URL('/api/wekbgo-harness', page.url()).href, {data:{op:'status'}})
+      assert.equal((await fresh.json()).parser,'smart')
       assert.ok(initial)
       await action('打开 WeKnowledge')
       await workspace.getByText('暂无结果').waitFor()
@@ -113,6 +115,36 @@ export async function webSmoke(server, dir) {
       assert.equal(await current(), initial)
       assert.notEqual(await current(second), initial)
       await workspace.getByText('设备手册', { exact: true }).waitFor()
+      if (process.argv.includes('--browser-only')) {
+        const parsed = workspace.locator('.wk-dock .wk-progress')
+        await workspace.getByLabel('选择导入文件', {exact:true}).setInputFiles({ name:'设备检查.pdf', mimeType:'application/pdf', buffer:await readFile(join(process.env.WEKBGO_SMART_FIXTURES,'mix.pdf')) })
+        await action('确认导入')
+        await workspace.getByText('发送第 2、4 页的图片').waitFor({timeout:60000})
+        await guide('approval',dialog)
+        await action('允许并记住')
+        await parsed.getByText(/待复核 1/).waitFor({timeout:60000})
+        await action('关闭结果')
+        await action('任务与索引')
+        await workspace.getByText('开始复核',{exact:true}).waitFor()
+        await guide('review-summary')
+        await action('检查文字识别能力')
+        await dialog.locator('.wk-capabilities').filter({hasText:'PDF 页面转图片'}).waitFor()
+        await guide('capabilities',dialog)
+        await dialog.locator('footer').getByText('关闭',{exact:true}).click()
+        await action('开始复核')
+        const reviewing = workspace.locator('.wk-review')
+        await reviewing.getByText(/第 4 页 · 复核项/).waitFor()
+        await guide('review')
+        await reviewing.getByRole('button',{name:'文字识别设置',exact:true}).click()
+        await action('撤销页图授权')
+        await action('保存')
+        await dialog.getByText('已保存', {exact:true}).waitFor()
+        await action('关闭')
+        await reviewing.getByText(/第 4 页 · 复核项/).waitFor()
+        await action('返回')
+        console.log('浏览器页图授权、复核、能力检测、撤销并返回原页通过')
+        return
+      }
       await action('新建笔记')
       await dialog.getByLabel('库内路径').fill('Inbox/巡检摘要.md')
       await dialog.getByLabel('标签（逗号分隔）').fill('设备，巡检')
@@ -226,12 +258,28 @@ export async function webSmoke(server, dir) {
       await action('保存')
       await dialog.getByText('已保存', { exact: true }).waitFor()
       await action('文档解析')
+      const scopePicker = dialog.getByLabel('设置范围')
+      await scopePicker.selectOption(second)
+      assert.equal(await dialog.locator('[name=parser]').inputValue(),'smart')
+      await dialog.locator('[name=recognitionQuality]').selectOption('precise')
+      await action('保存')
+      await dialog.getByText('本库独立配置').waitFor()
+      assert.equal(await dialog.locator('[name=parseBudget]').inputValue(),'128')
+      assert.equal(await current(),initial)
+      await action('恢复继承')
+      await action('保存')
+      await dialog.getByText('继承全局设置').waitFor()
+      await scopePicker.selectOption('')
+      await dialog.locator('[name=parser]').selectOption('smart')
+      await dialog.getByText('文档解析与文字识别（OCR）').waitFor()
+      await guide('recognition', dialog)
       await dialog.locator('[name=parser]').selectOption('mineru')
       const skip = dialog.getByRole('checkbox', { name: '跳过 TLS 证书校验' })
       await skip.uncheck()
       await dialog.locator('[name=mineruMode]').selectOption('self')
       await dialog.locator('[name=mineruUrl]').fill('http://192.168.1.12:8000')
       assert.ok(await dialog.locator('[name=mineruUrl]').evaluate(el => el.checkValidity()))
+      await guide('mineru', dialog)
       assert.equal(await skip.isChecked(), false)
       await dialog.locator('[name=mineruMode]').selectOption('cloud')
       assert.equal(await skip.count(), 0)
@@ -816,6 +864,10 @@ export async function webSmoke(server, dir) {
       assert.ok(await settings.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
     }
     console.log('DSH Web 双窗口设置、导入、检索、重建、换库与选择性整理通过')
+  } catch (error) {
+    const tab = browser?.contexts()[0]?.pages()[0]
+    if (tab && process.env.WEKBGO_SCREENSHOTS) await tab.screenshot({path:join(process.env.WEKBGO_SCREENSHOTS,'failed.png')}).catch(()=>{})
+    throw error
   } finally {
     await browser?.close()
     if (server.exitCode === null) {

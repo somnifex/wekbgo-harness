@@ -33,7 +33,7 @@ function tableText(rows) {
 
 // 普通 FileBlock 在 DSH 中会变成路径。仅显式实现原件协议的适配器才接收字节。
 export async function preparePdf(llm, config, args, source, route, info, signal) {
-  if (config.parser !== 'vlm' || !config.parseAll || config.reviewPreset || !/[.]pdf$/i.test(args.path) ||
+  if (config.parser !== 'vlm' || config.splitDelivery && !config.allowWholeDocument || !config.parseAll || config.reviewPreset || !/[.]pdf$/i.test(args.path) ||
       !source.pages || source.pages !== source.selected || source.size > 16 * 1024 * 1024 ||
       !Array.isArray(info?.inputModalities) || !info.inputModalities.includes('pdf') || !llm?.prepareCall) return
   const maxTokens = Math.min(config.outputBudget, 4096)
@@ -80,6 +80,7 @@ async function recognize(ctx, request, progress) {
     signal.throwIfAborted()
     if (finished || chunk.type === 'error' || chunk.type.startsWith('tool')) throw new Error('视觉模型响应异常')
     if (chunk.type === 'finish') {
+      if (chunk.reason?.kind === 'error') throw new Error('视觉模型调用失败，请检查模型设置与凭据')
       if (chunk.reason?.kind !== 'stop') throw new Error('视觉模型输出不完整')
       finished = true
     }
@@ -152,23 +153,26 @@ export async function visionImport(ctx, config, exec, run, path, revision, { che
   const pages = [], pageRefs = []
   const layout = config.parser === 'mineru'
   const { signal, agent } = exec
-  const selected = exec.selected || agent?.model?.current()
-  const provider = config.visionProvider || selected?.provider
-  const model = config.visionModel || selected?.model
+  const selected = exec.selected || (!config.visionProvider && agent?.model?.current())
+  const provider = selected?.provider || config.visionProvider
+  const model = selected?.model || config.visionModel
   if (exec.selected?.pdf) return readPdf(config, exec, run, path, revision, progress)
   const task = exec.jobId || randomUUID()
   let ready = false
-  for (let page = 1; page <= count; page++) {
+  const planned = selected?.pages
+  if (planned) count = exec.source.pages
+  for (let index = 0; index < (planned?.length ?? count); index++) {
+    const page = planned ? planned[index] : index+1
     signal.throwIfAborted()
     let edge = config.visionEdge || 2200
-    const preview = () => run('kb_preview', { path, page, revision, edge, mode: layout ? 'layout' : 'tiles' })
+    const preview = () => run('kb_preview', { path, page, revision, edge, ...(planned && { nativeOnly: true, confirm: true }), mode: layout ? 'layout' : 'tiles' })
     let frame = await preview()
-    if (frame.page !== page || !frame.revision || (revision && frame.revision !== revision) || !Number.isSafeInteger(frame.pages) || frame.pages < page || frame.pages > 1024 || (page > 1 && frame.pages !== count)) throw new Error('文档版本或页码已变化')
+    if (frame.page !== page || !frame.revision || (revision && frame.revision !== revision) || !Number.isSafeInteger(frame.pages) || frame.pages < page || frame.pages > 2000 || ((planned || page > 1) && frame.pages !== count)) throw new Error('文档版本或页码已变化')
     count = frame.pages
     revision = frame.revision
     const update = fields => progress({ stage: '解析', done: page - 1, total: count, ...fields })
     if (frame.review) { pages.push({ page, review: true }); update({ done: page }); continue }
-    if (frame.blank || (!config.parseAll && !frame.complex)) { update({ done: page }); continue }
+    if (frame.blank || (!planned && !config.parseAll && !frame.complex)) { update({ done: page }); continue }
     const route = { provider, model, signal }
     if (!ready) {
       const info = provider && model && await ctx.llm?.resolveModelInfo(provider, model, signal)
@@ -177,10 +181,10 @@ export async function visionImport(ctx, config, exec, run, path, revision, { che
     }
     // 已核准的原页无需再次保存附件。缓存中的 edge 用于本地重算实际分区。
     const key = createHash('sha256').update(JSON.stringify([
-      'vision-v13', revision, page, provider, model, layout, edge, config.mineruLayout,
+      'vision-v14', !!planned, config.recognitionScope, config.keepImages, config.keepTables, revision, page, provider, model, layout, edge, config.mineruLayout,
       config.reviewPreset, prompt, tablePrompt, chartPrompt, frame.chart, frame.table, frame.tiles?.map(t => t.region),
     ])).digest('hex')
-    const hit = await checkpoint?.load(key)
+    const hit = !selected?.page && !selected?.refresh && await checkpoint?.load(key)
     if (hit?.page === page && !hit.review && (layout ? Array.isArray(hit.blocks) : hit.text || hit.tiles?.length)) {
       if (checkpoint.ref) pageRefs.push(checkpoint.ref(key, hit, layout))
       else pages.push(hit)
@@ -277,6 +281,10 @@ export async function visionImport(ctx, config, exec, run, path, revision, { che
     update({ done: page })
   }
   const result = layout ? { path, revision, layouts: pages, layoutCalls: config.parseBudget - budget } : { path, revision, pages }
+  if (planned) {
+    result.nativeOnly = true
+    if (selected.page) result.page = selected.page
+  }
   if (pageRefs.length) result.pageRefs = pageRefs
   return result
 }

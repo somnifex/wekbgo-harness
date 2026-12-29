@@ -20,6 +20,17 @@ const cliPath = join(host, 'resources/app.asar/dsh/node_modules/@deepseek-ai/dsh
 const pkg = JSON.parse(readFileSync(join(import.meta.dirname, '../package.json')))
 const tarball = join(import.meta.dirname, '..', pkg.name + '-' + pkg.version + '.tgz')
 const upgradeFrom = process.env.WEKBGO_UPGRADE_FROM && resolve(process.env.WEKBGO_UPGRADE_FROM)
+const smartOnly = process.argv.includes('--smart-only')
+const browserOnly = process.argv.includes('--browser-only')
+const withWeb = process.argv.includes('--web') || smartOnly || browserOnly
+assert.ok(!(smartOnly && browserOnly), '请分开运行 --smart-only 和 --browser-only')
+if (smartOnly || browserOnly || process.env.WEKBGO_TEST_AI_KEY) {
+  assert.ok(process.env.WEKBGO_SMART_FIXTURES, '请设置 WEKBGO_SMART_FIXTURES')
+}
+if (process.env.WEKBGO_TEST_AI_KEY) {
+  assert.ok(withWeb && !browserOnly, '在线识别测试需要 --web 或 --smart-only')
+  assert.ok(process.env.WEKBGO_TEST_AI_URL && process.env.WEKBGO_TEST_RANK_URL, '请设置在线模型和重排服务地址')
+}
 const dir = mkdtempSync(join(import.meta.dirname, 'profile-'))
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(path|pathext|systemroot|windir|comspec|programfiles|processor_architecture)$/i.test(k))),
@@ -30,18 +41,18 @@ const env = {
 }
 function electron(...args) {
   const run = spawnSync(join(host, 'DeepSeek Harness.exe'), ['--expose-internals', ...args], {
-    cwd: dir, env, windowsHide: true, encoding: 'utf8', timeout: ['vision','pdf'].includes(args[1]) ? 420000 : 30000, maxBuffer: 8 << 20,
+    cwd: dir, env, windowsHide: true, encoding: 'utf8', timeout: ['vision','pdf','recognition'].includes(args[1]) ? 420000 : 30000, maxBuffer: 8 << 20,
   })
   if (run.error) throw run.error
-  assert.equal(run.status, 0, run.stderr.slice(-3300) + run.stdout.slice(args[1] === 'vision' ? -6500 : -1500))
-  return run.stdout
+  assert.equal(run.status, 0, (run.stderr.slice(-3300) + run.stdout.slice(args[1] === 'vision' ? -6500 : -1500)).replace(/^dsh web:.*$/gm,''))
+  return run.stdout.replace(/^dsh web:.*$/gm,'')
 }
 const cli = (...args) => electron(cliPath, ...args)
 async function boot(mode) {
   const anchor = pathToFileURL(join(dirname(process.execPath), 'resources/app.asar/dsh/node_modules/@deepseek-ai')).href
   const { runProfile } = await import(anchor + '/dsh/lib/profile-boot.js')
   const { loadLayeredEnv } = await import(anchor + '/dsh-app-boot/lib/index.js')
-  const args = mode === 'chat' ? ['--no-open', '--host', '127.0.0.1', '--port', '0'] : []
+  const args = ['chat','recognition','browser'].includes(mode) ? ['--no-open', '--host', '127.0.0.1', '--port', '0'] : []
   const { ctx } = await runProfile({ profile: 'smoke', args, patchFiles: [], environment: loadLayeredEnv('dsh') })
   try {
     const tools = ctx.get('tools')
@@ -54,6 +65,15 @@ async function boot(mode) {
       else assert.ok(skill?.content.length > 100, name)
     }
     if (mode === 'disabled') return
+    if (mode === 'browser') {
+      const { installVisionAdapter } = await import('./recognition-smoke.mjs')
+      await installVisionAdapter(ctx, anchor)
+      await new Promise(() => {}) // Web 回归结束时由父进程关闭隔离宿主。
+    }
+    if (mode === 'recognition') {
+      const { testRecognition } = await import('./recognition-smoke.mjs')
+      return await testRecognition(ctx, anchor, process.argv[3])
+    }
     if (mode === 'chat') {
       const handler = ctx.get('connection').createSharedFetchHandler('/api')
       const sessionId = 'session-' + crypto.randomUUID()
@@ -219,7 +239,7 @@ try {
   function launch(mode) {
     assert.match(electron(import.meta.filename, mode), /^ok$/m)
   }
-  if (process.env.WEKBGO_VISION_FIXTURES) {
+  if (process.env.WEKBGO_VISION_FIXTURES && !browserOnly && !smartOnly) {
     if (process.env.WEKBGO_PYTHON) env.WEKBGO_PYTHON = process.env.WEKBGO_PYTHON
     const isolated = readFileSync(patch, 'utf8')
     writeFileSync(patch, isolated.replace('- id: headless-startup\n  disabled: true\n', ''))
@@ -231,57 +251,84 @@ try {
     }
     writeFileSync(patch, isolated)
   }
-  launch('install')
-  if (upgradeFrom) {
-    // 原件、索引、历史和设置一并备份，旧版验证只使用独立还原的副本。
-    const backup = join(dir, 'backup')
-    const before = readFileSync(patch, 'utf8')
-    cpSync(join(dir, 'vault'), backup, { recursive: true })
-    cli('plugin', '--profile', 'smoke', 'add', tarball)
-    const installed = join(dir, 'profiles/smoke/node_modules', pkg.name, 'package.json')
-    assert.equal(JSON.parse(readFileSync(installed)).version, pkg.version)
+  if (!smartOnly && !browserOnly) {
+    launch('install')
+    if (upgradeFrom) {
+      // 原件、索引、历史和设置一并备份，旧版验证只使用独立还原的副本。
+      const backup = join(dir, 'backup')
+      const before = readFileSync(patch, 'utf8')
+      cpSync(join(dir, 'vault'), backup, { recursive: true })
+      cli('plugin', '--profile', 'smoke', 'add', tarball)
+      const installed = join(dir, 'profiles/smoke/node_modules', pkg.name, 'package.json')
+      assert.equal(JSON.parse(readFileSync(installed)).version, pkg.version)
+      launch('restart')
+      console.log('旧版原地升级后，原有配置、笔记、任务和检索通过')
+      const upgraded = readFileSync(patch, 'utf8')
+      const restored = join(dir, 'restored')
+      cpSync(backup, restored, { recursive: true })
+      cli('plugin', '--profile', 'smoke', 'add', upgradeFrom)
+      writeFileSync(patch, before.replace(JSON.stringify(join(dir,'vault')), JSON.stringify(restored)))
+      launch('restart')
+      assert.deepEqual(readFileSync(join(restored,'收件箱','设备检查.md')), readFileSync(join(backup,'收件箱','设备检查.md')))
+      cli('plugin', '--profile', 'smoke', 'add', tarball)
+      writeFileSync(patch, upgraded)
+      console.log('旧版独立恢复备份后，原件、任务和检索通过')
+    }
+    launch('rollback')
     launch('restart')
-    console.log('旧版原地升级后，原有配置、笔记、任务和检索通过')
-    const upgraded = readFileSync(patch, 'utf8')
-    const restored = join(dir, 'restored')
-    cpSync(backup, restored, { recursive: true })
-    cli('plugin', '--profile', 'smoke', 'add', upgradeFrom)
-    writeFileSync(patch, before.replace(JSON.stringify(join(dir,'vault')), JSON.stringify(restored)))
-    launch('restart')
-    assert.deepEqual(readFileSync(join(restored,'收件箱','设备检查.md')), readFileSync(join(backup,'收件箱','设备检查.md')))
-    cli('plugin', '--profile', 'smoke', 'add', tarball)
-    writeFileSync(patch, upgraded)
-    console.log('旧版独立恢复备份后，原件、任务和检索通过')
+    writeFileSync(patch, base + '- id: wekbgo-harness\n  disabled: true\n')
+    launch('disabled')
+    writeFileSync(patch, base)
+    cli('plugin', '--profile', 'smoke', 'remove', pkg.name)
+    const removed = cli('--profile', 'smoke', '--dump-config')
+    assert.doesNotMatch(removed, /^- id: wekbgo-harness\s*$/m)
+    assert.ok(!JSON.parse(readFileSync(join(dir, 'profiles/smoke/package.json'))).dependencies?.[pkg.name])
+    const note = readFileSync(join(dir, 'vault', '收件箱', '设备检查.md'), 'utf8')
+    assert.match(note, /检验压力保护设备/)
+    assert.match(note, /复核完成/)
   }
-  launch('rollback')
-  launch('restart')
-  writeFileSync(patch, base + '- id: wekbgo-harness\n  disabled: true\n')
-  launch('disabled')
-  writeFileSync(patch, base)
-  cli('plugin', '--profile', 'smoke', 'remove', pkg.name)
-  const removed = cli('--profile', 'smoke', '--dump-config')
-  assert.doesNotMatch(removed, /^- id: wekbgo-harness\s*$/m)
-  assert.ok(!JSON.parse(readFileSync(join(dir, 'profiles/smoke/package.json'))).dependencies?.[pkg.name])
-  const note = readFileSync(join(dir, 'vault', '收件箱', '设备检查.md'), 'utf8')
-  assert.match(note, /检验压力保护设备/)
-  assert.match(note, /复核完成/)
-  if (process.argv.includes('--web')) {
+  if (withWeb) {
     const { webSmoke } = await import('./web-smoke.mjs')
     cli('--profile', 'smoke', '--from-default-profile', 'web', '--dump-config')
     cli('plugin', '--profile', 'smoke', 'add', tarball)
     writeFileSync(patch, '- id: wekbgo-harness\n')
     if (process.env.WEKBGO_PYTHON) env.WEKBGO_PYTHON = process.env.WEKBGO_PYTHON
     if (process.env.WEKBGO_TEST_MINERU_PDF && process.env.MINERU_MODEL_BASE_DIR) env.MINERU_MODEL_BASE_DIR = process.env.MINERU_MODEL_BASE_DIR
-    launch('chat')
-    console.log('真实 Web 会话隔离、首条消息离线工具调度、忙时改选拒绝及清空撤权通过')
-    const web = spawn(join(host, 'DeepSeek Harness.exe'), [
-      '--expose-internals', cliPath, '--profile', 'smoke', '--no-open', '--host', '127.0.0.1', '--port', '0',
-    ], { cwd: dir, env, windowsHide: true })
-    await webSmoke(web, dir)
-    cli('plugin', '--profile', 'smoke', 'remove', pkg.name)
-    assert.match(readFileSync(join(dir, 'WeKnowledge/资料/样本.md'), 'utf8'), /超压报警/)
+    if (process.env.WEKBGO_SMART_FIXTURES && !browserOnly) {
+      const root = join(dir,'smart-vault')
+      const row = { root, registration:crypto.randomUUID(), smartDefault:true, name:'合成资料' }
+      const config = { root, librariesInitialized:true, libraries:[row] }
+      if (process.env.WEKBGO_TEST_AI_KEY) {
+        env.WEKBGO_TEST_AI_KEY = process.env.WEKBGO_TEST_AI_KEY
+        env.WEKBGO_TEST_AI_URL = process.env.WEKBGO_TEST_AI_URL
+        Object.assign(config,{ embeddingProvider:'openai',embeddingModel:'Qwen3-Embedding-8B',embeddingUrl:env.WEKBGO_TEST_AI_URL,
+          rerank:true,rerankUrl:process.env.WEKBGO_TEST_RANK_URL,rerankModel:'Qwen3-Reranker-8B',
+          embeddingCredential:'WEKBGO_TEST_EMBED',rerankCredential:'WEKBGO_TEST_RANK' })
+      }
+      const oldPython = env.WEKBGO_PYTHON
+      delete env.WEKBGO_PYTHON
+      writeFileSync(patch,'- id: wekbgo-harness\n  config: ' + JSON.stringify(config) + '\n')
+      try { console.log(electron(import.meta.filename, 'recognition', process.env.WEKBGO_SMART_FIXTURES)) }
+      finally {
+        delete env.WEKBGO_TEST_AI_KEY
+        if (oldPython) env.WEKBGO_PYTHON = oldPython
+        writeFileSync(patch, '- id: wekbgo-harness\n')
+      }
+    }
+    if (!smartOnly) {
+      if (!browserOnly) {
+        launch('chat')
+        console.log('真实 Web 会话隔离、首条消息离线工具调度、忙时改选拒绝及清空撤权通过')
+      }
+      const web = spawn(join(host, 'DeepSeek Harness.exe'), [
+        '--expose-internals', ...(browserOnly ? [import.meta.filename,'browser'] : [cliPath, '--profile', 'smoke', '--no-open', '--host', '127.0.0.1', '--port', '0']),
+      ], { cwd: dir, env, windowsHide: true })
+      await webSmoke(web, dir)
+      cli('plugin', '--profile', 'smoke', 'remove', pkg.name)
+      if (!browserOnly) assert.match(readFileSync(join(dir, 'WeKnowledge/资料/样本.md'), 'utf8'), /超压报警/)
+    }
   }
-  console.log('DSH 临时配置安装、八个工具、两份技能、授权、检索、重载失败回滚、重启、禁用和卸载后保留原文均通过')
+  if (!smartOnly && !browserOnly) console.log('DSH 临时配置安装、八个工具、两份技能、授权、检索、重载失败回滚、重启、禁用和卸载后保留原文均通过')
 } finally {
   rmSync(dir, { recursive: true, force: true, maxRetries: 8 })
 }

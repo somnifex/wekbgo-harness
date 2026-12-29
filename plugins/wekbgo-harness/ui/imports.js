@@ -33,7 +33,7 @@
       return { connect, panels, phase: root => entries.current.get(root)?.state.phase }
     }
     const importLabels = { waiting: '等待导入', uploading: '上传中', queued: '等待解析', running: '解析中', done: '已完成',
-      review: '待复核', existing: '已存在', skipped: '已跳过', failed: '失败', interrupted: '已中断', cancelled: '已取消' }
+      review: '待复核', existing: '已存在', skipped: '已跳过', retained: '已保留原件', failed: '失败', interrupted: '已中断', cancelled: '已取消' }
     function ImportPanel({ item }) {
       const { queue, state, name } = item
       const { phase, rows } = state
@@ -54,11 +54,21 @@
       }, [phase, queue])
       useEffect(() => { if (phase === 'ready' || phase === 'uploading') { choose('全部'); turn(0); fold(false) } }, [phase])
       if (phase === 'preparing') return h('div', { className: 'wk-import', role: 'status' }, '正在检查文件')
+      if (state.recognition) {
+        const { path, summary, canRemember } = state.recognition
+        const decide = choice => queue.decide(choice).catch(err => warn(err.message))
+        return h(Modal, { title: '确认 AI 文字识别', className: 'wk-import wk-preview', close: () => decide('skip') },
+          h('strong', null, name + ' · ' + path), summary.map((line,i) => h('p', { key: i }, line)),
+          h('small', null, '页图可能包含敏感信息，模型服务可能收费。记住后仅允许本库向该模型发送所选页图，可在文档解析中撤销。'),
+          error && h('p', { role:'alert' }, error), h('footer', null,
+            button('仅保存原件', () => decide('skip')), canRemember && button('允许并记住', () => decide('remember')),
+            h('button', { type:'button', className:'wk-primary', onClick: () => decide('once') }, '仅允许本次')))
+      }
       const ready = phase === 'ready', done = phase === 'done', uploading = phase === 'uploading'
       const counts = Object.fromEntries(Object.keys(importLabels).map(key => [key, 0]))
       for (const row of rows) counts[row.state]++
       const summary = '共 ' + rows.length + ' 项 · ' + Object.entries(importLabels).filter(([key]) => counts[key]).map(([key, label]) => label + ' ' + counts[key]).join(' · ')
-      const retryable = row => (row.saved || row.canUpload) && (['failed','interrupted','cancelled','review'].includes(row.state) || row.saved && row.state === 'waiting')
+      const retryable = row => (row.saved || row.canUpload) && (['retained','failed','interrupted','cancelled','review'].includes(row.state) || row.saved && row.state === 'waiting')
       const active = row => !done && ['waiting','queued','running','uploading'].includes(row.state)
       const groups = { 全部: rows, [ready ? '待导入' : '进行中']: rows.filter(active),
         [ready ? '已跳过' : '需处理']: rows.filter(row => !active(row) && row.state !== 'done') }

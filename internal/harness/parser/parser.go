@@ -33,6 +33,7 @@ var ErrLimit = errors.New("文档超出解析限制")
 var ErrFormat = errors.New("文档格式不支持或内容损坏")
 
 type Options struct {
+	NativeOnly                   bool
 	Mode, MinerUMode, LayoutMode string
 	Endpoint, Model, Key         string
 	InsecureTLS                  bool
@@ -67,6 +68,7 @@ type SuspectCell struct {
 }
 
 type Page struct {
+	Source             string                 `json:"source,omitempty"`
 	Issue              string                 `json:"issue,omitempty"`
 	Suspects           []SuspectCell          `json:"suspects,omitempty"`
 	Geometry           *Geometry              `json:"geometry,omitempty"`
@@ -234,6 +236,9 @@ func Parse(ctx context.Context, name string, data []byte, options ...Options) (A
 		a.Pages = pages
 		a.Engine = "mineru/" + o.MinerUMode
 	} else {
+		if o.NativeOnly && isVisual(format) {
+			format = "native-" + format
+		}
 		pages, err := local(ctx, format, data)
 		if err != nil {
 			return a, err

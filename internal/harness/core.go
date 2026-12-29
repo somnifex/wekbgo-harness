@@ -21,13 +21,14 @@ var imageReference = regexp.MustCompile(`!\[[^\]]*\]\((?:attachment:|wekbgo://)[
 var ErrSearchInit = errors.New("检索初始化失败")
 
 type Core struct {
-	store      *vault.Store
-	catalog    map[string]fileMetadata
-	index      *search.Index
-	previewDoc parser.Artifact
-	probes     map[string]any
-	upload     *vault.Upload
-	uploadID   string
+	previewNative bool
+	store         *vault.Store
+	catalog       map[string]fileMetadata
+	index         *search.Index
+	previewDoc    parser.Artifact
+	probes        map[string]any
+	upload        *vault.Upload
+	uploadID      string
 }
 
 func Open(root string) (*Core, error) {
@@ -170,10 +171,20 @@ func (c *Core) parseOriginal(ctx context.Context, a args, b []byte, explicit boo
 			o.MaxRequests -= a.LayoutCalls
 		}
 	}
-	if explicit && strings.EqualFold(path.Ext(a.Path), ".pdf") && len(a.Pages) == 0 && (o.Mode == "local" || o.Mode == "auto" || o.Mode == "") {
+	o.NativeOnly = a.NativeOnly || os.Getenv("WEKBGO_NATIVE_ONLY") == "true"
+	if explicit && !o.NativeOnly && strings.EqualFold(path.Ext(a.Path), ".pdf") && len(a.Pages) == 0 && (o.Mode == "local" || o.Mode == "auto" || o.Mode == "") {
 		return c.parsePDF(ctx, a, b, o, rev)
 	}
-	doc, e := parser.Parse(ctx, a.Path, b, o)
+	var e error
+	if a.NativeOnly && c.previewNative && c.previewDoc.Hash == rev {
+		doc = c.previewDoc
+		doc.Pages = append([]parser.Page(nil), doc.Pages...)
+		if doc.Text == "" {
+			e = parser.ErrReview
+		}
+	} else {
+		doc, e = parser.Parse(ctx, a.Path, b, o)
+	}
 	if len(a.Pages) == 0 {
 		return doc, e
 	}
@@ -182,6 +193,24 @@ func (c *Core) parseOriginal(ctx context.Context, a args, b []byte, explicit boo
 	}
 	if a.Revision != rev || len(a.Pages) > len(doc.Pages) {
 		return doc, vault.ErrConflict
+	}
+	if a.Page > 0 {
+		if len(a.Pages) != 1 || a.Pages[0].Page != a.Page || a.Page > len(doc.Pages) {
+			return doc, parser.ErrFormat
+		}
+		var last parser.Artifact
+		raw, err := c.store.Cache(a.Path)
+		if err != nil || json.Unmarshal(raw, &last) != nil || last.Hash != rev || last.Version != 1 || !retained(last) || len(last.Pages) != len(doc.Pages) {
+			return doc, parser.ErrCheckpoint
+		}
+		for i, p := range last.Pages {
+			if p.Number != i+1 {
+				return doc, parser.ErrCheckpoint
+			}
+			if p.Number != a.Page {
+				doc.Pages[i] = p
+			}
+		}
 	}
 	seen := map[int]bool{}
 	for _, incoming := range a.Pages {
@@ -207,6 +236,7 @@ func (c *Core) parseOriginal(ctx context.Context, a args, b []byte, explicit boo
 			*p = parser.Page{Number: n, Geometry: original.Geometry, Text: incoming.Text, Review: incoming.Review || strings.TrimSpace(incoming.Text) == ""}
 		}
 		parser.ReconcileVision(original, p)
+		p.Source = "vision"
 		if p.Review {
 			// 冲突转录不进入解析缓存，原件仍可按修订和页号复核。
 			p.Text, p.Regions = "", nil
@@ -248,12 +278,13 @@ func (c *Core) preview(ctx context.Context, a args) (any, error) {
 		}
 		return r, nil
 	}
-	if c.previewDoc.Hash != rev {
-		doc, err := parser.Parse(ctx, a.Path, b, parser.Options{Mode: "local"})
+	if c.previewDoc.Hash != rev || c.previewNative != a.NativeOnly {
+		doc, err := parser.Parse(ctx, a.Path, b, parser.Options{Mode: "local", NativeOnly: a.NativeOnly})
 		if err != nil && !errors.Is(err, parser.ErrReview) {
 			return nil, err
 		}
 		c.previewDoc = doc
+		c.previewNative = a.NativeOnly
 	}
 	doc := c.previewDoc
 	page := max(a.Page, 1)
@@ -262,7 +293,7 @@ func (c *Core) preview(ctx context.Context, a args) (any, error) {
 	}
 	pg := doc.Pages[page-1]
 	r := result{"page": page, "pages": len(doc.Pages), "revision": rev, "complex": pg.Complex || pg.Review, "blank": pg.Blank}
-	if a.Mode != "original" && (pg.Blank || !pg.Complex && !pg.Review && !parser.FromEnv().AllPages) {
+	if a.Mode != "original" && (pg.Blank || !pg.Complex && !pg.Review && !parser.FromEnv().AllPages && !a.Confirm) {
 		return r, nil
 	}
 	img, e := parser.Render(ctx, a.Path, b, page)
@@ -345,7 +376,7 @@ func (c *Core) prepare(ctx context.Context, a args, b []byte, explicit bool) (se
 	if len(d.Pages) == 0 {
 		return d, doc, parser.ErrReview
 	}
-	return d, doc, ctx.Err()
+	return d, doc, nil
 }
 func (c *Core) ingest(ctx context.Context, a args) (any, error) {
 	started := time.Now()
@@ -354,6 +385,22 @@ func (c *Core) ingest(ctx context.Context, a args) (any, error) {
 		return nil, e
 	}
 	read := time.Now()
+	var previous []byte
+	if !markdown(a.Path) {
+		previous, e = c.store.Cache(a.Path)
+		if e != nil && !errors.Is(e, os.ErrNotExist) {
+			return nil, e
+		}
+	}
+	rollback := func(err error) error {
+		if markdown(a.Path) {
+			return err
+		}
+		if restore := c.store.RollbackCache(a.Path, previous); restore != nil && !errors.Is(restore, os.ErrNotExist) {
+			return errors.Join(err, errors.New("恢复解析缓存失败，请重新导入"))
+		}
+		return err
+	}
 	d, art, e := c.prepare(ctx, a, b, true)
 	parsed := time.Now()
 	summary := func(indexed int) result {
@@ -364,7 +411,7 @@ func (c *Core) ingest(ctx context.Context, a args) (any, error) {
 	}
 	if errors.Is(e, parser.ErrReview) && len(art.Review) > 0 {
 		if err := c.index.Remove(ctx, a.Path); err != nil {
-			return nil, err
+			return nil, rollback(err)
 		}
 		return summary(0), nil
 	}
@@ -372,7 +419,7 @@ func (c *Core) ingest(ctx context.Context, a args) (any, error) {
 		return nil, e
 	}
 	if e = c.index.Upsert(ctx, d); e != nil {
-		return nil, e
+		return nil, rollback(e)
 	}
 	return summary(len(d.Pages)), nil
 }

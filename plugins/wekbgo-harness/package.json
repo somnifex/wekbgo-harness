@@ -1,6 +1,6 @@
 {
   "name": "wekbgo-harness",
-  "version": "0.5.0",
+  "version": "0.7.0",
   "description": "DeepSeek Harness 本地多知识库插件，支持按会话选库、混合检索和原文核对",
   "homepage": "https://github.com/somnifex/wekbgo-harness#readme",
   "repository": {

@@ -4,30 +4,33 @@
 
 ## 版本与附件
 
-插件版本以 [package.json](../../plugins/wekbgo-harness/package.json) 为准。根目录 `VERSION`、前端版本和 Swagger 契约属于独立服务端，不随插件升级。**0.5.0** 的目标平台为 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。本版准备主包、两种格式的[用户手册](user-guide.md)和校验清单。
+当前 0.7.0 是候选构建。插件仍兼容 DSH 0.4.0-rc.1，验证记录与正式附件见[验证记录](README.md#0.7.0-候选验证记录)。0.6.0 候选附件保留在历史归档中。
+
+插件版本以 [package.json](../../plugins/wekbgo-harness/package.json) 为准。根目录 `VERSION`、前端版本和 Swagger 契约属于独立服务端，不随插件升级。**0.7.0 候选版** 的目标平台为 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。本版准备主包、两种格式的[用户手册](user-guide.md)和校验清单。
 
 发布附件在仓库根目录按 `dist/wekbgo-harness/<版本号>/` 存放，不纳入 Git。每个版本的目录独立，不能用旧版的 `SHA256SUMS` 校验新包。
 
 | 附件 | 内容 |
 | --- | --- |
-| `wekbgo-harness-0.5.0.tgz` | DSH 插件、原生程序、两份技能、中文 BGE 模型及许可 |
-| `wekbgo-harness-user-guide-0.5.0.html` | 独立 HTML，内嵌操作截图，可离线阅读 |
-| `wekbgo-harness-user-guide-0.5.0.pdf` | A4 用户手册，带目录、书签和页码 |
+| `wekbgo-harness-0.7.0.tgz` | DSH 插件、原生程序、两份技能、中文 BGE 模型及许可 |
+| `wekbgo-harness-user-guide-0.7.0.html` | 独立 HTML，内嵌操作截图，可离线阅读 |
+| `wekbgo-harness-user-guide-0.7.0.pdf` | A4 用户手册，带目录、书签和页码 |
 | `wekbgo-components-win-x64-cp312.zip` | 可选的本地文档、OCR 和向量依赖，适用于 DSH 桌面版 CPython 3.12 |
 | `SHA256SUMS` | 当前目录待分发附件的 SHA-256 摘要 |
 
 ## 构建与验证
 
-1. 依据[插件开发](../../CONTRIBUTING.md#插件开发)准备依赖、运行 Go 短测、静态检查和 Node 测试。核对插件版本、安装示例、兼容范围和[更新日志](../../CHANGELOG.md)。
+1. 依据[插件开发](../../CONTRIBUTING.md#插件开发)准备依赖、运行 Go 短测、静态检查和 Node 测试。核对插件版本、安装示例、兼容范围和[更新日志](../../CHANGELOG.md)。当前候选附件已归档在 `dist/wekbgo-harness/0.7.0/`。
 2. 从仓库根目录执行以下命令。构建会编译原生程序并校验模型。测试使用独立的临时配置，不要使用个人知识库。
 
 ~~~powershell
 node scripts/build-harness-guide.mjs
 Set-Location plugins/wekbgo-harness
 npm pack
+node test/install-smoke.mjs --smart-only
+node test/install-smoke.mjs --browser-only
+$env:WEKBGO_UPGRADE_FROM = (Resolve-Path '../../dist/wekbgo-harness/0.5.0/wekbgo-harness-0.5.0.tgz').Path
 node test/install-smoke.mjs
-$env:WEKBGO_UPGRADE_FROM = (Resolve-Path "../../dist/wekbgo-harness/0.4.0/wekbgo-harness-0.4.0.tgz").Path
-node test/install-smoke.mjs --web
 Remove-Item Env:WEKBGO_UPGRADE_FROM
 ~~~
 

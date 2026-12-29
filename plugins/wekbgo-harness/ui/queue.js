@@ -1,11 +1,11 @@
 // 队列一次只保留一个文件的字节；预检与传输共享固定的知识库会话。
 function createImportQueue({ request, signal, change }) {
   let rows = [], batch, attempt, warning, phase = 'idle', running, controller, channels = [], notices = [], root = ''
-  let last = 0
+  let last = 0, recognition
   const emit = () => {
     if (phase === 'uploading' && Date.now() - last < 100) return
     last = phase === 'uploading' ? Date.now() : 0
-    change({ phase, warning, rows: rows.map(({ file, ...row }) => ({ ...row, canUpload: !!file })), channels, notices, root })
+    change({ phase, warning, recognition, rows: rows.map(({ file, ...row }) => ({ ...row, canUpload: !!file })), channels, notices, root })
   }
   async function prepare(files, skipped = []) {
     if (running || ['preparing', 'parsing'].includes(phase)) throw new Error('请等待当前导入完成')
@@ -50,6 +50,7 @@ function createImportQueue({ request, signal, change }) {
   }
   function sync(result) {
     if (!result?.id || !Array.isArray(result.entries) || batch && result.id !== batch) throw new Error('导入状态不可用')
+    recognition = result.recognition
     batch = result.id; attempt = result.attempt; root = result.root
     const skipped = rows.filter(row => row.index === undefined)
     rows = result.entries.map((entry, index) => {
@@ -72,7 +73,7 @@ function createImportQueue({ request, signal, change }) {
     controller = new AbortController()
     const currentSignal = AbortSignal.any([signal, controller.signal])
     const items = rows.filter(row => (index === undefined || row.index === index) && (row.state === 'waiting' ||
-      retry && (row.saved || row.file) && ['failed','cancelled','review','interrupted'].includes(row.state)))
+      retry && (row.saved || row.file) && ['retained','failed','cancelled','review','interrupted'].includes(row.state)))
     if (!items.length) return
     attempt = crypto.randomUUID()
     const args = { batch, attempt, indexes: items.map(row => row.index) }
@@ -123,6 +124,11 @@ function createImportQueue({ request, signal, change }) {
     return running
   }
   return { prepare, refresh, start, retry: index => start(true, index), attach(data) { rows = []; batch = undefined; sync(data) },
+    async decide(choice) {
+      if (!recognition) return
+      await request('recognitionDecision', { batch, token: recognition.token, choice }, signal)
+      await refresh()
+    },
     async finishUpload() {
       if (phase !== 'pending' || !window.confirm('结束此批次的上传？其他窗口尚未上传完的文件需要重新选择。')) return
       await request('importCancel', { batch, attempt, uploadOnly: true, leave: true }, signal)
