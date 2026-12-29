@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 const root = import.meta.dirname
 const source = name => readFileSync(join(root, 'ui', name + '.js'), 'utf8')
-const client = source('entry').replace(/^[/][/] @include ([a-z]+)$/gm, (_, name) => source(name))
+const shared = readFileSync(join(root, 'lib/recognitionSettings.js'), 'utf8').replace(/^export /gm, '')
+const client = source('entry').replace('// @shared', () => shared).replace(/^[/][/] @include ([a-z]+)$/gm, (_, name) => source(name))
 mkdirSync(join(root, 'bin'), { recursive: true })
 writeFileSync(join(root, 'bin/client.js'), client)

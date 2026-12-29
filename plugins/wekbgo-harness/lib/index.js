@@ -184,9 +184,19 @@ export function apply(ctx, settings) {
       try { data = await request.json() } catch { return new Response(null, { status: 400 }) }
       if (['status','selection','librarySession','version'].includes(data?.op)) await ensureDefaults()
       const rows = libraries()
-      if (data?.op === 'validateSettings' && data.args?.parser && [...runtimes.values()].some(s => s.route.busy() || s.jobs.snapshot()?.state === '进行中')) {
-        const affected = data.scopeRoot ? [data.scopeRoot] : rows.filter(row => !row.recognition?.parser).map(row => row.root)
-        if ([...runtimes.values()].some(s => affected.includes(s.config.root) && (s.route.busy() || s.jobs.snapshot()?.state === '进行中'))) return Response.json({ error:'请等待相关知识库任务结束后保存解析设置' })
+      if (data?.op === 'validateSettings') {
+        const row = rows.find(item => item.root === data.scopeRoot)
+        if (data.scopeRoot && !row) return Response.json({ error:'知识库已移除，请重新打开设置' })
+        const next = { ...config, ...data.args }
+        for (const source of runtimes.values()) {
+          if (!source.route.busy() && source.jobs.snapshot()?.state !== '进行中') continue
+          const item = rows.find(r => r.root === source.config.root)
+          if (!item) continue
+          const target = item === row ? { ...item, recognition:data.recognition } : item
+          if (executionChanged(source.config, effectiveConfig(next, target))) {
+            return Response.json({ error:'请等待相关知识库任务结束后保存解析设置' })
+          }
+        }
       }
       if (data?.op === 'overview') {
         // 只汇总已经打开的实例，避免为了显示库卡片启动所有原生进程。

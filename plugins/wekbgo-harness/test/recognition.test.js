@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { defaults, routeNames } from '../lib/config.js'
 import { effectiveConfig, executionChanged, resolveVisionRoute } from '../lib/recognition.js'
+import { grantChanged, updateOverrides, recognitionFields } from '../lib/recognitionSettings.js'
 import { createParsePlan } from '../lib/parsePlan.js'
 import { grantKey, pageConsent } from '../lib/parseConsent.js'
 import { createImportQueue } from '../lib/importQueue.js'
@@ -89,4 +90,31 @@ test('多文件逐个确认，跳过和等待时取消均不调用模型，重�
   assert.deepEqual(saved.entries.map(r=>r.state),['retained','cancelled'])
   assert.equal(saved.entries[0].saved.revision,info.revision)
   assert.equal(saved.prompt,undefined)
+})
+
+test('旧快照保持独立，单独恢复视觉模型不影响精细预设和布尔开关', () => {
+  const global = { ...config, visionSelection:'fixed', visionProvider:'test', visionModel:'new' }
+  const old = { ...global, visionModel:'old', recognitionQuality:'precise', parseBudget:128, keepImages:false }
+  const snapshot = Object.fromEntries(recognitionFields.map(k => [k,old[k]]))
+  const before = effectiveConfig(global, { ...row, recognition:snapshot })
+  const recognition = updateOverrides(snapshot, {}, ['vision'])
+  const after = effectiveConfig(global, { ...row, recognition })
+  assert.equal(before.visionModel,'old')
+  assert.equal(after.visionModel,'new')
+  assert.equal(after.keepImages,false)
+  assert.equal(after.parseBudget,128)
+  assert.ok(grantChanged(before,after))
+  assert.ok(executionChanged(after,effectiveConfig(old, { ...row, recognition })))
+  assert.equal(grantChanged(after,{ ...after, parseBudget:32 }),false)
+})
+
+test('本库跟随对话时清空全局固定模型，新的接收方不沿用原件权限', async () => {
+  const global = { ...config, parser:'vlm', visionSelection:'fixed', visionProvider:'test', visionModel:'image', allowWholeDocument:true }
+  const change = { visionSelection:'current', visionProvider:'', visionModel:'' }
+  const recognition = updateOverrides({}, change, [], { ...global, ...change })
+  assert.deepEqual(recognition,change)
+  const local = effectiveConfig(global, { ...row, recognition })
+  assert.equal(local.allowWholeDocument,false)
+  assert.equal(await resolveVisionRoute(host,local,null,signal),undefined)
+  assert.equal(grantChanged(global,local),true)
 })

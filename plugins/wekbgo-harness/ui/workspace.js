@@ -86,7 +86,7 @@
       const activeCount = overview.filter(row => ['进行中','后台解析','正在上传','正在整理文件'].includes(row.state)).length
       const gear = h('div', { className: 'wk-tools' },
         button('任务中心' + (activeCount ? ' · ' + activeCount : ''), () => showCenter(true)),
-        tool('Settings', '知识库设置', () => configure(true), busy))
+        tool('Settings', '知识库设置', () => configure({ scopeRoot:opened && current ? current.root : '', section:'基本信息' }), busy))
       return h('div', { className: 'wk-app wk-panel' }, h('style', null, css),
         h('div', { className: 'wk-content' },
           imports.panels(libraries, (root, jobId) => { open(root); openTasks({ root, jobId }) }),
@@ -94,7 +94,7 @@
             h('header', { className: 'wk-bar' }, h('div', { className: 'wk-crumb' },
               h('button', { type: 'button', onClick: () => open(null) }, icon('Library', 20), '知识库'), icon('ChevronRight'), h('h2', null, current.name)), gear),
             h('p', { className: 'wk-muted' }, current.root),
-            h(Manager, { openRecognitionSettings: () => configure(current.root), key: current.root, root: current.root, name: current.name, imports, taskView, pageSize: value.listPageSize, full: true, compatible: value.parser === 'mineru' && value.mineruMode === 'compatible' })) :
+            h(Manager, { openRecognitionSettings: () => configure({ scopeRoot:current.root, section:'文档解析' }), key: current.root, root: current.root, name: current.name, imports, taskView, pageSize: value.listPageSize, full: true, compatible: value.parser === 'mineru' && value.mineruMode === 'compatible' })) :
           h('div', null,
             h('header', { className: 'wk-bar' }, h('h1', null, icon('Library', 24), '知识库'),
               h('div', { className: 'wk-tools' }, gear,
@@ -126,5 +126,5 @@
             })),
           settings && h(Modal, { title: '知识库设置', busy: saving, close: () => {
             if (!dirty || window.confirm('放弃尚未保存的设置？')) { configure(false); setDirty(false) }
-          } }, h(Settings, { ctx, form, recognitionRoot: typeof settings === 'string' ? settings : '', standalone: true, onDirty: setDirty, onSaving: setSaving, sharedImports: imports }))))
+          } }, h(Settings, { ctx, form, initial:settings, standalone: true, onDirty: setDirty, onSaving: setSaving, sharedImports: imports }))))
     }

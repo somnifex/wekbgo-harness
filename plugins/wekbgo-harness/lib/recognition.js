@@ -1,16 +1,8 @@
-import { recognitionFields, defaults } from './config.js'
+import { defaults } from './config.js'
+import { mergeRecognition } from './recognitionSettings.js'
 
 export function effectiveConfig(global, row) {
-  const cfg = { ...defaults, ...global, root: row.root, registration: row.registration }
-  if (row.smartDefault && cfg.parser === 'auto') cfg.parser = 'smart'
-  for (const key of recognitionFields) {
-    const value = row.recognition?.[key]
-    if (typeof value === typeof defaults[key]) cfg[key] = value
-  }
-  if (row.recognition?.parser && cfg.parser !== 'mineru') { cfg.splitDelivery = true; cfg.allowWholeDocument = false }
-  if (cfg.parser === 'smart' || cfg.parser === 'vlm' && cfg.splitDelivery) cfg.parseAll = cfg.recognitionScope === 'all'
-  if (cfg.parser === 'mineru' && ['self','cloud'].includes(cfg.mineruMode) && cfg.splitDelivery) cfg.parseAll = cfg.allowWholeDocument
-  return cfg
+  return mergeRecognition({ ...defaults, ...global, root:row.root, registration:row.registration }, row)
 }
 
 export function executionChanged(old, next) {

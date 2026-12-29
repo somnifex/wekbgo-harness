@@ -208,7 +208,7 @@
             const id = status.root === root ? status.instance : ''
             if (instance !== id) {
               setItems([]); select(null); next(null); mark([]); showIssues([]); propose([]); pick([]); report('')
-              setTab('文档'); setSearch(''); setFolder(''); setTag(''); setSort(''); setTags([]); setTypes([]); filterState(''); setFacets({}); collapse([]); setPicked([]); edit(null); setBatch(null); setActions({}); setBin([]); inspectJob(null); listing.current = {}; setTotal(0); lock(false)
+              setTab(previous => previous === '任务与索引' ? previous : '文档'); setSearch(''); setFolder(''); setTag(''); setSort(''); setTags([]); setTypes([]); filterState(''); setFacets({}); collapse([]); setPicked([]); edit(null); setBatch(null); setActions({}); setBin([]); inspectJob(null); listing.current = {}; setTotal(0); lock(false)
               setInstance(id)
             }
             if (!id) report('知识库已切换，请重新打开')
@@ -550,12 +550,13 @@
             full && browsing && !search && Object.keys(facets.folders || {}).length > 1 && h('aside', { className: 'wk-tree', 'aria-label': '目录树' },
               tree(facets.folders)),
             h('div', { className: 'kb-results' + (grid && browsing ? ' wk-grid' : '') }, items.map(resultRow), cursor && action('更多', 'kb_list', cursor))),
+          tasks && h(RecognitionSummary, { info:job.recognition, parser:job.parser }),
           tasks && task.id && h('div', { key: 'progress', className: 'kb-job' },
             task.id !== job.id && button('返回当前任务', () => inspectJob(null)),
             !groups.length && task.path && h('strong', null, task.path),
             h('div', { role: 'status' }, [task.method === 'kb_reindex' && '重建索引',task.state, task.state === '进行中' && task.stage, task.state === '进行中' && task.total && task.done + ' / ' + task.total,
               task.started && new Date(task.started).toLocaleString('zh-CN'), task.persistence === '保存失败' && task.persistence, task.ended && Math.round((task.ended-task.started)/1000) + ' 秒',
-              task.calls && '调用 ' + task.calls + ' 次', task.usage?.inputReports && '输入 ' + task.usage.inputTokens + ' 词元' + (task.usage.inputReports < task.calls ? '（部分）' : ''),
+              task.model && '任务选定模型 ' + task.model, task.calls && '调用 ' + task.calls + ' 次', task.usage?.inputReports && '输入 ' + task.usage.inputTokens + ' 词元' + (task.usage.inputReports < task.calls ? '（部分）' : ''),
               task.outputTokens && (task.usage?.outputReports === task.calls ? '输出 ' : '输出预算已用 ') + task.outputTokens + ' 词元', task.cached && '复用 ' + task.cached + ' 页',
               task.embeddings && '向量化 ' + task.embeddings + ' 段', task.reused && '复用 ' + task.reused + ' 段',
               taskError?.code, taskReason && [task.stage || taskError?.stage, taskReason].filter(Boolean).join(' · '), taskReason && task.lastPage && '上次处理至第 ' + task.lastPage + ' 页', task.warning].filter(Boolean).join(' · ')),

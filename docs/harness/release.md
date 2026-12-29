@@ -4,15 +4,15 @@
 
 ## 版本与附件
 
-[0.8.2 候选版](../../CHANGELOG.md#wekbgo-harness-082待发布)面向 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。验收范围和摘要见[验证记录](README.md#082-候选验证记录)。版本以插件 [package.json](../../plugins/wekbgo-harness/package.json) 为准。根目录 `VERSION`、前端版本和 Swagger 契约属于独立服务端。
+[0.8.3 候选版](../../CHANGELOG.md#wekbgo-harness-083待发布)面向 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。验收范围和摘要见[验证记录](README.md#083-候选验证记录)。版本以插件 [package.json](../../plugins/wekbgo-harness/package.json) 为准。根目录 `VERSION`、前端版本和 Swagger 契约属于独立服务端。
 
 发布附件在仓库根目录按 `dist/wekbgo-harness/<版本号>/` 存放，不纳入 Git。每个版本的目录独立，不能用旧版的 `SHA256SUMS` 校验新包。
 
 | 附件 | 内容 |
 | --- | --- |
-| `wekbgo-harness-0.8.2.tgz` | DSH 插件、原生程序、两份技能、中文 BGE 模型及许可 |
-| `wekbgo-harness-user-guide-0.8.2.html` | 独立 HTML，内嵌操作截图，可离线阅读 |
-| `wekbgo-harness-user-guide-0.8.2.pdf` | A4 用户手册，带目录、书签和页码 |
+| `wekbgo-harness-0.8.3.tgz` | DSH 插件、原生程序、两份技能、中文 BGE 模型及许可 |
+| `wekbgo-harness-user-guide-0.8.3.html` | 独立 HTML，内嵌操作截图，可离线阅读 |
+| `wekbgo-harness-user-guide-0.8.3.pdf` | A4 用户手册，带目录、书签和页码 |
 | `SHA256SUMS` | 当前目录待分发附件的 SHA-256 摘要 |
 
 本版不分发可选组件包 `wekbgo-components-win-x64-cp312.zip`。组件单独保管，不能混入本版附件目录。
@@ -33,7 +33,7 @@ try {
     if ($LASTEXITCODE) { throw '样张生成失败' }
     node test/install-smoke.mjs --archive --browser-only
     if ($LASTEXITCODE) { throw '浏览器专项失败' }
-    $env:WEKBGO_UPGRADE_FROM = (Resolve-Path '../../dist/wekbgo-harness/0.8.1/wekbgo-harness-0.8.1.tgz').Path
+    $env:WEKBGO_UPGRADE_FROM = (Resolve-Path '../../dist/wekbgo-harness/0.8.2/wekbgo-harness-0.8.2.tgz').Path
     node test/install-smoke.mjs --archive --web
     if ($LASTEXITCODE) { throw '升级或 Web 验收失败' }
 } finally {
@@ -44,7 +44,7 @@ try {
 
 ## 构建与验证
 
-1. 依据[插件开发](../../CONTRIBUTING.md#插件开发)准备依赖、运行 Go 短测、静态检查和 Node 测试。核对插件版本、安装示例、兼容范围和[更新日志](../../CHANGELOG.md)。候选附件归档在 `dist/wekbgo-harness/0.8.2/`。
+1. 依据[插件开发](../../CONTRIBUTING.md#插件开发)准备依赖、运行 Go 短测、静态检查和 Node 测试。核对插件版本、安装示例、兼容范围和[更新日志](../../CHANGELOG.md)。候选附件归档在 `dist/wekbgo-harness/0.8.3/`。
 2. 从仓库根目录执行以下命令。构建会编译原生程序并校验模型。测试使用独立的临时配置，不要使用个人知识库。
 
 ~~~powershell
@@ -54,7 +54,7 @@ npm pack
 $env:WEKBGO_SMART_FIXTURES = Join-Path $env:TEMP (New-Guid).ToString()
 python test/vision-fixtures.py $env:WEKBGO_SMART_FIXTURES
 node test/install-smoke.mjs --browser-only
-$env:WEKBGO_UPGRADE_FROM = (Resolve-Path '../../dist/wekbgo-harness/0.8.1/wekbgo-harness-0.8.1.tgz').Path
+$env:WEKBGO_UPGRADE_FROM = (Resolve-Path '../../dist/wekbgo-harness/0.8.2/wekbgo-harness-0.8.2.tgz').Path
 node test/install-smoke.mjs --web
 Remove-Item Env:WEKBGO_UPGRADE_FROM, Env:WEKBGO_SMART_FIXTURES
 ~~~

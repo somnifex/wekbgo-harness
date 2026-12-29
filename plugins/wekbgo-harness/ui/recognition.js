@@ -20,9 +20,16 @@
           .then(res => update(res.data), err => { if (!ctl.signal.aborted) update({ error:err.message }) })
         return () => ctl.abort()
       }, [root, version, attempt, expanded])
-      return root && h('details', { onToggle:e=>toggle(e.currentTarget.open) }, h('summary', null, '检查此库已保存的识别能力'), h(CapabilityList, { info }), button('重新检测', () => refresh(n => n+1)))
+      return root && h('details', { onToggle:e=>toggle(e.currentTarget.open) }, h('summary', null, '检查本库生效配置'), h(CapabilityList, { info }), button('重新检测', () => refresh(n => n+1)))
     }
-    const recognitionKeys = ['parser','visionProvider','visionModel','visionSelection','offlineOcr','recognitionScope','recognitionQuality','visionEdge','parseBudget','outputBudget','reviewPreset','keepTables','keepImages']
+    function RecognitionSummary({ info, parser }) {
+      if (!info) return null
+      const quality = {fast:'快速', balanced:'均衡', precise:'精细', custom:'自定义'}
+      const offline = {fallback:'无视觉模型时使用离线识别', prefer:'优先离线识别', off:'已关闭离线识别'}
+      return h('div', { className:'wk-scope-summary' },
+        h('strong', null, '视觉模型 · ' + info.model),
+        h('small', null, [info.local ? '本库指定策略' : '继承全局模型', parser === 'smart' ? '智能解析' : 'AI 优先', quality[info.quality], offline[info.offline]].join(' · ')))
+    }
     const presets = {
       fast:{ visionEdge:1536, parseBudget:16, outputBudget:65536, recognitionScope:'scan' },
       balanced:{ visionEdge:2200, parseBudget:32, outputBudget:131072, recognitionScope:'complex' },

@@ -17,12 +17,20 @@ export async function installVisionAdapter(ctx, anchor, { emptyOnCall } = {}) {
     credentials.resolve = async ref => ['WEKBGO_TEST_EMBED','WEKBGO_TEST_RANK'].includes(ref) ? { value:key } : original(ref)
   }
   class Adapter extends LlmAdapter {
-    async resolveModel() { return { provider, id:model, name:model, inputModalities:['text','image'] } }
-    async listModels() { return [await this.resolveModel()] }
+    async resolveModel(provider, id) { return { provider, id, name:id, inputModalities:['text','image'] } }
+    async listModels() { return Promise.all((emptyOnCall ? [model, 'Sample-Vision'] : [model]).map(id => this.resolveModel(provider, id))) }
     async *stream(options) {
-      assert.equal(options.model,model)
       const blocks = options.messages[0].content
       const prompt = blocks.find(b => b.type === 'text').text
+      if (emptyOnCall && prompt.includes('图片的颜色')) {
+        assert.equal(options.model, 'Sample-Vision')
+        yield {type:'block-start',index:0,blockType:'text'}
+        yield {type:'text-delta',index:0,text:'blue'}
+        yield {type:'block-end',index:0,block:{type:'text',text:'blue'}}
+        yield {type:'finish',reason:{kind:'stop'}}
+        return
+      }
+      assert.equal(options.model,model)
       const page = Number(prompt.match(/当前页码 (\d+)/)[1])
       calls.push(page)
       const { data } = await ctx.get('attachments').readImage(blocks.find(b => b.type === 'image').attachment,signal)

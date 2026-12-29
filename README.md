@@ -10,7 +10,7 @@ WeKBGo-Harness 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-ha
 
 **[0.5.0 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.5.0)**　[下载 Windows x64 插件](https://github.com/somnifex/wekbgo-harness/releases/download/v0.5.0/wekbgo-harness-0.5.0.tgz) · [PDF 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.5.0/wekbgo-harness-user-guide-0.5.0.pdf) · [离线 HTML 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.5.0/wekbgo-harness-user-guide-0.5.0.html) · [SHA256SUMS](https://github.com/somnifex/wekbgo-harness/releases/download/v0.5.0/SHA256SUMS)
 
-**0.8.2 候选版** 尚未公开发布。下文介绍候选版功能，使用 0.5.0 时请查阅上方同版手册。参见[本版变化](CHANGELOG.md#wekbgo-harness-082待发布)和[候选包校验值](docs/harness/README.md#082-候选验证记录)。
+**0.8.3 候选版** 尚未公开发布。下文介绍候选版功能，使用 0.5.0 时请查阅上方同版手册。参见[本版变化](CHANGELOG.md#wekbgo-harness-083待发布)和[候选包校验值](docs/harness/README.md#083-候选验证记录)。
 
 ## 功能
 
@@ -29,7 +29,7 @@ WeKBGo-Harness 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-ha
 
 以下示例适用于 **Windows x64**，已在 DeepSeek Harness（DSH）`0.4.0-rc.1` 上验证。请先安装 DSH 桌面版。详细步骤见[图文用户手册](docs/harness/user-guide.md)，同版 HTML 和 PDF 可独立离线阅读。
 
-1. 选择[正式版下载](#版本与下载)或本地候选包 `dist/wekbgo-harness/0.8.2/wekbgo-harness-0.8.2.tgz`，用同版 `SHA256SUMS` 核验，**无需解压**。候选附件不随源码分发。
+1. 选择[正式版下载](#版本与下载)或本地候选包 `dist/wekbgo-harness/0.8.3/wekbgo-harness-0.8.3.tgz`，用同版 `SHA256SUMS` 核验，**无需解压**。候选附件不随源码分发。
 2. 按住 Shift 并右键单击压缩包，复制文件路径。
 3. 在 DSH 打开 **插件 → 添加插件**，粘贴路径，去掉首尾的双引号，点 **安装 → 立即启用**。
 
@@ -51,7 +51,7 @@ Windows 下可使用普通账号运行，无需安装系统服务。遇到原生
 
 ## 可选组件
 
-新库默认使用智能解析，旧库保留原设置。Windows x64 主包包含 PDF 读取、页图渲染、图片处理和中文 BGE 模型。离线 OCR、Office 解析和 BGE 向量运行依赖可[按需安装](plugins/wekbgo-harness/README.md#文字识别与可选本地组件)或[自行生成离线包](plugins/wekbgo-harness/components/README.md#生成离线包)。旧版 Office 格式还需要 LibreOffice。
+新库默认使用智能解析，旧库保留原设置。单独调高识别质量时，视觉模型仍可跟随全局。旧库可用[恢复模型继承](docs/harness/user-guide.md#配置文档解析和文字识别)单独切回全局模型。Windows x64 主包包含 PDF 读取、页图渲染、图片处理和中文 BGE 模型。离线 OCR、Office 解析和 BGE 向量运行依赖可[按需安装](plugins/wekbgo-harness/README.md#文字识别与可选本地组件)或[自行生成离线包](plugins/wekbgo-harness/components/README.md#生成离线包)。旧版 Office 格式还需要 LibreOffice。
 
 检索也可接入 Ollama 或 OpenAI 兼容的嵌入服务。更换向量模型后需为各库重建索引。详见[向量检索与回退](plugins/wekbgo-harness/README.md#向量检索)。
 

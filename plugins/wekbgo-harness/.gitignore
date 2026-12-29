@@ -6,7 +6,7 @@
 /LICENSE
 /LICENSE-WeKnora
 
-# npm pack 及离线打包输出。最终附件按版本归入仓库根目录的 dist/。
+# 插件目录的打包副本，最终附件按版本存放在仓库根目录的 dist/wekbgo-harness/
 /wekbgo-harness-*.tgz
 /wekbgo-harness-*.tgz.sha256
 /wekbgo-harness-user-guide-*.html

@@ -151,3 +151,27 @@ test('配置页按模式展示字段，保留草稿并检查修改版本', async
   await draw().props.onSubmit({ preventDefault() {} })
   assert.ok(JSON.stringify(draw()).includes('未保存'))
 })
+
+test('本库只改质量时不会保存全局固定模型，撤销覆盖保留其他字段', async () => {
+  const row = { name:'示例', root:'vault', registration:'id', recognition:{keepImages:false} }
+  const value = { ...defaults, root:'vault', parser:'smart', visionSelection:'fixed', visionProvider:'test', visionModel:'sample', libraries:[row] }
+  const form = { state:{value, revision:1, status:'ready', writable:true}, async mutate(ops) {
+    for (const op of ops) value[op.path[0]] = op.value
+    this.state.revision++
+    return true
+  } }
+  const page = clientHarness().settings(form)
+  const save = () => page.draw().props.onSubmit({ preventDefault() {} })
+  find(page.draw(),v=>v.type==='select' && !v.props.name).props.onChange({target:{value:'vault'}})
+  input(page.draw(),'recognitionQuality').props.onChange({target:{value:'precise'}})
+  await save()
+  const saved = value.libraries[0].recognition
+  assert.equal(saved.parseBudget,128)
+  assert.equal(saved.visionModel,undefined)
+  assert.equal(saved.parser,undefined)
+  assert.equal(saved.keepImages,false)
+  find(page.draw(), v=>v.type==='button' && text(v)==='恢复识别质量与参数继承').props.onClick()
+  await save()
+  assert.deepEqual({...value.libraries[0].recognition},{keepImages:false})
+  page.close()
+})

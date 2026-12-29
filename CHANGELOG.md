@@ -2,9 +2,18 @@
 
 [插件首页](README.md) · [发布指南](docs/harness/release.md) · [服务端历史](#wekbgo-服务端)
 
-## WeKBGo-Harness 0.8.2（待发布）
+## WeKBGo-Harness 0.8.3（待发布）
 
-[候选验证记录](docs/harness/README.md#082-候选验证记录) · [升级与回退](docs/harness/user-guide.md#如何升级和回退)
+[候选验证记录](docs/harness/README.md#083-候选验证记录) · [图文设置说明](docs/harness/user-guide.md#配置文档解析和文字识别)
+
+- 进入具体知识库后，齿轮与任务页默认打开同一库的文档解析设置。插件设置和知识库首页默认编辑全局设置。
+- 视觉模型合并为一个选择框。本库只改识别质量时，未指定的模型继续跟随全局。已有独立配置原样保留，可点 **恢复模型继承** 单独跟随全局。
+- 任务页显示模型来源、质量和离线策略，任务记录单列当时选定的模型。切换库或模型时清除上次图片测试结果。
+- 保存前按各库生效配置检查运行任务。切换接收方或识别范围时重新核对页图许可。本次升级无需重建向量索引。
+
+## WeKBGo-Harness 0.8.2（历史候选）
+
+[历史验证记录](docs/harness/verification-0.8.2.md#082-候选验证记录) · [升级与回退](docs/harness/user-guide.md#如何升级和回退)
 
 适用于 Windows x64，已在 DeepSeek Harness 0.4.0-rc.1 验证。0.8.2 将后台程序移到经校验的本机副本运行，释放插件安装目录，减少 pnpm 更新时的文件占用。每个不同的原生程序约需 61 MiB 本地空间。
 
@@ -18,7 +27,7 @@
 
 从 0.8.1 及更早版本升级时，先等待任务完成，停用插件，等组件显示 **已关闭** 后退出 DSH。备份 DSH 配置和各知识库完整目录，重开 DSH 并保持旧版停用，再添加新版包。遇到 `ERR_PNPM_EPERM` 请按[更新排障](docs/harness/user-guide.md#遇到问题时先检查什么)操作，保留 `.wekbgo`。回退前另存新增内容，再用旧版在独立目录验证升级前的备份。
 
-候选附件包括插件、离线 HTML 和 PDF 手册及 `SHA256SUMS`。可选组件压缩包未随本版分发，详见[安装说明](README.md#可选组件)和[已知限制](docs/harness/README.md#已知问题)。
+候选附件包括插件、离线 HTML 和 PDF 手册及 `SHA256SUMS`。可选组件压缩包未随本版分发，详见[安装说明](README.md#可选组件)和[已知限制](docs/harness/verification-0.8.2.md#已知问题)。
 
 ## WeKBGo-Harness 0.8.1（历史候选）
 

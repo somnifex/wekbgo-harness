@@ -91,6 +91,7 @@ window.__ModuleLoader__.load({
 // @include reader
 // @include review
 // @include manager
+// @shared
 // @include recognition
 // @include settings
 // @include styles

@@ -1,4 +1,5 @@
 import { createParsePlan, isRecognition } from './parsePlan.js'
+import { modelName, hasOverride } from './recognitionSettings.js'
 import { visionModels, resolveVisionRoute } from './recognition.js'
 import { createHash, randomUUID } from 'node:crypto'
 import pkg from '../package.json' with { type: 'json' }
@@ -82,7 +83,12 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
   async function status() {
     // 顶层 error 仅表示请求失败。保留磁盘和任务详情里的原始 error 字段。
     const { error: jobError, ...job } = await jobs.status() ?? {}
-    return { ...job, jobError, instance, root: config.root, parser: config.parser }
+    const row = host.libraries?.find(r => r.root === config.root)
+    const recognition = isRecognition(config) && {
+      model: modelName(config), local: hasOverride(row?.recognition, 'vision'),
+      quality: config.recognitionQuality, offline: config.offlineOcr,
+    }
+    return { ...job, jobError, instance, root: config.root, parser: config.parser, recognition }
   }
   const reply = data => Response.json(data, { headers: { 'Cache-Control': 'no-store' } })
   return {
@@ -143,7 +149,10 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
         if (op === 'validateSettings') {
           pendingLayout = undefined
           try {
-            const layout = await validateSettings(host, host.readConfig?.() || config, args, request.signal)
+            const global = host.readConfig?.() || config
+            const row = payload.scopeRoot && host.libraries?.find(r => r.root === payload.scopeRoot)
+            const target = row && { ...row, recognition:payload.recognition }
+            const layout = await validateSettings(host, global, args, request.signal, target)
             if (layout) {
               if (layout.ref) await credential(host, config, { channel: 'layout', name: layout.ref })
               pendingLayout = { ...layout, token: randomUUID(), expires: Date.now() + 60000 }

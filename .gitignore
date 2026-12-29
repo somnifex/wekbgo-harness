@@ -43,7 +43,7 @@
 /api.html
 /cmd/wekbgo-harness/manifest_windows.syso
 
-# 在仓库根目录运行 npm pack 或导出手册时生成的副本
+# 仓库根目录的临时分发副本，按版本归档的附件保存在 /dist/
 /wekbgo-harness-*.tgz
 /wekbgo-harness-*.tgz.sha256
 /wekbgo-harness-user-guide-*.html
@@ -68,6 +68,7 @@ node_modules/
 /coverage.html
 coverage/
 playwright-report/
+blob-report/
 test-results/
 /.resource-check/
 .coverage

@@ -16,8 +16,8 @@
 | 导入原件 | [导入、取消与恢复任务](../plugins/wekbgo-harness/README.md#导入与任务) · [文档解析与 MinerU](../plugins/wekbgo-harness/README.md#文档解析) |
 | 检索资料 | [选择向量模型、重建与回退](../plugins/wekbgo-harness/README.md#向量检索) · [会话工具](../plugins/wekbgo-harness/README.md#会话工具) |
 | 保护数据 | [备份与外部服务](../README.md#数据与隐私) · [模型来源](../plugins/wekbgo-harness/README.md#模型来源) |
-| 开发与发布 | [构建与测试](../CONTRIBUTING.md#插件开发) · [0.8.2 候选验证与摘要](harness/README.md#082-候选验证记录) · [发布与回退](harness/release.md) |
-| 历史版本 | [0.8.1](harness/verification-0.8.1.md) · [0.8.0](harness/verification-0.8.0.md) · [0.7.0](harness/verification-0.7.0.md) · [0.5.0](harness/verification-0.5.0.md) |
+| 开发与发布 | [构建与测试](../CONTRIBUTING.md#插件开发) · [0.8.3 候选验证与摘要](harness/README.md#083-候选验证记录) · [发布与回退](harness/release.md) |
+| 历史版本 | [0.8.2](harness/verification-0.8.2.md) · [0.8.1](harness/verification-0.8.1.md) · [0.8.0](harness/verification-0.8.0.md) · [0.7.0](harness/verification-0.7.0.md) · [0.5.0](harness/verification-0.5.0.md) |
 | 历史数据 | [0.3.0 验证](harness/verification-0.3.0.md) · [0.2.2 验证](harness/verification-0.2.2.md) · [0.2.0 验证](harness/verification-0.2.0.md) · [0.1.0 测试与检索基准](harness/verification-0.1.0.md) · [原始耗时数据](harness/benchmark.csv) |
 
 ## WeKBGo 服务端

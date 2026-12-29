@@ -1,3 +1,4 @@
+import { mergeRecognition, recognitionFields } from './recognitionSettings.js'
 import { checkLayout } from './worker.js'
 import { modelFiles } from './model.js'
 import { createHash, randomUUID } from 'node:crypto'
@@ -29,7 +30,7 @@ export const choices = {
   embeddingProvider: ['local', 'bge', 'openai', 'ollama'],
 }
 
-export const recognitionFields = ['parser','visionProvider','visionModel','visionSelection','offlineOcr','recognitionScope','recognitionQuality','visionEdge','parseBudget','outputBudget','reviewPreset','keepTables','keepImages']
+export { recognitionFields }
 
 export function configSchema(Schema) {
   // 名录仅供界面使用，不参与运行时比对，收藏和置顶不会中止任务。
@@ -142,12 +143,16 @@ export async function checkRoot(value, write = false) {
 }
 
 // 保存前仅核对配置和宿主能力，不上传样张，不打开或更改资料库。
-export async function validateSettings(host, config, patch, signal) {
-  const candidate = { ...defaults, ...config }
+export async function validateSettings(host, config, patch, signal, row) {
+  const global = { ...defaults, ...config }
   for (const [name, value] of Object.entries(patch)) {
     if (!Object.hasOwn(defaults, name) || typeof value !== typeof defaults[name]) throw new Error('设置项无效')
-    candidate[name] = value
+    global[name] = value
   }
+  for (const [key, value] of Object.entries(row?.recognition || {})) {
+    if (!recognitionFields.includes(key) || typeof value !== typeof defaults[key]) throw new Error('设置项无效')
+  }
+  const candidate = row ? mergeRecognition(global, row) : global
   if (![30, 50, 100].includes(candidate.listPageSize)) throw new Error('分页数量无效')
   const compatible = candidate.parser === 'mineru' && candidate.mineruMode === 'compatible'
   if (candidate.parser === 'mineru' && candidate.mineruMode === 'cloud' && !candidate.mineruCredential) throw new Error('找不到所选凭据')
