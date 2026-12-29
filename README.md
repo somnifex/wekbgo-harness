@@ -6,19 +6,22 @@ WeKBGo-Harness 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-ha
 
 ![WeKBGo-Harness 知识库管理页，包含置顶、收藏和最近访问](docs/images/harness-overview.png)
 
-## 功能
+## 版本与下载
 
 **[0.5.0 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.5.0)**　[下载 Windows x64 插件](https://github.com/somnifex/wekbgo-harness/releases/download/v0.5.0/wekbgo-harness-0.5.0.tgz) · [PDF 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.5.0/wekbgo-harness-user-guide-0.5.0.pdf) · [离线 HTML 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.5.0/wekbgo-harness-user-guide-0.5.0.html) · [SHA256SUMS](https://github.com/somnifex/wekbgo-harness/releases/download/v0.5.0/SHA256SUMS)
+
+**0.8.2 候选版** 尚未公开发布。下文介绍候选版功能，使用 0.5.0 时请查阅上方同版手册。参见[本版变化](CHANGELOG.md#wekbgo-harness-082待发布)和[候选包校验值](docs/harness/README.md#082-候选验证记录)。
+
+## 功能
 
 - **多库管理**　从侧栏或设置页管理本地目录，支持收藏、置顶和最近访问排序。各库独立保存索引和任务记录，切换管理库不影响对话选库或后台任务。
 - **按对话选库**　默认不选，可单选或跨库查找。结果标注来源，写入时只操作指定的库。
 - **检索与阅读**　组合 SQLite 全文检索与向量检索，按目录或标签筛选，回到原文核对章节、页码和表格。
-- **导入与整理**　多选文件或递归导入文件夹，先保存整批原件和目录结构，再后台解析。可查看逐项进度、跳过原因和待复核页面。支持失败重试、收件箱归档、重复笔记整理、链接修复和版本恢复。
+- **导入与整理**　多选文件或递归导入文件夹，先保存整批原件和目录结构，再后台解析。进度可折叠并显示逐项阶段和失败原因，待复核文件可直达页图。支持失败重试、收件箱归档、重复笔记整理、链接修复和版本恢复。
 - **文档管理**　在目录树中浏览，按类型、处理状态和多个标签筛选，按名称或更新时间排序。每页默认 50 条，可改为 30 或 100 条。
 - **笔记与原件**　在管理页新建和编辑 Markdown，查看 PDF 和图片，批量移动、重新解析或移入回收站。回收站位于库内的隐藏目录，恢复时不会覆盖同名文件。
 - **任务中心**　跨库查看当前进度，按文件回查解析报告。切库不停止任务。离页时已保存的文件可继续解析，未传完的文件需重新选择。
-
-0.7.0 候选版延续智能解析能力。DSH 视觉模型按需识别扫描页和图片，显示页码与接收方，并可撤销授权。Windows x64 主包附带 PDF 读取、渲染和图片基础组件，离线 OCR 可选安装。旧库保留原设置。
+- **识别与复核**　按需使用 DSH 视觉模型识别扫描页和图片。表格或表单识别有误时，可改用纯文字转录当前页或全文。[转录失败后](docs/harness/user-guide.md#转录失败后继续使用知识库)仍可检索已索引内容。
 
 ## 快速开始
 
@@ -26,11 +29,11 @@ WeKBGo-Harness 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-ha
 
 以下示例适用于 **Windows x64**，已在 DeepSeek Harness（DSH）`0.4.0-rc.1` 上验证。请先安装 DSH 桌面版。详细步骤见[图文用户手册](docs/harness/user-guide.md)，同版 HTML 和 PDF 可独立离线阅读。
 
-1. 准备插件包 `wekbgo-harness-0.7.0.tgz`，**无需解压**。候选附件位于 `dist/wekbgo-harness/0.7.0/`。
+1. 选择[正式版下载](#版本与下载)或本地候选包 `dist/wekbgo-harness/0.8.2/wekbgo-harness-0.8.2.tgz`，用同版 `SHA256SUMS` 核验，**无需解压**。候选附件不随源码分发。
 2. 按住 Shift 并右键单击压缩包，复制文件路径。
 3. 在 DSH 打开 **插件 → 添加插件**，粘贴路径，去掉首尾的双引号，点 **安装 → 立即启用**。
 
-升级前请先[备份配置和知识库](docs/harness/user-guide.md#如何升级和回退)。
+**从旧版升级**　等待任务完成，停用插件，等组件显示 **已关闭** 后退出 DSH，[备份配置和完整知识库](docs/harness/user-guide.md#如何升级和回退)。重新打开 DSH，保持旧版停用，再添加新版包。若更新提示 `ERR_PNPM_EPERM`，参见[排障步骤](docs/harness/user-guide.md#遇到问题时先检查什么)，请保留 `.wekbgo` 目录。
 
 ### 添加资料
 
@@ -48,7 +51,7 @@ Windows 下可使用普通账号运行，无需安装系统服务。遇到原生
 
 ## 可选组件
 
-新库默认智能解析。Windows x64 主包包含 PDF 读取、页图渲染和图片处理。扫描页可经确认后交给 DSH 视觉模型。离线 OCR、Office 支持和 BGE 语义模型可按需安装。可[按需安装依赖](plugins/wekbgo-harness/README.md#本地组件)或[自行生成离线包](plugins/wekbgo-harness/components/README.md#生成离线包)。旧版 Office 格式还需要 LibreOffice。
+新库默认使用智能解析，旧库保留原设置。Windows x64 主包包含 PDF 读取、页图渲染、图片处理和中文 BGE 模型。离线 OCR、Office 解析和 BGE 向量运行依赖可[按需安装](plugins/wekbgo-harness/README.md#文字识别与可选本地组件)或[自行生成离线包](plugins/wekbgo-harness/components/README.md#生成离线包)。旧版 Office 格式还需要 LibreOffice。
 
 检索也可接入 Ollama 或 OpenAI 兼容的嵌入服务。更换向量模型后需为各库重建索引。详见[向量检索与回退](plugins/wekbgo-harness/README.md#向量检索)。
 

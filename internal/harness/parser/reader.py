@@ -16,6 +16,7 @@ if sys.platform == 'win32' and sys.version_info[:2] == (3, 12) and os.environ.ge
     sys.path.append(os.environ['WEKBGO_READER_LIB'])
 
 native_only = False
+text_only = False
 
 
 MAX_PIXELS = 40_000_000
@@ -119,6 +120,9 @@ def scan_grid(im, words, retry=None, merged=None, issues=None, suspects=None):
         first,last = connected[0],connected[-1]+1
         if edge(mask,ys[first],xs[0],xs[-1]) >= .85 and edge(mask,ys[last],xs[0],xs[-1]) >= .85:
             ys = ys[first:last+1]
+    # 独立文本框也会产生行列投影，至少需要贯通的外框和两行。
+    if len(connected) < 2 or any(edge(mask,y,xs[0],xs[-1]) < .85 for y in (ys[0],ys[-1])):
+        return [], [], False
     if min(np.diff(xs)) < 9 or min(np.diff(ys)) < 9:
         return [], [], True
 
@@ -446,10 +450,19 @@ def reading_order(parts, width, issues=None):
     return '\n'.join(text for _, text in ordered)
 
 
+def open_pdfium(pdfium, data):
+    try:
+        return pdfium.PdfDocument(data)
+    except pdfium.PdfiumError as exc:
+        if exc.err_code == pdfium.raw.FPDF_ERR_PASSWORD:
+            raise ValueError('PDF_PASSWORD') from exc
+        raise
+
+
 def render_pdfium(data, number):
     import pypdfium2 as pdfium
     from PIL import Image
-    with pdfium.PdfDocument(data) as doc:
+    with open_pdfium(pdfium, data) as doc:
         if not 1 <= number <= len(doc) <= 2000:
             raise ValueError()
         with contextlib.closing(doc[number-1]) as source:
@@ -479,12 +492,12 @@ def pdf_info(data):
         import pymupdf
         with pymupdf.open(stream=data, filetype='pdf') as doc:
             if doc.needs_pass:
-                raise ValueError()
+                raise ValueError('PDF_PASSWORD')
             count = len(doc)
     except ModuleNotFoundError:
         try:
             import pypdfium2 as pdfium
-            with pdfium.PdfDocument(data) as doc:
+            with open_pdfium(pdfium, data) as doc:
                 count = len(doc)
         except ImportError:
             from pypdf import PdfReader
@@ -520,7 +533,7 @@ def page_features(doc, number, source):
                 picture = True
             elif obj.type == raw.FPDF_PAGEOBJ_TEXT and top > height*.12 and bottom < height*.88:
                 body = True
-            elif obj.type == raw.FPDF_PAGEOBJ_PATH:
+            elif not text_only and obj.type == raw.FPDF_PAGEOBJ_PATH:
                 horizontal += w > width*.1 and h < 4
                 vertical += h > height*.1 and w < 4
         return picture, horizontal >= 3 and vertical >= 3, body
@@ -537,40 +550,55 @@ def pdf(data, render, emit, skip=''):
     except ModuleNotFoundError:
         if render:
             return render_poppler(data, render)
-        from pypdf import PdfReader
         with contextlib.ExitStack() as stack:
-            reader = stack.enter_context(contextlib.closing(PdfReader(io.BytesIO(data))))
             try:
                 import pypdfium2 as pdfium
-                render_doc = stack.enter_context(pdfium.PdfDocument(data))
-                if len(render_doc) != len(reader.pages):
-                    raise ValueError()
             except ImportError:
+                from pypdf import PdfReader
+                reader = stack.enter_context(contextlib.closing(PdfReader(io.BytesIO(data))))
+                if reader.is_encrypted:
+                    raise ValueError('PDF_PASSWORD')
                 render_doc = None
-            if reader.is_encrypted or len(reader.pages) > 2000:
+                sources = reader.pages
+            else:
+                # 由阅读器判断能否直接打开，带权限标记的文件不一定需要打开密码。
+                render_doc = stack.enter_context(open_pdfium(pdfium, data))
+                sources = [None] * len(render_doc)
+            if not 0 < len(sources) <= 2000:
                 raise ValueError()
-            for n, source in enumerate(reader.pages, 1):
+            for n, source in enumerate(sources, 1):
                 if skip and skip[n-1] == '1':
                     emit(page(n, '', cached=True))
                     continue
-                text = source.extract_text(extraction_mode='layout').strip()
-                picture, grid, body = page_features(render_doc, n, source)
-                scanlike = not text or text.count(chr(65533))*5 > len(text) or (picture and (len(text) < 36 or not body))
-                if scanlike and (native_only or picture):
-                    try:
-                        from PIL import Image
-                        with Image.open(io.BytesIO(render_pdfium(data, n))) as im:
-                            if im.convert('L').getextrema()[0] == 255:
-                                emit(page(n, '', blank=True))
-                                continue
-                            if not native_only:
-                                item = scan(n, im)
-                                item['geometry'].update(pixels=list(im.size))
-                                emit(item)
-                                continue
-                    except (ImportError, ValueError):
-                        pass
-                emit(page(n, text, source='scan' if scanlike else 'mixed' if picture else 'table' if grid else 'native', complex=scanlike or picture or grid, review=scanlike))
+                try:
+                    if render_doc:
+                        # 与渲染使用同一文字层，避免按异常字距构造整页空白。
+                        with contextlib.closing(render_doc[n-1]) as sheet:
+                            with contextlib.closing(sheet.get_textpage()) as layer:
+                                text = layer.get_text_bounded().replace(chr(13), '').strip()
+                    else:
+                        text = source.extract_text().strip()
+                    picture, grid, body = page_features(render_doc, n, source)
+                    scanlike = not text or text.count(chr(65533))*5 > len(text) or (picture and (len(text) < 36 or not body))
+                    if scanlike and render_doc:
+                        with contextlib.closing(render_doc[n-1]) as sheet:
+                            with contextlib.closing(sheet.render(scale=2100/max(sheet.get_size()))) as bitmap:
+                                with bitmap.to_pil() as im:
+                                    if im.convert('L').getextrema()[0] == 255:
+                                        item = page(n, '', blank=True)
+                                    else:
+                                        item = scan(n, im)
+                                        item['geometry'].update(pixels=list(im.size))
+                                        item['source'] = 'scan'
+                    else:
+                        item = page(n, text, source='scan' if scanlike else 'mixed' if picture else 'table' if grid else 'native', complex=scanlike or picture or grid, review=scanlike)
+                except (MemoryError, ModuleNotFoundError):
+                    raise
+                except subprocess.TimeoutExpired:
+                    item = page(n, '', review=True, issue='识别超时')
+                except Exception:
+                    item = page(n, '', review=True, issue='页面解析失败')
+                emit(item)
         return
     pdf.TOOLS.mupdf_display_errors(False)
     pdf.TOOLS.mupdf_display_warnings(False)
@@ -579,7 +607,9 @@ def pdf(data, render, emit, skip=''):
 
 
 def pdf_pages(pdf, doc, render, emit, skip):
-    if doc.needs_pass or len(doc) > 2000 or render > len(doc):
+    if doc.needs_pass:
+        raise ValueError('PDF_PASSWORD')
+    if len(doc) > 2000 or render > len(doc):
         raise ValueError()
 
     def png(p):
@@ -616,7 +646,7 @@ def pdf_page(pdf, p, n, margins, png):
         b = pdf.Rect(box) * p.rotation_matrix & rect
         return [b.x0/rect.width, b.y0/rect.height, b.x1/rect.width, b.y1/rect.height]
     blocks = p.get_text('blocks', sort=True)
-    if text and len(text) < 50000 and hasattr(p, 'find_tables'):
+    if not text_only and text and len(text) < 50000 and hasattr(p, 'find_tables'):
         try:
             # 旋转页直接调用 find_tables 会重置裁剪框。先用文字层坐标检测，再按原方向投影。
             rotation = p.rotation
@@ -1055,7 +1085,10 @@ def emit_page(item, send, batch):
 
 
 def read_document(fmt, data, render, send, emit):
-    global native_only
+    global native_only, text_only
+    text_only = fmt == 'text-pdf'
+    if text_only:
+        fmt = 'native-pdf'
     native_only = fmt.startswith('native-')
     fmt = fmt.removeprefix('native-')
     with contextlib.redirect_stdout(io.StringIO()):
@@ -1118,7 +1151,7 @@ def serve():
         except ModuleNotFoundError as e:
             send(b'X',('missing ' + (e.name or '')).encode('utf8'))
         except Exception as e:
-            code = str(e) if str(e) in ('NEED_OFFICE','MISSING_CHAPTER','OFFICE_OUTPUT','NEED_RENDERER') else 'format'
+            code = str(e) if str(e) in ('PDF_PASSWORD','NEED_OFFICE','MISSING_CHAPTER','OFFICE_OUTPUT','NEED_RENDERER') else 'format'
             send(b'X',code.encode('ascii'))
         finally:
             del data

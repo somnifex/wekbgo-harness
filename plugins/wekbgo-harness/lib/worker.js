@@ -2,14 +2,14 @@ import { promisify } from 'node:util'
 import { once } from 'node:events'
 import { execFile, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const executable = 'wekbgo-harness' + (process.platform === 'win32' ? '.exe' : '')
 const bin = fileURLToPath(new URL('../bin/' + executable, import.meta.url))
 // 桌面宿主的启动目录可能属于旧安装或另一个用户，不让子进程依赖它。
-const launch = { cwd: dirname(bin), windowsHide: true, shell: false }
+const launch = program => ({ cwd: dirname(program), windowsHide: true, shell: false })
 const MAX_FRAME = 24 * 1024 * 1024
 
 // 管理页只展示固定的诊断，不透传系统路径、命令行和子进程输出。
@@ -53,7 +53,7 @@ export function startupFailure(stage, code, stderr = '') {
   return new ProgramError(stage + '失败（' + id + '）' + (reason ? '：' + reason : '，请检查系统应用程序日志'))
 }
 
-async function verifyBinary() {
+async function verifiedProgram() {
   let digest, bytes
   try {
     digest = await readFile(bin + '.sha256', 'utf8')
@@ -62,16 +62,46 @@ async function verifyBinary() {
     if (err.code === 'ENOENT') throw new ProgramError('缺少知识库程序或校验文件。请安装完整的 .tgz 插件包，或在插件源码目录运行 npm run build')
     throw new ProgramError('无法读取知识库程序或校验文件，请检查插件目录的读取权限')
   }
-  if (createHash('sha256').update(bytes).digest('hex') !== digest.trim()) {
+  const sha = createHash('sha256').update(bytes).digest('hex')
+  if (sha !== digest.trim()) {
     throw new ProgramError('知识库程序校验失败，请重新安装完整的 .tgz 插件包')
+  }
+  if (process.platform !== 'win32') return bin
+
+  // Windows 会占用运行中的 EXE 和工作目录。按内容复用独立副本，让 pnpm 可以替换插件目录。
+  const base = process.env.LOCALAPPDATA
+  if (!base || !isAbsolute(base)) throw new ProgramError('无法定位本机应用数据目录，请检查 LOCALAPPDATA')
+  const dir = join(base, 'WeKBGo-Harness', 'runtime', sha)
+  const program = join(dir, executable)
+  const matches = async () => {
+    try { return bytes.equals(await readFile(program)) }
+    catch (err) { if (err.code === 'ENOENT') return false; throw err }
+  }
+  try {
+    if (await matches()) return program
+    await mkdir(dir, { recursive: true })
+    const staging = join(dir, randomUUID() + '.tmp')
+    try {
+      await writeFile(staging, bytes, { flag: 'wx' })
+      await rename(staging, program)
+    } catch (err) {
+      // 并发启动时，另一实例可能已经安装并占用了同一程序。
+      await unlink(staging).catch(() => {})
+      if (!await matches()) throw err
+      return program
+    }
+    if (!await matches()) throw new Error()
+    return program
+  } catch {
+    throw new ProgramError('无法准备知识库运行副本，请检查本机应用数据目录的读写权限和可用空间')
   }
 }
 
 export async function checkLayout(env, signal) {
-  await verifyBinary()
+  const program = await verifiedProgram()
   const { WEKBGO_WINDOWS_COMPATIBILITY, ...checkEnv } = env
   const native = nativeEnvironment(checkEnv, WEKBGO_WINDOWS_COMPATIBILITY === '1')
-  try { await promisify(execFile)(bin, ['--check-layout'], { ...launch, env: native, timeout: 35000, signal }) }
+  try { await promisify(execFile)(program, ['--check-layout'], { ...launch(program), env: native, timeout: 35000, signal }) }
   catch { throw new Error('请检查本地布局模型及 ONNX Runtime') }
 }
 
@@ -82,19 +112,19 @@ export async function checkLayoutService(host, { url, ref, windowsCompatibility 
     if (!key) throw new Error('找不到所选凭据')
     env.WEKBGO_LAYOUT_KEY = key
   }
-  await verifyBinary()
+  const program = await verifiedProgram()
   const native = nativeEnvironment(env, windowsCompatibility === true)
-  await promisify(execFile)(bin, ['--check-layout-service'], { ...launch, env: native, timeout: 35000, signal })
+  await promisify(execFile)(program, ['--check-layout-service'], { ...launch(program), env: native, timeout: 35000, signal })
 }
 
 export async function startWorker(env) {
-  await verifyBinary()
+  const program = await verifiedProgram()
   const { WEKBGO_WINDOWS_COMPATIBILITY, ...workerEnv } = env
   const native = nativeEnvironment(workerEnv, WEKBGO_WINDOWS_COMPATIBILITY === '1')
   let worker, diagnostic = ''
   const collect = chunk => { if (diagnostic.length < 4096) diagnostic += chunk.toString('utf8', 0, 4096 - diagnostic.length) }
   try {
-    worker = new Worker(spawn(bin, [], { ...launch, env: native, stdio: ['pipe', 'pipe', 'pipe'] }))
+    worker = new Worker(spawn(program, [], { ...launch(program), env: native, stdio: ['pipe', 'pipe', 'pipe'] }))
     worker.child.stderr.on('data', collect)
     worker.child.stderr.on('error', () => {})
     await once(worker.child, 'spawn')
@@ -164,6 +194,7 @@ export class Worker {
           continue
         }
         const reason = {
+          PDF_PASSWORD: 'PDF 需要打开密码，请提供可直接打开的副本', READER_START_TIMEOUT: '本地解析器启动超时，请检查组件',
           TOO_LARGE: '响应过大，请缩小范围或在本地打开原件', INDEX_FULL: '索引空间不足，请释放磁盘空间', CONFLICT: '版本冲突，请重新读取', NOT_FOUND: '未找到文件',
           BAD_PATH: '无效的知识库路径', CANCELLED: '已取消', BUSY: '知识库任务已满',
           OFFICE_MISSING: '旧版 Office 需要安装 LibreOffice',

@@ -8,6 +8,25 @@ import { cp, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import pkg from '../package.json' with { type: 'json' }
 import { pathToFileURL } from 'node:url'
 
+test('旧库恢复失败任务时保留实例、任务诊断和重试信息，管理接口不报错', async () => {
+  const error = { code:'UNKNOWN', stage:'解析', message:'转录结果未通过检查', retryable:true }
+  const saved = { id:crypto.randomUUID(), method:'kb_import', state:'失败', done:78, total:90, error }
+  let route
+  const worker = { request: async method => { assert.equal(method, 'kb_record'); return saved } }
+  registerManagement({ connection: { fetch: { register: value => { route = value } } } }, defaults, () => worker)
+  const post = async body => (await route.fetch(new Request('http://localhost' + route.path, {
+    method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(body),
+  }))).json()
+  const status = await post({op:'status'})
+  assert.ok(status.instance)
+  assert.equal(status.error, undefined)
+  assert.deepEqual(status.jobError, error)
+  assert.equal(status.done, 78)
+  assert.equal(status.state, '失败')
+  assert.deepEqual((await post({op:'kb_inspect',session:status.instance,args:{jobId:saved.id}})).data, saved)
+  assert.deepEqual(saved.error, error)
+})
+
 test('旧配置里的凭据失效时保留原因，未知错误不透传', async () => {
   let route, reason = '找不到所选凭据'
   registerManagement({ connection: { fetch: { register: value => { route = value } } } }, defaults, async () => { throw new Error(reason) })

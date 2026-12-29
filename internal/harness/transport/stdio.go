@@ -136,6 +136,8 @@ func serve(in io.Reader, out io.Writer, run Handler, disconnect func() error) er
 					code, err = "OFFICE_OUTPUT", parser.ErrOfficeOutput
 				case errors.Is(err, parser.ErrCheckpoint):
 					code, err = "CHECKPOINT", parser.ErrCheckpoint
+				case errors.Is(err, parser.ErrPDFPassword):
+					code, err = "PDF_PASSWORD", parser.ErrPDFPassword
 				case errors.Is(err, parser.ErrFormat):
 					code, err = "FORMAT", parser.ErrFormat
 				case errors.Is(err, parser.ErrLimit):

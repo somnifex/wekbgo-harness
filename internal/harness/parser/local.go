@@ -43,7 +43,7 @@ func localEnv() []string {
 }
 func runLocal(ctx context.Context, format string, b []byte, page int) ([]byte, error) {
 	limit := 5 * time.Minute
-	if (format == "pdf" || format == "native-pdf") && page == 0 {
+	if (format == "pdf" || format == "native-pdf" || format == "text-pdf") && page == 0 {
 		limit = 6 * time.Hour
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
@@ -79,6 +79,7 @@ var (
 	ErrCheckpoint     = errors.New("页面断点缺失或写入失败，请检查磁盘并重试整件")
 	ErrOfficeMissing  = errors.New("旧版 Office 需要安装 LibreOffice")
 	ErrOfficeOutput   = errors.New("旧版 Office 转换结果无效，请检查格式或另存为新版文档")
+	ErrPDFPassword    = errors.New("PDF 需要打开密码，请提供可直接打开的副本")
 	ErrStartupTimeout = errors.New("本地文档解析器启动超时，请检查 Python 组件")
 	ErrReaderTimeout  = errors.New("本地文档转换或识别超时")
 )
@@ -280,6 +281,8 @@ func receiveFrames(r io.Reader, serial uint32, page int, stream *pdfStream, idle
 				return nil, ErrOfficeMissing
 			case "OFFICE_OUTPUT":
 				return nil, ErrOfficeOutput
+			case "PDF_PASSWORD":
+				return nil, ErrPDFPassword
 			case "READER_TIMEOUT":
 				return nil, ErrReaderTimeout
 			case "MISSING_CHAPTER":

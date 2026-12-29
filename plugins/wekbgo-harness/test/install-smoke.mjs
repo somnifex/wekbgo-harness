@@ -1,4 +1,5 @@
-// 先执行 npm pack，再用已安装的 DeepSeek Harness 桌面版离线验证插件。
+// 默认安装 npm pack 的输出。--archive 直接验证当前版本的归档包。
+import { createHash } from 'node:crypto'
 import { spawnSync, spawn } from 'node:child_process'
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
@@ -18,7 +19,17 @@ if (process.versions.electron) {
 const host = process.env.DSH_DESKTOP || join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness')
 const cliPath = join(host, 'resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js')
 const pkg = JSON.parse(readFileSync(join(import.meta.dirname, '../package.json')))
-const tarball = join(import.meta.dirname, '..', pkg.name + '-' + pkg.version + '.tgz')
+const filename = pkg.name + '-' + pkg.version + '.tgz'
+const pluginDir = join(import.meta.dirname, '..')
+const archive = process.argv.includes('--archive')
+const packageDir = archive ? join(pluginDir, '../../dist', pkg.name, pkg.version) : pluginDir
+const tarball = join(packageDir, filename)
+if (archive) {
+  const checks = readFileSync(join(packageDir, 'SHA256SUMS'), 'ascii').split(/\r?\n/)
+  const digest = createHash('sha256').update(readFileSync(tarball)).digest('hex')
+  assert.ok(checks.includes(digest + '  ' + filename), '候选包与 SHA256SUMS 不一致')
+  console.log('已核对归档包', filename, digest)
+}
 const upgradeFrom = process.env.WEKBGO_UPGRADE_FROM && resolve(process.env.WEKBGO_UPGRADE_FROM)
 const smartOnly = process.argv.includes('--smart-only')
 const browserOnly = process.argv.includes('--browser-only')
@@ -31,6 +42,9 @@ if (process.env.WEKBGO_TEST_AI_KEY) {
   assert.ok(withWeb && !browserOnly, '在线识别测试需要 --web 或 --smart-only')
   assert.ok(process.env.WEKBGO_TEST_AI_URL && process.env.WEKBGO_TEST_RANK_URL, '请设置在线模型和重排服务地址')
 }
+if (process.env.WEKBGO_PDF_CORPUS) {
+  assert.ok(smartOnly && !process.env.WEKBGO_TEST_AI_KEY, '批量资料仅允许离线专项测试')
+}
 const dir = mkdtempSync(join(import.meta.dirname, 'profile-'))
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(path|pathext|systemroot|windir|comspec|programfiles|processor_architecture)$/i.test(k))),
@@ -40,8 +54,11 @@ const env = {
   npm_config_store_dir: join(dir, 'store'), npm_config_offline: 'true', npm_config_update_notifier: 'false',
 }
 function electron(...args) {
+  const recognition = args[1] === 'recognition'
+  const timeout = recognition && env.WEKBGO_PDF_CORPUS ? 2400000
+    : recognition || ['vision', 'pdf'].includes(args[1]) ? 420000 : 30000
   const run = spawnSync(join(host, 'DeepSeek Harness.exe'), ['--expose-internals', ...args], {
-    cwd: dir, env, windowsHide: true, encoding: 'utf8', timeout: ['vision','pdf','recognition'].includes(args[1]) ? 420000 : 30000, maxBuffer: 8 << 20,
+    cwd: dir, env, windowsHide: true, encoding: 'utf8', timeout, maxBuffer: 8 << 20,
   })
   if (run.error) throw run.error
   assert.equal(run.status, 0, (run.stderr.slice(-3300) + run.stdout.slice(args[1] === 'vision' ? -6500 : -1500)).replace(/^dsh web:.*$/gm,''))
@@ -67,7 +84,7 @@ async function boot(mode) {
     if (mode === 'disabled') return
     if (mode === 'browser') {
       const { installVisionAdapter } = await import('./recognition-smoke.mjs')
-      await installVisionAdapter(ctx, anchor)
+      await installVisionAdapter(ctx, anchor, { emptyOnCall: 4 })
       await new Promise(() => {}) // Web 回归结束时由父进程关闭隔离宿主。
     }
     if (mode === 'recognition') {
@@ -262,7 +279,7 @@ try {
       const installed = join(dir, 'profiles/smoke/node_modules', pkg.name, 'package.json')
       assert.equal(JSON.parse(readFileSync(installed)).version, pkg.version)
       launch('restart')
-      console.log('旧版原地升级后，原有配置、笔记、任务和检索通过')
+      console.log('旧进程退出后原地升级，原有配置、笔记、任务和检索通过')
       const upgraded = readFileSync(patch, 'utf8')
       const restored = join(dir, 'restored')
       cpSync(backup, restored, { recursive: true })
@@ -298,9 +315,14 @@ try {
       const root = join(dir,'smart-vault')
       const row = { root, registration:crypto.randomUUID(), smartDefault:true, name:'合成资料' }
       const config = { root, librariesInitialized:true, libraries:[row] }
+      if (process.env.WEKBGO_PDF_CORPUS) {
+        env.WEKBGO_PDF_CORPUS = resolve(process.env.WEKBGO_PDF_CORPUS)
+        Object.assign(config, { visionSelection:'current', offlineOcr:'off' })
+      }
       if (process.env.WEKBGO_TEST_AI_KEY) {
         env.WEKBGO_TEST_AI_KEY = process.env.WEKBGO_TEST_AI_KEY
         env.WEKBGO_TEST_AI_URL = process.env.WEKBGO_TEST_AI_URL
+        if (process.env.WEKBGO_PUBLIC_PDF) env.WEKBGO_PUBLIC_PDF = resolve(process.env.WEKBGO_PUBLIC_PDF)
         Object.assign(config,{ embeddingProvider:'openai',embeddingModel:'Qwen3-Embedding-8B',embeddingUrl:env.WEKBGO_TEST_AI_URL,
           rerank:true,rerankUrl:process.env.WEKBGO_TEST_RANK_URL,rerankModel:'Qwen3-Reranker-8B',
           embeddingCredential:'WEKBGO_TEST_EMBED',rerankCredential:'WEKBGO_TEST_RANK' })

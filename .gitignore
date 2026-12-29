@@ -38,12 +38,12 @@
 /server.exe
 /bin/
 /build/
+/dist/
 /docreader/bin/
 /api.html
 /cmd/wekbgo-harness/manifest_windows.syso
 
-# 本地发布附件统一归入 dist/。避免从仓库根目录打包时误提交副本。
-/dist/
+# 在仓库根目录运行 npm pack 或导出手册时生成的副本
 /wekbgo-harness-*.tgz
 /wekbgo-harness-*.tgz.sha256
 /wekbgo-harness-user-guide-*.html

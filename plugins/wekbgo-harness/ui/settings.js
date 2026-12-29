@@ -4,7 +4,7 @@
       })
       const data = await response.json()
       signal?.throwIfAborted()
-      if (!response.ok || data.error) throw new Error(data.error || '管理服务未连接')
+      if (!response.ok || data.error) throw new ManagementError(data.error)
       return data
     }
     function Credential({ channel, name, disabled, change }) {

@@ -89,6 +89,7 @@
         tool('Settings', '知识库设置', () => configure(true), busy))
       return h('div', { className: 'wk-app wk-panel' }, h('style', null, css),
         h('div', { className: 'wk-content' },
+          imports.panels(libraries, (root, jobId) => { open(root); openTasks({ root, jobId }) }),
           opened && current ? h('div', null,
             h('header', { className: 'wk-bar' }, h('div', { className: 'wk-crumb' },
               h('button', { type: 'button', onClick: () => open(null) }, icon('Library', 20), '知识库'), icon('ChevronRight'), h('h2', null, current.name)), gear),
@@ -123,7 +124,6 @@
                 h('small', null, [item?.state || '暂无活动', item?.path, item?.total ? item.done + ' / ' + item.total : ''].filter(Boolean).join(' · '))),
                 button('查看任务', () => { showCenter(false); open(row.root); openTasks({ root: row.root }) }))
             })),
-          imports.panels(libraries),
           settings && h(Modal, { title: '知识库设置', busy: saving, close: () => {
             if (!dirty || window.confirm('放弃尚未保存的设置？')) { configure(false); setDirty(false) }
           } }, h(Settings, { ctx, form, recognitionRoot: typeof settings === 'string' ? settings : '', standalone: true, onDirty: setDirty, onSaving: setSaving, sharedImports: imports }))))

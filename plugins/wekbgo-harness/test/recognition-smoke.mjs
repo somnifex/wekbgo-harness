@@ -1,16 +1,16 @@
 // 在隔离的 DSH 中通过已安装插件的管理接口导入合成资料。
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 
-export async function installVisionAdapter(ctx, anchor) {
+export async function installVisionAdapter(ctx, anchor, { emptyOnCall } = {}) {
   const { LlmAdapter } = await import(anchor + '/dsh-llm/lib/index.js')
   const provider = 'test-vision', model = 'Qwen4-35B-A3B'
   const calls = []
   const key = process.env.WEKBGO_TEST_AI_KEY
-  const signal = AbortSignal.timeout(310000)
+  const signal = AbortSignal.timeout(process.env.WEKBGO_PDF_CORPUS ? 2300000 : 310000)
   if (key) {
     const credentials = ctx.get('credentials')
     const original = credentials.resolve.bind(credentials)
@@ -27,7 +27,7 @@ export async function installVisionAdapter(ctx, anchor) {
       calls.push(page)
       const { data } = await ctx.get('attachments').readImage(blocks.find(b => b.type === 'image').attachment,signal)
       assert.ok(data.length > 100)
-      let text = JSON.stringify({ page, text:'压力容器安全检查',review:page === 4 && calls.length === 2,binding:prompt.split('binding=')[1] })
+      let text = JSON.stringify({ page, text:calls.length === emptyOnCall ? '' : '压力容器安全检查',review:page === 4 && calls.length === 2,binding:prompt.split('binding=')[1] })
       if (key) {
         const content = [{type:'text',text:prompt},{type:'image_url',image_url:{url:'data:image/png;base64,'+Buffer.from(data).toString('base64')}}]
         const res = await fetch(process.env.WEKBGO_TEST_AI_URL+'/chat/completions', { method:'POST',signal,redirect:'error',
@@ -41,8 +41,8 @@ export async function installVisionAdapter(ctx, anchor) {
         const result = await res.json()
         text = result.choices[0].message.content
         console.log('视觉服务',res.status,model,'第',page,'页',result.usage?.total_tokens,'词元')
-        if (!text?.includes('压力容器安全检查')) console.error('样张转录不符', page,result.choices[0].finish_reason)
-        assert.ok(text?.includes('压力容器安全检查'), '转录不符')
+        assert.equal(result.choices[0].finish_reason,'stop')
+        if (!process.env.WEKBGO_PUBLIC_PDF) assert.ok(text?.includes('压力容器安全检查'), '转录不符')
         if (result.usage) yield {type:'usage',usage:{inputTokens:result.usage.prompt_tokens,outputTokens:result.usage.completion_tokens}}
       }
       yield {type:'block-start',index:0,blockType:'text'}
@@ -71,8 +71,8 @@ export async function testRecognition(ctx, anchor, fixtures) {
     if (value.targets) return call(op,args,value.token)
     return value.data ?? value
   }
-  async function upload(name) {
-    const data = readFileSync(join(fixtures,name)), size=data.length
+  async function upload(name, file = join(fixtures,name)) {
+    const data = readFileSync(file), size=data.length
     const {id:batch} = await call('importPlan',{files:[{path:name,size}]})
     const attempt = randomUUID()
     await call('importApprove',{batch,attempt,indexes:[0]})
@@ -81,6 +81,14 @@ export async function testRecognition(ctx, anchor, fixtures) {
     await call('upload',{mode:'finish',id,revision:createHash('sha256').update(data).digest('hex')})
     await call('importStart',{batch,attempt})
     return batch
+  }
+  async function waitForTask(interval) {
+    let task
+    do {
+      await wait(interval)
+      task = await call('status')
+    } while (task.state === '进行中')
+    return task
   }
   async function finish(choice, expected='done') {
     let prompts=0
@@ -94,8 +102,7 @@ export async function testRecognition(ctx, anchor, fixtures) {
       }
       if (!state.running) {
         const item = state.entries[0]
-        if (item.state!==expected) console.log('意外状态',item,await call('status'))
-        assert.equal(item.state,expected)
+        assert.equal(item.state, expected, '导入状态异常，错误码 ' + (item.error?.code || '无'))
         assert.equal(prompts,choice ? 1 : 0)
         return item
       }
@@ -105,12 +112,65 @@ export async function testRecognition(ctx, anchor, fixtures) {
   try {
     session = (await call('librarySession')).instance
     const features=await call('components')
-    console.log('已安装主包能力',features)
     assert.ok(features.pdf && features.image && features.render && !features.ocr && features.mode==='smart')
     if (key) {
       const result=await call('kb_inspect',{probe:'embedding'})
       console.log('向量维度',result.dimension)
       assert.equal(result.dimension,4096)
+    }
+    const corpus = process.env.WEKBGO_PDF_CORPUS
+    if (corpus) {
+      const files = readdirSync(corpus, {recursive:true}).filter(f => /[.]pdf$/i.test(f))
+      assert.ok(files.length)
+      let indexed = 0, pending = 0, pages = 0, failed = 0
+      for (const [i, file] of files.entries()) {
+        await upload('sample-' + i + '.pdf', join(corpus, file))
+        let state
+        do {
+          await wait(120)
+          state = await call('importState')
+          assert.ok(!state.recognition && !calls.length)
+        } while (state.running)
+        const row = state.entries[0], job = await call('status')
+        if (!['done','review'].includes(row.state) || job.id !== row.jobId) {
+          failed++
+          console.log('样本异常', i, row.state, row.reason)
+          continue
+        }
+        indexed += job.report.indexedPages
+        pending += job.report.review?.length || 0
+        pages += job.report.pages
+        if (file.includes('ext038')) {
+          assert.equal(job.report.pages, 112)
+          assert.ok(job.report.indexedPages > 0)
+          assert.ok((await call('render', {path:job.path, revision:job.revision, page:81})).image)
+        }
+      }
+      console.log('离线资料统计', {files:files.length, pages, indexed, pending, failed})
+      assert.equal(failed,0)
+      const results = await call('kb_search',{query:'explosion',mode:'hybrid'})
+      assert.ok(results.results.length)
+      return
+    }
+    if (process.env.WEKBGO_PUBLIC_PDF) {
+      const directory = process.env.WEKBGO_PUBLIC_PDF
+      const names = readdirSync(directory)
+      const sample = names.find(f => f.startsWith('HSE09_') && f.endsWith('.pdf'))
+      assert.ok(sample)
+      await upload('public.pdf',join(directory,sample))
+      await finish()
+      const previous = await call('status')
+      assert.equal(previous.report.pages,2)
+      await call('retryPDF',{id:previous.id,path:previous.path,transcript:true})
+      const task = await waitForTask(250)
+      assert.equal(task.state, '已完成')
+      assert.deepEqual(calls,[1,2])
+      assert.equal(task.report.indexedPages,2)
+      assert.ok(Object.values(task.report.sources).includes('VLM 纯文字转录'))
+      const hits = await call('kb_search',{query:'Grangemouth',mode:'hybrid'})
+      assert.ok(hits.results.some(row => row.channels.includes('rerank') && row.path === previous.path))
+      console.log('公开报告检索与重排通过')
+      return
     }
     await upload('source.pdf'); await finish(); assert.equal(calls.length,0)
     await upload('scan.pdf'); await finish('skip','retained'); assert.equal(calls.length,0)
@@ -119,16 +179,16 @@ export async function testRecognition(ctx, anchor, fixtures) {
     let job = await call('status')
     assert.equal(job.report.indexedPages,key ? 4 : 3)
     if (!key) {
-      await call('retryPDF',{path:job.path,id:job.id,page:4})
-      do { await wait(100); job = await call('status') } while (job.state==='进行中')
+      await call('retryPDF',{path:job.path,id:job.id,page:4,transcript:true})
+      job = await waitForTask(100)
       assert.equal(job.report.indexedPages,4)
+      assert.equal(job.report.sources[4], 'VLM 纯文字转录')
       assert.deepEqual(calls,[2,4,4])
     }
     assert.match((await call('kb_read',{path:job.path,page:2})).content,/压力容器安全检查/)
     const hits=await call('kb_search',{query:'压力容器安全检查',mode:'hybrid'})
     assert.ok(JSON.stringify(hits).includes('mix.pdf'))
     if (key) assert.ok(hits.results[0].channels.includes('rerank'))
-    console.log('检索结果',JSON.stringify(hits).slice(0,430))
     assert.ok((await call('components')).granted)
     if (!key) {
       await upload('features.pdf'); await finish()

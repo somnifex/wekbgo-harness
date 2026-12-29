@@ -33,7 +33,7 @@ var ErrLimit = errors.New("文档超出解析限制")
 var ErrFormat = errors.New("文档格式不支持或内容损坏")
 
 type Options struct {
-	NativeOnly                   bool
+	NativeOnly, Transcript       bool
 	Mode, MinerUMode, LayoutMode string
 	Endpoint, Model, Key         string
 	InsecureTLS                  bool
@@ -236,7 +236,9 @@ func Parse(ctx context.Context, name string, data []byte, options ...Options) (A
 		a.Pages = pages
 		a.Engine = "mineru/" + o.MinerUMode
 	} else {
-		if o.NativeOnly && isVisual(format) {
+		if o.Transcript && format == "pdf" {
+			format = "text-pdf"
+		} else if o.NativeOnly && isVisual(format) {
 			format = "native-" + format
 		}
 		pages, err := local(ctx, format, data)

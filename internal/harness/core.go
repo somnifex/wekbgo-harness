@@ -21,14 +21,14 @@ var imageReference = regexp.MustCompile(`!\[[^\]]*\]\((?:attachment:|wekbgo://)[
 var ErrSearchInit = errors.New("检索初始化失败")
 
 type Core struct {
-	previewNative bool
-	store         *vault.Store
-	catalog       map[string]fileMetadata
-	index         *search.Index
-	previewDoc    parser.Artifact
-	probes        map[string]any
-	upload        *vault.Upload
-	uploadID      string
+	previewNative, previewTranscript bool
+	store                            *vault.Store
+	catalog                          map[string]fileMetadata
+	index                            *search.Index
+	previewDoc                       parser.Artifact
+	probes                           map[string]any
+	upload                           *vault.Upload
+	uploadID                         string
 }
 
 func Open(root string) (*Core, error) {
@@ -171,12 +171,13 @@ func (c *Core) parseOriginal(ctx context.Context, a args, b []byte, explicit boo
 			o.MaxRequests -= a.LayoutCalls
 		}
 	}
+	o.Transcript = a.Transcript
 	o.NativeOnly = a.NativeOnly || os.Getenv("WEKBGO_NATIVE_ONLY") == "true"
 	if explicit && !o.NativeOnly && strings.EqualFold(path.Ext(a.Path), ".pdf") && len(a.Pages) == 0 && (o.Mode == "local" || o.Mode == "auto" || o.Mode == "") {
 		return c.parsePDF(ctx, a, b, o, rev)
 	}
 	var e error
-	if a.NativeOnly && c.previewNative && c.previewDoc.Hash == rev {
+	if a.NativeOnly && c.previewNative && c.previewTranscript == a.Transcript && c.previewDoc.Hash == rev {
 		doc = c.previewDoc
 		doc.Pages = append([]parser.Page(nil), doc.Pages...)
 		if doc.Text == "" {
@@ -193,6 +194,14 @@ func (c *Core) parseOriginal(ctx context.Context, a args, b []byte, explicit boo
 	}
 	if a.Revision != rev || len(a.Pages) > len(doc.Pages) {
 		return doc, vault.ErrConflict
+	}
+	var prior parser.Artifact
+	if a.Transcript {
+		if raw, err := c.store.Cache(a.Path); err == nil && json.Unmarshal(raw, &prior) == nil && prior.Version == 1 && prior.Hash == rev && retained(prior) && len(prior.Pages) == len(doc.Pages) {
+			// 重新转录失败时，同版本已经可用的内容保留。
+		} else {
+			prior = parser.Artifact{}
+		}
 	}
 	if a.Page > 0 {
 		if len(a.Pages) != 1 || a.Pages[0].Page != a.Page || a.Page > len(doc.Pages) {
@@ -235,11 +244,33 @@ func (c *Core) parseOriginal(ctx context.Context, a args, b []byte, explicit boo
 		} else {
 			*p = parser.Page{Number: n, Geometry: original.Geometry, Text: incoming.Text, Review: incoming.Review || strings.TrimSpace(incoming.Text) == ""}
 		}
-		parser.ReconcileVision(original, p)
-		p.Source = "vision"
+		if a.Transcript {
+			// 纯文字模式不要求单元格和图片标记，但仍检查可靠文字层的数值。
+			if !original.Review && strings.TrimSpace(original.Text) != "" {
+				reference := parser.Page{Text: original.Text, Regions: []parser.Region{{Text: original.Text}}}
+				p.Review = p.Review || parser.ConflictingNumbers(reference, p.Text)
+			}
+			p.Source = "transcript"
+		} else {
+			parser.ReconcileVision(original, p)
+			p.Source = "vision"
+		}
 		if p.Review {
 			// 冲突转录不进入解析缓存，原件仍可按修订和页号复核。
+			if a.Transcript && len(prior.Pages) >= n {
+				old := prior.Pages[n-1]
+				if old.Number == n && !old.Review && strings.TrimSpace(old.Text) != "" {
+					*p = old
+					p.Issue = "全文转录未通过校验，保留原有索引内容"
+					continue
+				}
+			}
 			p.Text, p.Regions = "", nil
+			if incoming.Review {
+				p.Issue = "AI 转录不确定，此页未索引"
+			} else {
+				p.Issue = "AI 转录与原页校验不一致，此页未索引"
+			}
 		}
 	}
 	doc.Engine = "dsh-vlm"
@@ -273,18 +304,20 @@ func (c *Core) preview(ctx context.Context, a args) (any, error) {
 		if raw, e := c.store.Cache(a.Path); e == nil && json.Unmarshal(raw, &cached) == nil && cached.Hash == rev && cached.Version == 1 && retained(cached) && len(cached.Pages) == count {
 			pg := cached.Pages[page-1]
 			r["suspects"] = pg.Suspects
+			r["source"], r["issue"] = pg.Source, pg.Issue
 			r["text"] = pg.Text
 			r["blank"] = pg.Blank
 		}
 		return r, nil
 	}
-	if c.previewDoc.Hash != rev || c.previewNative != a.NativeOnly {
-		doc, err := parser.Parse(ctx, a.Path, b, parser.Options{Mode: "local", NativeOnly: a.NativeOnly})
+	if c.previewDoc.Hash != rev || c.previewNative != a.NativeOnly || c.previewTranscript != a.Transcript {
+		doc, err := parser.Parse(ctx, a.Path, b, parser.Options{Mode: "local", NativeOnly: a.NativeOnly, Transcript: a.Transcript})
 		if err != nil && !errors.Is(err, parser.ErrReview) {
 			return nil, err
 		}
 		c.previewDoc = doc
 		c.previewNative = a.NativeOnly
+		c.previewTranscript = a.Transcript
 	}
 	doc := c.previewDoc
 	page := max(a.Page, 1)
@@ -425,10 +458,11 @@ func (c *Core) ingest(ctx context.Context, a args) (any, error) {
 }
 
 type syncReport struct {
-	Indexed int              `json:"indexed"`
-	Removed int              `json:"removed"`
-	Skipped []string         `json:"skipped,omitempty"`
-	Review  map[string][]int `json:"review,omitempty"`
+	Indexed   int               `json:"indexed"`
+	Removed   int               `json:"removed"`
+	Skipped   []string          `json:"skipped,omitempty"`
+	Review    map[string][]int  `json:"review,omitempty"`
+	Revisions map[string]string `json:"revisions,omitempty"`
 }
 
 func (c *Core) rebuild(ctx context.Context, rollback bool) (syncReport, error) {
@@ -479,8 +513,10 @@ func (c *Core) scan(ctx context.Context, batch *[]search.Document) (syncReport, 
 		if len(art.Review) > 0 {
 			if r.Review == nil {
 				r.Review = map[string][]int{}
+				r.Revisions = map[string]string{}
 			}
 			r.Review[p] = art.Review
+			r.Revisions[p] = vault.Hash(b)
 		}
 		if errors.Is(e, parser.ErrReview) && len(art.Review) > 0 {
 			if batch != nil {

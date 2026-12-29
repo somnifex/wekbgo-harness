@@ -2,7 +2,7 @@ import { createRequire } from 'node:module'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { basename, join } from 'node:path'
-import { readFile, writeFile, mkdir } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, rename, copyFile } from 'node:fs/promises'
 import assert from 'node:assert/strict'
 import pkg from '../package.json' with { type: 'json' }
 
@@ -34,6 +34,7 @@ export async function webSmoke(server, dir) {
     browser = await chromium.launch({ channel: 'chrome', headless: true })
     const context = await browser.newContext({ deviceScaleFactor: process.env.WEKBGO_SCREENSHOTS ? 1.5 : 1, locale: 'zh-CN', viewport: { width: 1280, height: 880 } })
     const page = await context.newPage()
+    page.on('pageerror', err => console.error('页面脚本错误', err.name, err.message.slice(0,120)))
     page.setDefaultTimeout(15000)
     const isOp = (request, op) => request.url().endsWith('/api/wekbgo-harness') && request.postDataJSON()?.op === op
     const api = '**/api/wekbgo-harness'
@@ -50,7 +51,12 @@ export async function webSmoke(server, dir) {
     const click = name => page.getByText(name, { exact: true }).first().click()
     const configure = () => page.getByRole('button', { name: '配置 wekbgo-harness' }).click()
     let cancelLayout = false
-    page.on('dialog', dialog => cancelLayout && dialog.message().includes('检测布局服务') ? dialog.dismiss() : dialog.accept())
+    let cancelTranscript = false
+    page.on('dialog', dialog => {
+      if (cancelLayout && dialog.message().includes('检测布局服务')) return dialog.dismiss()
+      if (cancelTranscript && dialog.message().includes('VLM 全文转录')) { cancelTranscript = false; return dialog.dismiss() }
+      return dialog.accept()
+    })
     await page.addInitScript(() => { globalThis.__DSH_DIRECTORY_PICKER__ = { pick: async () => null } })
     await openHost(server, page)
     await dismissIntro(page)
@@ -95,6 +101,14 @@ export async function webSmoke(server, dir) {
       assert.ok(initial)
       await action('打开 WeKnowledge')
       await workspace.getByText('暂无结果').waitFor()
+      if (process.platform === 'win32') {
+        // 在隔离安装中模拟 pnpm 替换目录，旧版空闲的后台进程也会占用 bin。
+        const bin = join(dir, 'profiles/smoke/node_modules', pkg.name, 'bin')
+        await rename(bin, bin + '.upgrade-test')
+        try { assert.equal(await current(), initial) }
+        finally { await rename(bin + '.upgrade-test', bin) }
+        console.log('Windows 运行中插件 bin 目录可替换')
+      }
       await action('知识库')
       await action('收藏 WeKnowledge')
       await workspace.locator('button[aria-label="收藏 WeKnowledge"][aria-pressed=true]').waitFor()
@@ -117,13 +131,53 @@ export async function webSmoke(server, dir) {
       await workspace.getByText('设备手册', { exact: true }).waitFor()
       if (process.argv.includes('--browser-only')) {
         const parsed = workspace.locator('.wk-dock .wk-progress')
-        await workspace.getByLabel('选择导入文件', {exact:true}).setInputFiles({ name:'设备检查.pdf', mimeType:'application/pdf', buffer:await readFile(join(process.env.WEKBGO_SMART_FIXTURES,'mix.pdf')) })
-        await action('确认导入')
-        await workspace.getByText('发送第 2、4 页的图片').waitFor({timeout:60000})
+        async function importSample(name) {
+          const samplePath = join(dir, name)
+          await copyFile(join(process.env.WEKBGO_SMART_FIXTURES, 'mix.pdf'), samplePath)
+          await workspace.getByLabel('选择导入文件', { exact: true }).setInputFiles(samplePath)
+          await action('确认导入')
+        }
+        await importSample('设备检查.pdf')
+        const approval = workspace.getByText('发送第 2、4 页的图片')
+        const failed = parsed.getByRole('status').filter({ hasText: '失败 1' })
+        await approval.or(failed).waitFor({ timeout: 60000 })
+        if (await failed.isVisible()) {
+          await parsed.locator('h3 button[aria-expanded=false]').click()
+          assert.fail(await parsed.innerText())
+        }
         await guide('approval',dialog)
         await action('允许并记住')
         await parsed.getByText(/待复核 1/).waitFor({timeout:60000})
+        await parsed.getByRole('button', {name:'导入结果'}).click()
+        await guide('result', parsed)
+        await action('查看复核')
+        await workspace.getByText('开始复核',{exact:true}).waitFor()
         await action('关闭结果')
+        await action('文档')
+        await menuPreview()
+        async function menuPreview() {
+          const row = workspace.locator('.kb-row').filter({hasText:'设备检查.pdf'}).first()
+          await row.locator('summary').click()
+          await row.getByText('预览页图',{exact:true}).click()
+          const scan = workspace.locator('.wk-scan')
+          await scan.locator('[data-page="2"] img').waitFor()
+          assert.equal(await scan.locator('img').count(),2)
+          await scan.evaluate(el => { el.scrollTop = el.children[1].offsetTop })
+          await scan.locator('[data-page="3"] img').waitFor()
+          await action('单页')
+          assert.equal(await scan.locator('figure').count(),1)
+          await action('下一页')
+          await scan.locator('[data-page="3"] img').waitFor()
+          await action('连续滚动')
+          await action('放大')
+          await workspace.getByText('125%', {exact:false}).first().waitFor()
+          await action('适应宽度')
+          const number = workspace.getByLabel('输入页码并回车')
+          await number.fill('1')
+          await number.press('Enter')
+          await scan.locator('[data-page="1"] img').waitFor()
+          await action('返回')
+        }
         await action('任务与索引')
         await workspace.getByText('开始复核',{exact:true}).waitFor()
         await guide('review-summary')
@@ -134,15 +188,77 @@ export async function webSmoke(server, dir) {
         await action('开始复核')
         const reviewing = workspace.locator('.wk-review')
         await reviewing.getByText(/第 4 页 · 复核项/).waitFor()
+        await reviewing.locator('.wk-scan img').first().waitFor()
+        assert.equal(await reviewing.getByLabel('跳至待复核页').count(), 0, '单个问题页应省去页码选择框')
+        assert.equal(await reviewing.getByRole('button', { name:'上一待复核页', exact:true }).count(), 0)
+        assert.equal(await reviewing.getByRole('button', { name:'下一待复核页', exact:true }).count(), 0)
+        const scanBox = await reviewing.locator('.wk-scan').boundingBox()
+        const scanImage = await reviewing.locator('.wk-scan img').boundingBox()
+        assert.ok(scanImage.height > 0 && scanBox.height < 620, '短复核页不应留下大段无用空白')
         await guide('review')
+        await page.setViewportSize({width:375,height:840})
+        await page.waitForFunction(() => { const el = document.querySelector('.wk-reader'); return el && el.scrollWidth <= el.clientWidth+1 }, null, {timeout:3000})
+        await page.setViewportSize({width:1280,height:880})
         await reviewing.getByRole('button',{name:'文字识别设置',exact:true}).click()
+        const restored = page.waitForResponse(r => isOp(r.request(), 'review'))
         await action('撤销页图授权')
         await action('保存')
         await dialog.getByText('已保存', {exact:true}).waitFor()
         await action('关闭')
+        await restored
         await reviewing.getByText(/第 4 页 · 复核项/).waitFor()
-        await action('返回')
-        console.log('浏览器页图授权、复核、能力检测、撤销并返回原页通过')
+        cancelTranscript = true
+        await reviewing.getByRole('button', {name:'VLM 全文转录',exact:true}).click()
+        const retryPage = reviewing.getByRole('button', {name:'VLM 转录此页',exact:true})
+        await reviewing.getByText(/第 4 页 · 复核项/).waitFor()
+        await retryPage.click({trial:true})
+        assert.equal(cancelTranscript, false, '应先确认全文转录范围')
+        await retryPage.click()
+        await reviewing.waitFor({state:'hidden'})
+        await action('任务与索引')
+        const job = workspace.locator('.kb-job')
+        await job.getByRole('status').filter({hasText:'已完成'}).waitFor({timeout:60000})
+        await job.getByText('处理详情与历史尝试',{exact:true}).click()
+        await job.getByText(/第 4 页 · VLM 纯文字转录 · 已索引/).waitFor()
+        await job.getByText(/可检索 4 页/).waitFor()
+        console.log('浏览器页图授权、复核、能力检测、全文转录取消和单页转录通过')
+        // 下一次视觉调用返回空正文，复现持久化失败任务阻断整个库的问题。
+        await action('文档')
+        await importSample('异常样本.pdf')
+        await action('仅允许本次')
+        await parsed.getByText(/失败 1/).first().waitFor({timeout:60000})
+        await action('关闭结果')
+        await action('知识库')
+        await action('打开 工程手册')
+        await workspace.getByText('共 3 条',{exact:true}).waitFor()
+        await workspace.getByText('设备手册',{exact:true}).waitFor()
+        assert.ok(!(await workspace.innerText()).includes('[object Object]'))
+        await guide('failure-list')
+        await action('任务与索引')
+        await job.getByRole('status').filter({hasText:/失败.*TRANSCRIPT_INVALID.*第 4 页，正文为空/}).waitFor()
+        assert.doesNotMatch(await job.innerText(), /^0$/m)
+        await guide('failure-job')
+        // 更改本库识别设置触发新实例，强制从磁盘读取最近一次失败记录。
+        const failedInstance = await current(second)
+        await action('知识库')
+        await action('知识库设置')
+        await action('文档解析')
+        await dialog.getByLabel('设置范围').selectOption(second)
+        await dialog.locator('[name=recognitionQuality]').selectOption('precise')
+        await action('保存')
+        await dialog.getByText('已保存', {exact:true}).waitFor()
+        await action('关闭')
+        const renewed = await current(second)
+        assert.ok(renewed && renewed !== failedInstance)
+        await action('打开 工程手册')
+        await workspace.getByText('共 3 条',{exact:true}).waitFor()
+        await action('任务与索引')
+        await job.getByRole('status').filter({hasText:/失败.*第 4 页，正文为空/}).waitFor()
+        await action('文档')
+        await workspace.getByRole('searchbox',{name:'检索知识库'}).fill('压力容器')
+        await action('检索')
+        await workspace.locator('.kb-row').filter({hasText:'设备检查.pdf'}).filter({hasText:'压力容器'}).first().waitFor()
+        console.log('失败任务后重开知识库、查看失败页码和检索原有资料通过')
         return
       }
       await action('新建笔记')
@@ -167,6 +283,15 @@ export async function webSmoke(server, dir) {
         if (!await details.evaluate(el => el.open)) await row.locator('summary').click()
         await row.getByRole('button', { name: label, exact: true }).click()
       }
+      const menus = workspace.locator('.wk-row-actions summary')
+      await menus.nth(0).click()
+      await menus.nth(1).click()
+      assert.equal(await workspace.locator('.wk-row-actions details[open]').count(),1)
+      await page.keyboard.press('Escape')
+      await workspace.locator('.wk-row-actions details[open]').waitFor({state:'hidden'})
+      await menus.first().click()
+      await workspace.getByText('共 2 条').click()
+      assert.equal(await workspace.locator('.wk-row-actions details[open]').count(),0)
       await menu('巡检摘要.md', '编辑笔记')
       const bodyField = dialog.getByLabel('Markdown 原文')
       assert.match(await bodyField.inputValue(), /巡检摘要/)
@@ -441,6 +566,7 @@ export async function webSmoke(server, dir) {
         assert.deepEqual(await selected(), ids)
         assert.equal(await current(second), instance)
         await capture('background')
+        await progress.getByText('后台解析').click()
         await guide('background', progress)
         parsing.resolve()
         await progress.getByText(/已完成 2/).waitFor({ timeout: 30000 })
@@ -454,6 +580,7 @@ export async function webSmoke(server, dir) {
         await workspace.locator('.wk-reader img').first().waitFor()
         await action('返回')
         await workspace.locator('.kb-row').getByText('维护流程.pdf', { exact: true }).click()
+        await action('识别文字')
         await workspace.locator('pre').filter({ hasText: '主泵轴承检修流程' }).waitFor()
         assert.equal(submissions, 1)
         await assert.rejects(readFile(join(dir, 'WeKnowledge/资料/后台继续.md')), { code: 'ENOENT' })
@@ -528,8 +655,8 @@ export async function webSmoke(server, dir) {
       await inSettings('关闭')
       console.log('跨库后台解析、选库保持、移除与永久删除、清空名录及设置页重新登记通过')
     } catch (err) {
-      await capture('failure')
-      console.error((await page.locator('body').innerText()).slice(0, 650))
+      await capture('failure').catch(() => {})
+      console.error((await page.locator('body').innerText({timeout:2000}).catch(() => '无法读取页面')).slice(0, 650))
       throw err
     }
     await click('插件')
@@ -610,7 +737,9 @@ export async function webSmoke(server, dir) {
       if (op === 'upload' && args.mode === 'finish') {
         const response = await route.fetch()
         saved.resolve(await response.json())
-        return // 刷新会中断这次请求
+        // 刷新开始后丢弃回执，确保解析不会在旧页面启动。
+        await page.waitForEvent('request', request => request.isNavigationRequest())
+        return route.abort('aborted')
       }
       await route.continue()
     }

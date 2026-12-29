@@ -38,7 +38,12 @@ window.__ModuleLoader__.load({
     const button = (label, onClick, disabled = false) => h('button', { type: 'button', onClick, disabled }, label)
     const panelId = 'wekbgo-harness'
     const rootExample = 'D:\\WeKnowledge\\项目资料 或 ~/WeKnowledge'
-    class ManagementError extends Error {}
+    class ManagementError extends Error {
+      constructor(error) {
+        const message = typeof error === 'string' ? error : error?.message
+        super(typeof message === 'string' && message.trim() ? message : '管理服务未连接')
+      }
+    }
     const tool = (name, label, onClick, disabled, pressed) => h('button', { type: 'button', className: 'wk-icon',
       'aria-label': label, title: label, onClick, disabled, 'aria-pressed': pressed }, icon(name, 16, pressed && name === 'Star'))
     const setting = (key, value) => ({ op: 'set', path: [key], value })
@@ -83,6 +88,7 @@ window.__ModuleLoader__.load({
 // @include libraries
 // @include imports
 // @include workspace
+// @include reader
 // @include review
 // @include manager
 // @include recognition

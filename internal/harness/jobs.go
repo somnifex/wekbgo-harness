@@ -216,11 +216,12 @@ func (c *Core) preflight(ctx context.Context, a args) (any, error) {
 	}
 	switch strings.ToLower(filepath.Ext(a.Path)) {
 	case ".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif":
-		doc, err := parser.Parse(ctx, a.Path, data, parser.Options{Mode: "local", NativeOnly: a.NativeOnly})
+		doc, err := parser.Parse(ctx, a.Path, data, parser.Options{Mode: "local", NativeOnly: a.NativeOnly, Transcript: a.Transcript})
 		if err != nil && !errors.Is(err, parser.ErrReview) {
 			return nil, err
 		}
 		c.previewNative = a.NativeOnly
+		c.previewTranscript = a.Transcript
 		c.previewDoc = doc
 		selected := []int{}
 		reasons := map[int]string{}

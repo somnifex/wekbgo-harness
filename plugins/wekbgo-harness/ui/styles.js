@@ -108,11 +108,18 @@
       .wk-library.wk-task{grid-template-columns:minmax(0,1fr) auto}.wk-task>div{min-width:0}
       .wk-library>svg,.wk-card strong>svg,.wk-import-head svg{color:var(--app-brand)}
       .wk-library small,.wk-progress .wk-tools small,.wk-import-list li span:first-child{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-      .wk-app .wk-dock{position:sticky;bottom:0;z-index:2;width:100%;max-height:36dvh;overflow:auto;border-radius:12px;box-shadow:0 12px 36px #132c241c}
-      .wk-app .wk-progress{padding:16px;background:var(--app-surface);border:1px solid var(--app-divider);border-radius:12px}
-      .wk-progress h3{font-size:15px}
-      .wk-progress .wk-tools small{max-width:130px}
-      .wk-progress .wk-bar{gap:6px}
+      .wk-dock{display:grid;gap:6px;margin-bottom:12px}
+      .wk-app .wk-progress{padding:5px 10px;border:1px solid var(--app-divider);border-radius:10px;background:var(--app-page)}
+      .wk-app .wk-progress .wk-bar{justify-content:flex-start;gap:8px;font-size:13px}
+      .wk-progress .wk-bar>small{max-width:14em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      .wk-progress [role=status]{margin-right:auto;color:var(--app-brand-ink)}
+      .wk-app .wk-progress h3 button{background:transparent;color:var(--app-brand);font-weight:600;border:0;padding-inline:4px}
+      .wk-app .wk-progress progress{width:86px;margin:0}
+      .wk-app .wk-import .wk-segments{flex-wrap:wrap;max-width:100%}
+      .wk-app .wk-menu.wk-above{top:auto;bottom:calc(100% + 4px)}
+      .wk-app .wk-row-actions .wk-menu{right:38px;max-height:min(50dvh,310px);overflow:auto}
+      .wk-row-actions>details>summary{display:grid;place-items:center;min-width:34px;min-height:34px;border-radius:6px}
+      .wk-row-actions>details[open]>summary{background:var(--app-selection)}
       .wk-app .wk-preview{width:min(600px,94%);padding:20px 24px}
       .wk-import-head{padding-block:16px 6px}
       .wk-import .wk-segments{margin-top:12px;width:fit-content}
@@ -131,7 +138,7 @@
       .wk-import .wk-recipient{font-size:13px;margin-bottom:6px}
       .wk-import>small{display:block;margin-bottom:10px}
       .wk-import progress{display:block;margin:10px 0}
-      @media(max-width:640px){.wk-app .wk-dock{right:16px;bottom:16px}.wk-app .wk-import .wk-segments button{padding-inline:5px}.wk-import-list li{gap:6px;padding-inline:0}}
+      @media(max-width:640px){.wk-app .wk-import .wk-segments button{padding-inline:5px}.wk-import-list li{gap:6px;padding-inline:0}}
       .wk-app progress{width:100%;height:6px;accent-color:var(--app-brand)}
       .wk-app .wk-reader pre{font:inherit;white-space:pre-wrap;line-height:1.85;max-width:75ch;margin:16px auto;overflow-wrap:anywhere}
       .wk-reader h3{margin:16px 0}
@@ -154,12 +161,6 @@
       .wk-standalone footer{grid-column:1/-1}
       @container (width<660px){.wk-content{padding:16px}.wk-standalone{display:block}.wk-standalone nav{display:flex;flex-wrap:wrap;margin-bottom:12px}.wk-standalone nav button{width:auto}.wk-app .wk-search{width:100%}}
       @container (width<460px){.wekbgo-settings fieldset label:not(.kb-row){grid-template-columns:minmax(0,1fr)}.wk-app .wk-segments button{padding:4px 6px}.wk-app input:not([type=checkbox]){font-size:16px}.wk-app dialog{padding:14px}.wk-app .wk-tools{gap:4px}}
-      .wk-panel:has(.wk-dock){display:flex;flex-direction:column;overflow:hidden}
-      .wk-panel:has(.wk-dock)>.wk-content{min-height:0;flex:1;overflow:auto;display:flex;flex-direction:column}
-      .wk-panel:has(.wk-dock)>.wk-content>div:first-child{min-height:0;overflow:auto;flex:1;padding-right:4px}
-      .wk-app .wk-dock{flex:none;margin-top:8px}
-      .wk-dock:has(dialog[open]){overflow:visible;max-height:none}
-      .wk-app:has(dialog[open]) .wk-dock .wk-progress{display:none}
       .wk-app :is(.wk-counts,.kb-actions){display:flex;gap:8px;align-items:center;flex-wrap:wrap}
       .wk-app .kb-actions>.kb-actions{margin:0}
       .wk-app .kb-manager button{min-height:34px}
@@ -169,11 +170,24 @@
       .wk-counts span{color:var(--app-subtle)}
       .wk-history>button{display:flex;justify-content:space-between;gap:8px;text-align:left}
       .wk-history small{flex:none}
-      .wk-app .wk-compare{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:16px;margin-top:12px}
-      .wk-compare aside,.wk-scan{min-width:0;overflow:auto;max-height:61dvh;padding:8px;background:var(--app-page);border-radius:8px}
-      .wk-scan img,.wk-bin img{max-width:100%;height:auto}
+      .wk-app .wk-review-summary{grid-template-columns:minmax(0,1fr) auto;align-items:center;padding:12px 16px;gap:6px 12px}
+      .wk-review-summary>.kb-actions{grid-column:2;grid-row:1/3;margin:0}
+      .wk-review-summary>:is(label,details,small){grid-column:1/-1}
+      .wk-review-summary summary,.kb-job summary,.wk-suspects summary{cursor:pointer;color:var(--app-brand);padding:6px 0}
+      .wk-app .wk-reader{min-width:0;container-type:inline-size}
+      .wk-reader header strong{flex:1 1 10em;min-width:0}.wk-app .wk-reader :is(.wk-bar,.kb-actions,aside,pre,.wk-turn label){min-width:0;max-width:100%;overflow-wrap:anywhere}.wk-app .wk-reader .wk-bar{flex-wrap:wrap}.wk-reader .wk-turn select{width:auto}
+      .wk-app .wk-compare{display:grid;grid-template-columns:minmax(0,1fr) clamp(260px,31%,400px);gap:16px;align-items:start}
+      .wk-compare aside,.wk-scan{min-width:0;overflow:auto;max-height:72dvh;padding:14px;background:var(--app-page);border-radius:10px;overscroll-behavior:contain}
+      .wk-scan{height:clamp(260px,72dvh,1100px);position:relative;padding:0 12px}.wk-scan-short{height:auto;max-height:none}
+      .wk-scan figure{display:grid;place-items:center;aspect-ratio: .76;margin:12px auto;background:white;color:#405953;box-shadow:0 1px 5px #102c2626}
+      .wk-scan img{display:block;width:100%;height:auto}
+      .wk-bin img{max-width:100%;height:auto}
       .wk-bin pre{white-space:pre-wrap;max-height:40vh;overflow:auto}
-      .wk-turn{position:sticky;top:0;background:var(--app-surface);padding-block:8px;z-index:1}
+      .wk-app .wk-turn{margin:8px 0;gap:6px}
+      .wk-app .wk-turn input[type=number]{width:5.5em;flex:none}
+      .wk-suspects{margin-top:12px}
+      .wk-suspects details{font-size:13px}
       .wk-bin input,.wk-app .kb-manager select{max-width:100%;min-width:0}
-      @container (width<660px){.wk-app .wk-compare{grid-template-columns:minmax(0,1fr)}.wk-app .kb-manager button{min-height:44px}.wk-scan{max-height:48dvh}.wk-review-summary{padding:12px}.wk-app .wk-dock{max-height:32dvh}}
+      @container (width<780px){.wk-app .wk-compare{grid-template-columns:minmax(0,1fr)}.wk-compare .wk-scan{height:54dvh}.wk-compare .wk-scan-short{height:auto;max-height:none}.wk-compare aside{max-height:none}.wk-compare aside .kb-actions{margin:6px 0}}
+      @container (width<660px){.wk-app .kb-manager button,.wk-row-actions>details>summary{min-height:44px}.wk-app .wk-review-summary{grid-template-columns:minmax(0,1fr);padding:12px}.wk-review-summary>.kb-actions{grid-area:auto}.wk-app .wk-row-actions{max-width:42%}.wk-app .wk-row-actions .wk-menu{right:0}.wk-app .wk-turn button{padding-inline:8px}.wk-app .wk-history>button{flex-wrap:wrap}}
     `

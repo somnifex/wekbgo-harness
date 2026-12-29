@@ -72,7 +72,7 @@ function createImportQueue({ request, signal, change }) {
   async function execute(retry, index) {
     controller = new AbortController()
     const currentSignal = AbortSignal.any([signal, controller.signal])
-    const items = rows.filter(row => (index === undefined || row.index === index) && (row.state === 'waiting' ||
+    const items = rows.filter(row => (index === undefined || row.index === index) && row.error?.retryable !== false && (row.state === 'waiting' ||
       retry && (row.saved || row.file) && ['retained','failed','cancelled','review','interrupted'].includes(row.state)))
     if (!items.length) return
     attempt = crypto.randomUUID()

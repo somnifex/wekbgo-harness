@@ -87,11 +87,13 @@ func pageSummary(art parser.Artifact, rev string, indexed int) result {
 			}
 		}
 		if pg.Source != "" {
-			sources[pg.Number] = map[string]string{"native": "文字层", "mixed": "图文混排", "table": "表格", "scan": "扫描页", "vision": "AI 识别"}[pg.Source]
+			sources[pg.Number] = map[string]string{"native": "文字层", "mixed": "图文混排", "table": "表格", "scan": "扫描页", "vision": "AI 识别", "transcript": "VLM 纯文字转录"}[pg.Source]
 		}
 		switch {
 		case pg.Issue != "":
 			issues[pg.Number] = pg.Issue
+		case len(pg.Suspects) > 0:
+			issues[pg.Number] = "本地表格检测存在疑点，请核对原页"
 		case pg.Blank:
 			issues[pg.Number] = "空白页，未建立索引"
 		case strings.TrimSpace(pg.Text) == "":

@@ -40,7 +40,7 @@ type args struct {
 	Path, Content, Title, ExpectedHash, Version, Mode, Question, Answer string
 	Query, Folder, Tag, Heading, Revision, Sort                         string
 	Probe, Scope                                                        string
-	NativeOnly                                                          bool
+	NativeOnly, Transcript                                              bool
 	Layouts                                                             []parser.Layout
 	LayoutCalls                                                         int
 	Details                                                             bool

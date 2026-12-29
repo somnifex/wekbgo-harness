@@ -79,7 +79,11 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
     return { updates }
   }
   const pendingRoots = new Map()
-  const status = async () => ({ ...await jobs.status(), instance, root: config.root, parser:config.parser })
+  async function status() {
+    // 顶层 error 仅表示请求失败。保留磁盘和任务详情里的原始 error 字段。
+    const { error: jobError, ...job } = await jobs.status() ?? {}
+    return { ...job, jobError, instance, root: config.root, parser: config.parser }
+  }
   const reply = data => Response.json(data, { headers: { 'Cache-Control': 'no-store' } })
   return {
     path: '/api/wekbgo-harness', methods: ['POST'], requestBody: 'buffered',
@@ -407,13 +411,13 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
           const pages = Array.isArray(review) ? job.path === args.path && review : review?.[args.path]
           if (!job || args.id !== job.id || !Array.isArray(pages) || !pages.includes(args.page)) return reply({ error: '请重新读取任务' })
           const worker = await getWorker()
-          const frame = await worker.request('kb_render', { path: args.path, revision: job.revision, page: args.page, mode: 'original' }, request.signal)
+          const frame = await worker.request('kb_render', { path: args.path, revision: job.report.revisions?.[args.path] || job.revision || args.revision, page: args.page, mode: 'original' }, request.signal)
           if (!frame.image) return reply({ error: '无法显示原页' })
           const header = Buffer.from(frame.image.slice(0, 32), 'base64')
           const ratio = header.length >= 24 ? header.readUInt32BE(16) / header.readUInt32BE(20) : 1
           return reply({ data: { path: args.path, page: args.page, image: frame.image, suspects: frame.suspects, ratio,
             revision: frame.revision || job.revision, pages: frame.pages || job.report.pages, reviewPages: pages,
-            text: frame.text, issue: job.report.issues?.[args.page], localPDF: /[.]pdf$/i.test(args.path) && (planned || ['auto','local'].includes(config.parser) && job.report.engine === 'local') } })
+            text: frame.text, source: frame.source, issue: frame.issue || job.report.issues?.[args.page], localPDF: job.path === args.path && /[.]pdf$/i.test(args.path) && (planned || ['auto','local'].includes(config.parser) && job.report.engine === 'local') } })
         }
         if (op === 'cancel') {
           jobs.cancel(args.id)
@@ -525,16 +529,20 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
           pendingMove = { token, moves, expires: Date.now() + 60000 }
           return reply({ token, targets: moves.map(m => m.from + ' → ' + m.to) })
         }
+        const transcript = op === 'retryPDF' && args.transcript === true
+        const parseConfig = transcript ? { ...config, parser:'vlm', recognitionScope:'all', parseAll:true, splitDelivery:true, offlineOcr:'off' } : config
         if (op === 'retryPDF') {
           if (typeof args.path !== 'string' || typeof args.id !== 'string') return reply({error:'任务无效'})
           const job = await jobs.status(args.id)
-          if (!job?.revision || job.path !== args.path || !/[.]pdf$/i.test(job.path) || !planned && (!['local','auto'].includes(config.parser) || job.report?.engine !== 'local')) return reply({ error: '请重新打开本地 PDF 任务' })
-          if (args.page && !job.report.review?.includes(args.page)) return reply({ error: '页码已失效' })
-          args.revision = job.revision
+          const revision = job?.path === args.path ? job.revision : job?.report?.revisions?.[args.path]
+          const pages = job?.path === args.path ? job.report?.review : job?.report?.review?.[args.path]
+          if (!revision || !/[.]pdf$/i.test(args.path) || (!transcript && (job.path !== args.path || !planned && (!['local','auto'].includes(config.parser) || job.report?.engine !== 'local')))) return reply({ error: '请重新打开 PDF 任务' })
+          if (args.page !== undefined && (!Array.isArray(pages) || !pages.includes(args.page))) return reply({ error: '页码已失效' })
+          args.revision = revision
           delete args.id
           op = 'kb_import'
           check(op, { path: args.path, revision: args.revision }, true)
-          if (Object.keys(args).some(k => !['page','revision','path'].includes(k))) return reply({ error: '重试参数无效' })
+          if (Object.keys(args).some(k => !['page','revision','path'].includes(k) && !(transcript && k === 'transcript'))) return reply({ error: '重试参数无效' })
           if (args.page !== undefined && (!Number.isSafeInteger(args.page) || args.page < 1)) return reply({ error: '页码无效' })
           if (!args.page) args.refresh = true
         } else if (!['kb_search','kb_read','kb_inspect','kb_save','kb_update','kb_reindex','kb_import'].includes(op)) return reply({ error: '操作无效' })
@@ -550,11 +558,12 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
           const active = jobs.snapshot()
           return !consent && op === 'kb_reindex' && active.method === op && active.mode === args.mode ? reply(await status()) : reply({ error: '已有任务进行中' })
         }
-        const channels = routeNames(config, op, args)
+        const channels = routeNames(parseConfig, op, args)
         const targets = note ? [(op === 'kb_save' ? '新建笔记 · ' : '替换笔记 · ') + args.path] : []
         let info, selected
         if (op === 'kb_import') {
-          if (!planned && usesVision(config, args.path)) return reply({ error: '原件已保留，请在会话中使用视觉模型导入' })
+          if (!transcript && !planned && usesVision(config, args.path)) return reply({ error: '原件已保留，请在会话中使用视觉模型导入' })
+          if (transcript) targets.push('VLM 全文转录 · 按阅读顺序提取文字和字段值，不重建表格。成功后更新所选页的索引，原件保持不变。')
           targets.unshift((args.page ? '仅重新识别第 ' + args.page + ' 页' : args.refresh ? '重新解析全部页面' : '继续处理未完成或待复核页') + ' · ' + args.path + ' · 使用库内原件，无需重传')
         }
         if (op === 'kb_reindex') targets.unshift(args.mode === 'rollback' ? '回退索引' : '重建索引')
@@ -564,11 +573,11 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
             const token = randomUUID()
             if (tracked) {
               const worker = await getWorker()
-              const preview = await estimate(config, op, args, (method, params) => worker.request(method, params, request.signal))
+              const preview = await estimate(parseConfig, op, args, (method, params) => worker.request(method, params, request.signal))
               info = preview.info
               targets.push(...preview.lines)
-              if (planned && op === 'kb_import' && usesVision(config, args.path)) {
-                selected = await createParsePlan(host, config, args, info, (op,a) => worker.request(op,a,request.signal), request.signal)
+              if ((planned || transcript) && op === 'kb_import' && usesVision(parseConfig, args.path)) {
+                selected = await createParsePlan(host, parseConfig, args, info, (op,a) => worker.request(op,a,request.signal), request.signal)
                 targets.push(...(selected.summary || [selected.reason]))
               }
             }
@@ -597,8 +606,8 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
         const worker = await getWorker()
         return reply({ data: await worker.request(op, args, request.signal) })
       } catch (err) {
-        if (err instanceof ProgramError) return reply({ error: err.message })
-        if (/^(请选择支持图片的模型(?:，指定模型不可用)?|无法确认识别范围|当前页不需要识别|文档版本已变化)$/.test(err.message)) return reply({ error:err.message })
+        if (err.code === 'PDF_PASSWORD' || err instanceof ProgramError) return reply({ error: err.message })
+        if (/^(请选择支持图片的模型(?:，指定模型不可用)?|全文转录[^\n]{1,85}|无法确认识别范围|当前页不需要识别|文档版本已变化)$/.test(err.message)) return reply({ error:err.message })
         if (err.message.startsWith('索引空间不足') || err.message.startsWith('响应过大')) return reply({ error: err.message })
         if (err.message === '版本冲突，请重新读取') return reply({ error: '文件已存在或版本冲突' })
         if (op === 'render') return reply({ error: '页图不可用，请检查本地解析组件或打开原件' })

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { estimate, usesVision } from './jobs.js'
+import { estimate, usesVision, failureInfo } from './jobs.js'
 import { createParsePlan, isRecognition } from './parsePlan.js'
 import { check } from './tools.js'
 
@@ -18,14 +18,14 @@ export function createImportQueue(config, getWorker, jobs, recordWorker = getWor
     if (!batch) return { entries: [], running: false }
     const job = jobs.snapshot()
     return { id: batch.id, root: config.root, attempt: batch.attempt, approved: batch.approved, started: batch.started, running: batch.running, warning: batch.warning, recognition: batch.prompt,
-      entries: batch.entries.map(({ index, path, size, state, reason, saved, jobId }) => ({
-        index, path, size, state, reason, saved, jobId,
+      entries: batch.entries.map(({ index, path, size, state, reason, error, saved, jobId }) => ({
+        index, path, size, state, reason, error, saved, jobId,
         ...(state === 'running' && jobId && jobId === job?.id && { stage: job.stage, done: job.done, total: job.total }),
       })) }
   }
   async function savePage(batch, offset) {
-    const entries = batch.entries.slice(offset, offset + pageSize).map(({ path, size, state, reason, saved, jobId }) => ({
-      path, size, state, reason, revision: saved?.revision, original: saved?.path, jobId,
+    const entries = batch.entries.slice(offset, offset + pageSize).map(({ path, size, state, reason, error, saved, jobId }) => ({
+      path, size, state, reason, error, revision: saved?.revision, original: saved?.path, jobId,
     }))
     await record('put', batch.id + ':' + offset, { entries })
   }
@@ -48,7 +48,7 @@ export function createImportQueue(config, getWorker, jobs, recordWorker = getWor
     for (let i = 0; i < meta.count; i += pageSize) {
       const page = await record('get', meta.id + ':' + i)
       if (page?.entries?.length !== Math.min(pageSize, meta.count - i)) return
-      for (const { path, size, state, reason, revision, original, jobId } of page.entries) {
+      for (const { path, size, state, reason, error, revision, original, jobId } of page.entries) {
         if (typeof path !== 'string') return
         if (revision && (!/^[0-9a-f]{64}$/.test(revision) || original && original !== path && original !== '资料/' + path)) return
         const saved = revision && { path: original || '资料/' + path, revision }
@@ -58,11 +58,11 @@ export function createImportQueue(config, getWorker, jobs, recordWorker = getWor
         if (state === 'running' && saved && jobId) {
           const job = await jobs.status(jobId)
           if (job?.path === saved.path && job.revision === saved.revision && outcomes[job.state]) {
-            entries.push({ index: entries.length, path, size, saved, jobId, reason: job.reason, state: outcomes[job.state] })
+            entries.push({ index: entries.length, path, size, saved, jobId, reason: job.reason, error: job.error, state: outcomes[job.state] })
             continue
           }
         }
-        entries.push({ index: entries.length, path, size, reason, saved, jobId,
+        entries.push({ index: entries.length, path, size, reason, error, saved, jobId,
           state: ['running', 'queued', 'waiting'].includes(state) ? 'interrupted' : state })
       }
     }
@@ -110,6 +110,7 @@ export function createImportQueue(config, getWorker, jobs, recordWorker = getWor
     const result = await jobs.status(item.jobId)
     item.state = outcomes[result?.state] || 'failed'
     if (result?.warning) batch.warning = result.warning
+    item.error = result?.error
     item.reason = result ? result.reason || [Number.isInteger(result.report?.indexedPages) && result.report.indexedPages + ' 页可搜索', result.report?.review?.length && result.report.review.length + ' 页待复核'].filter(Boolean).join(' · ') : '任务状态不可用'
   }
   async function run(batch) {
@@ -117,9 +118,13 @@ export function createImportQueue(config, getWorker, jobs, recordWorker = getWor
       for (const item of batch.entries) {
         if (batch.stopped) break
         if (item.state !== 'queued') continue
-        item.state = 'running'; item.reason = ''; item.jobId = undefined
+        item.state = 'running'; item.error = undefined; item.reason = ''; item.jobId = undefined
         try { await execute(batch, item) }
-        catch (err) { item.state = batch.interrupted ? 'interrupted' : batch.stopped ? 'cancelled' : 'failed'; item.reason = batch.stopped ? '' : /^(已保留原件|请选择支持图片|无法确认识别范围|请先保存知识库)/.test(err.message) ? err.message : '请检查原件与解析设置' }
+        catch (err) {
+          item.state = batch.interrupted ? 'interrupted' : batch.stopped ? 'cancelled' : 'failed'
+          item.error = batch.stopped ? undefined : failureInfo(err, item.jobId ? '任务记录' : '预检')
+          item.reason = item.error?.message || ''
+        }
         await savePage(batch, item.index - item.index % pageSize).catch(() => { batch.warning = '任务状态未保存' })
       }
       if (batch.stopped) {

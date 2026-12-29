@@ -26,20 +26,20 @@
         queue.refresh().catch(() => {})
         return queue
       }
-      function panels(rows) {
+      function panels(rows, inspect) {
         const live = Array.from(entries.current.values()).filter(item => rows.some(row => row.root === item.root) && item.state.phase !== 'idle')
-        return live.length > 0 && h('aside', { className: 'wk-dock' }, live.map(item => h(ImportPanel, { key: item.instance, item })))
+        return live.length > 0 && h('aside', { className: 'wk-dock' }, live.map(item => h(ImportPanel, { key: item.instance, item, inspect })))
       }
       return { connect, panels, phase: root => entries.current.get(root)?.state.phase }
     }
     const importLabels = { waiting: '等待导入', uploading: '上传中', queued: '等待解析', running: '解析中', done: '已完成',
       review: '待复核', existing: '已存在', skipped: '已跳过', retained: '已保留原件', failed: '失败', interrupted: '已中断', cancelled: '已取消' }
-    function ImportPanel({ item }) {
+    function ImportPanel({ item, inspect }) {
       const { queue, state, name } = item
       const { phase, rows } = state
       const [page, turn] = useState(0)
       const [filter, choose] = useState('全部')
-      const [folded, fold] = useState(false)
+      const [folded, fold] = useState(true)
       const [error, warn] = useState('')
       useEffect(() => {
         if (!['parsing','pending','done'].includes(phase)) return
@@ -52,7 +52,7 @@
         refresh()
         return () => { stopped = true; clearTimeout(timer) }
       }, [phase, queue])
-      useEffect(() => { if (phase === 'ready' || phase === 'uploading') { choose('全部'); turn(0); fold(false) } }, [phase])
+      useEffect(() => { if (phase === 'ready' || phase === 'uploading') { choose('全部'); turn(0); fold(true) } }, [phase])
       if (phase === 'preparing') return h('div', { className: 'wk-import', role: 'status' }, '正在检查文件')
       if (state.recognition) {
         const { path, summary, canRemember } = state.recognition
@@ -68,10 +68,14 @@
       const counts = Object.fromEntries(Object.keys(importLabels).map(key => [key, 0]))
       for (const row of rows) counts[row.state]++
       const summary = '共 ' + rows.length + ' 项 · ' + Object.entries(importLabels).filter(([key]) => counts[key]).map(([key, label]) => label + ' ' + counts[key]).join(' · ')
-      const retryable = row => (row.saved || row.canUpload) && (['retained','failed','interrupted','cancelled','review'].includes(row.state) || row.saved && row.state === 'waiting')
+      const retryable = row => row.error?.retryable !== false && (row.saved || row.canUpload) && (['retained','failed','interrupted','cancelled','review'].includes(row.state) || row.saved && row.state === 'waiting')
       const active = row => !done && ['waiting','queued','running','uploading'].includes(row.state)
       const groups = { 全部: rows, [ready ? '待导入' : '进行中']: rows.filter(active),
         [ready ? '已跳过' : '需处理']: rows.filter(row => !active(row) && row.state !== 'done') }
+      if (!ready) {
+        if (counts.failed) groups['失败'] = rows.filter(row => row.state === 'failed')
+        if (counts.review) groups['待复核'] = rows.filter(row => row.state === 'review')
+      }
       if (ready) {
         for (const row of groups['已跳过']) {
           const reason = row.reason || ''
@@ -91,8 +95,8 @@
           type: 'button', key: label, 'aria-pressed': label === filter, onClick: () => { choose(label); turn(0) } }, label, h('small', null, items.length)))),
         h('ul', { key: 'list', className: 'wk-import-list' }, list.slice(current * 50, current * 50 + 50).map((row, i) => h('li', { key: row.index ?? row.path + i },
           icon('FileText', 17), h('div', null, h('span', { title: row.path }, row.path),
-            h('small', null, [size(row.size), row.reason, row.total && row.done + ' / ' + row.total].filter(Boolean).join(' · '))),
-          h('span', { className: 'wk-status ' + row.state }, row.state === 'uploading' ? Math.round(row.loaded / row.size * 100) + '%' : row.stage || (row.saved && row.state === 'waiting' ? '已上传' : importLabels[row.state])),
+            h('small', null, [size(row.size), row.error?.stage, row.error?.code, row.reason, row.total && row.done + ' / ' + row.total].filter(Boolean).join(' · '))),
+          inspect && row.jobId && ['failed','review'].includes(row.state) ? button(row.state === 'review' ? '查看复核' : '查看任务', () => { fold(true); inspect(item.root, row.jobId) }) : h('span', { className: 'wk-status ' + row.state }, row.state === 'uploading' ? Math.round(row.loaded / row.size * 100) + '%' : row.stage || (row.saved && row.state === 'waiting' ? '已上传' : importLabels[row.state])),
           done && retryable(row) && tool('RefreshCw', '重试 ' + row.path, () => queue.retry(row.index))))),
         pages > 1 && h('div', { key: 'pages', className: 'wk-bar wk-pages' }, button('上一页', () => turn(current - 1), current === 0),
           h('small', null, (current + 1) + ' / ' + pages), button('下一页', () => turn(current + 1), current + 1 >= pages)),
@@ -105,12 +109,14 @@
       const complete = rows.length - groups['进行中'].length
       const uploaded = rows.length - counts.waiting - counts.uploading
       return h('section', { className: 'wk-import wk-progress', 'aria-label': '批量导入' },
-        h('div', { className: 'wk-bar' }, h('h3', null, icon('Upload', 18), done ? '导入结果' : phase === 'pending' ? '等待上传结束' : uploading ? '正在上传' : '后台解析'),
-          h('div', { className: 'wk-tools' }, h('small', null, name), tool(folded ? 'ChevronRight' : 'ChevronDown', folded ? '展开进度' : '折叠进度', () => fold(!folded)))),
-        h('progress', { 'aria-label': '导入进度', value: uploading ? uploaded : complete, max: rows.length }),
-        h('div', { role: 'status', 'aria-atomic': true, className: 'wk-muted' }, summary),
+        h('div', { className: 'wk-bar' },
+          h('h3', null, h('button', { type:'button', 'aria-expanded': !folded, onClick: () => fold(!folded) },
+            icon(folded ? 'ChevronRight' : 'ChevronDown'), done ? '导入结果' : phase === 'pending' ? '等待上传结束' : uploading ? '正在上传' : '后台解析')),
+          h('small', { title:name }, name),
+          !done && h('progress', { 'aria-label': '导入进度', value: uploading ? uploaded : complete, max: rows.length }),
+          h('span', { role: 'status', 'aria-atomic': true }, summary),
+          done && rows.some(retryable) && button('重试未成功项', () => queue.start(true)),
+          phase === 'pending' ? button('结束上传并处理已保存项', () => queue.finishUpload().catch(err => warn(err.message))) : done ? button('关闭结果', queue.dismiss) : button('取消剩余导入', () => queue.cancel())),
         (error || state.warning) && h('output', { role: 'alert' }, error || state.warning),
-        !folded && content,
-        !folded && h('footer', null, done && rows.some(retryable) && button('重试未成功项', () => queue.start(true)),
-          phase === 'pending' ? button('结束上传并处理已保存项', () => queue.finishUpload().catch(err => warn(err.message))) : done ? button('关闭结果', queue.dismiss) : button('取消剩余导入', () => queue.cancel())))
+        !folded && content)
     }
