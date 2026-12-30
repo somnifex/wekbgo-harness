@@ -4,9 +4,27 @@
 
 ## 交付范围
 
+[WeKBGo-Harness 0.10.3 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.3) 面向 Windows x64，发布日期为 2026-12-30。完整桌面宿主验收使用 DeepSeek Harness 0.4.0-rc.1，另以 0.4.0-rc.2 的工具和审批模块验证模拟会话。
+
 [WeKBGo-Harness 0.10.2 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.2) 面向 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。发布日期为 2026-12-30。
 
 [WeKBGo-Harness 0.10.1 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.1) 面向 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。发布日期为 2026-12-30。
+
+## 0.10.3 发行验证记录
+
+| 文件名 | 字节数 | sha256 |
+| --- | ---: | --- |
+| wekbgo-harness-0.10.3.tgz | 51612336 | 5dd9c4c205591bc40d5f0624e927c5531c48d7cc6aaea2623c673a0aa7916c0a |
+| wekbgo-harness-user-guide-0.10.3.html | 2970925 | 198d7085f7e50839a0b87fea3b0b44aa64e7649c5b4b776791d7da71e34d0b68 |
+| wekbgo-harness-user-guide-0.10.3.pdf | 2424130 | 3ca1ead8b7ad98c7e928a4bed9ea0bfa5657f13197c901dc904a3c6f7b3b2395 |
+
+2026-12-30 使用合成资料和独立测试目录。原生程序 SHA-256 为 `806801b6e641dc8cf10028e891896409c558f82f45976a8cb588a3f2f1f8228d`。包内 315 个文件，已核对程序摘要、asInvoker 清单、模型、许可和技能。未访问个人知识库或调用在线模型。日志保存在本机 `build/verification-0.10.3/`。
+
+- **图库**　修复前用 351 条仅有坐标或图注的合成记录复现两个入口的 split 异常。安装归档包后，在两页合成 PDF 的旧格式缓存上切换、对照和定位原页，读取前后缓存逐字节一致。模拟旧接口时可切换至第 351 张，无裁图读取请求。故意注入异常图注后可返回并重开图库。待处理入口、人工校正、图内读数召回、扫描图与对话引用均通过。
+- **审批**　隔离宿主以真实会话策略事件切换 never 和 ask。配置向量化与重排后，禁止审批时默认和显式混合检索均返回本地命中与原因，主动指定 keyword 不附加降级提示。写入、导入和重建仍被阻止。恢复询问后逐渠道审批，拒绝第二项即停止。
+- **rc.2 兼容性**　另用 npm 同版 `dsh-tools` 和 `dsh-user-approval` 模块、模拟会话和归档包原生程序验证双库筛选、撤权、纯本地混合检索及审批降级。本机 HTTP 计数服务收到的向量化和重排请求为 0。未在完整 rc.2 桌面版或用户原库上测试。
+- **回归**　Node 24.22.3 的 102 项测试、插件相关 Go 短测和 vet 通过。归档升级自 0.10.2，独立还原旧版备份、真实 Web 会话隔离和浏览器专项通过。首次同时运行多个宿主时，图片补充后的重建返回通用错误，另一项并发识别测试的第 2、4 页请求顺序与断言相反。按[发布指南](release.md#归档复验)依次执行，同一归档包两项均通过。保留首次及复测日志 `archive-smart.log`、`archive-web.log`、`serial-smart.log` 和 `serial-web.log`。
+- **手册**　重拍安装、启用、插件详情、基本信息和仅有位置的图库截图。离线 HTML 在 375 和 1280 像素宽度下无横向溢出，26 节目录和 45 张内嵌图片均通过检查。A4 PDF 共 28 页，已逐页检查渲染、分页和页脚。
 
 ## 0.10.2 发行验证记录
 

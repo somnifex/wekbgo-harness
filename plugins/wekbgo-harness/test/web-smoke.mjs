@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { basename, join } from 'node:path'
@@ -173,6 +174,53 @@ export async function webSmoke(server, dir, tarball) {
       await workspace.getByText('设备手册', { exact: true }).waitFor()
       if (process.argv.includes('--browser-only')) {
         const parsed = workspace.locator('.wk-dock .wk-progress')
+        if (process.argv.includes('--detected')) {
+          const gallery = workspace.locator('.wk-gallery')
+          const choose = gallery.getByLabel('选择插图')
+          let images = 0
+          page.on('request',request=>{ if (isOp(request,'figureImage')) images++ })
+          await workspace.getByLabel('选择导入文件',{exact:true}).setInputFiles(join(process.env.WEKBGO_SMART_FIXTURES,'detected.pdf'))
+          await action('确认导入')
+          await parsed.getByText(/已完成 1/).first().waitFor({timeout:60000})
+          await action('关闭结果')
+          const cache = join(second,'.wekbgo/parsed',createHash('sha256').update('资料/detected.pdf').digest('hex')+'.json')
+          const sample = JSON.parse(await readFile(cache,'utf8'))
+          for (const sheet of sample.pages) sheet.figures = [{box:[0.1,0.1875,0.9,0.5875],caption:'压力曲线'}]
+          const legacy = JSON.stringify(sample)
+          await writeFile(cache,legacy)
+          await menu('detected.pdf','查看图片')
+          await gallery.getByText('尚未生成裁图').waitFor()
+          assert.equal(await choose.locator('option').count(),2)
+          await action('下一张')
+          assert.match(await choose.inputValue(),/detected-p2-/)
+          await action('对照原页')
+          await gallery.getByAltText('第 2 页原图').evaluate(image=>image.decode())
+          await guide('detected',gallery)
+          await action('定位原页')
+          await workspace.locator('.wk-scan [data-page="2"] img').evaluate(image=>image.decode())
+          await action('返回')
+          assert.match(await choose.inputValue(),/detected-p2-/)
+          await action('返回')
+          assert.equal(await readFile(cache,'utf8'),legacy)
+          let figures = Array.from({length:351},()=>({box:[0.1151,0.0444,0.2412,0.1436]}))
+          await page.route(api,route=>isOp(route.request(),'figures') ? route.fulfill({json:{data:{path:'detected.pdf',figures}}}) : route.continue())
+          await menu('detected.pdf','查看图片')
+          await choose.selectOption({index:350})
+          await gallery.getByText('351 / 351').waitFor()
+          assert.equal(await gallery.getByRole('button',{name:'定位原页'}).count(),0)
+          for (const name of ['补写描述','重新理解']) assert.ok(await gallery.getByRole('button',{name}).isDisabled())
+          assert.equal(images,0)
+          await action('返回')
+          figures = [{caption:{invalid:true}}]
+          await menu('detected.pdf','查看图片')
+          await workspace.getByText(/无法显示图片列表/).waitFor()
+          await action('返回')
+          await page.unroute(api)
+          await menu('detected.pdf','查看图片')
+          await gallery.getByText('尚未生成裁图').waitFor()
+          console.log('仅坐标记录、原页定位、351 条旧记录切换和异常后重新打开通过')
+          return
+        }
         if (process.argv.includes('--figures')) {
           await action('知识库设置')
           await action('文档解析')
@@ -217,6 +265,13 @@ export async function webSmoke(server, dir, tarball) {
             await action('查看原页')
             await workspace.locator('.wk-scan img').first().evaluate(img=>img.decode())
             await action('返回')
+            const figures = [{box:[0,0,1,1]},{caption:'图 2',box:[0.1,0.1,0.5,0.6]}]
+            await page.route(api,route=>isOp(route.request(),'figures') ? route.fulfill({json:{data:{path:'figure-scan.pdf',figures}}}) : route.continue())
+            await action('查看待处理图片')
+            await action('下一张')
+            await workspace.locator('.wk-gallery').getByText('图 2',{exact:true}).waitFor()
+            await action('返回')
+            await page.unroute(api)
             await action('查看待处理图片')
             await workspace.locator('.wk-gallery img').first().evaluate(img=>img.decode())
             console.log('图片定位诊断、原页与待处理图库通过')

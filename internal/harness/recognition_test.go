@@ -3,6 +3,7 @@ package harness
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -68,6 +69,54 @@ func TestRecognitionRetryAndRollback(t *testing.T) {
 	}
 	if _, err = c.ingest(ctx, a); !errors.Is(err, vault.ErrConflict) {
 		t.Fatalf("原件已变更 %v", err)
+	}
+}
+
+func TestGalleryKeepsDetectedFiguresReadOnly(t *testing.T) {
+	core := newCore(t)
+	source := []byte("sample PDF")
+	name := "gallery.pdf"
+	if err := core.store.WriteFile(name, source, 0600); err != nil {
+		t.Fatal(err)
+	}
+	asset, err := core.store.PutMedia([]byte("image"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := parser.Artifact{Hash: vault.Hash(source), Version: 1, Pages: []parser.Page{
+		{Number: 1, Figures: []parser.Figure{{Box: []float64{0.1151, 0.0444, 0.2412, 0.1436}}, {Caption: "示例"}}},
+		{Number: 2, Figures: []parser.Figure{{ID: "p2-f1", Asset: asset, Page: 2, Status: "ready"}, {ID: "p2-f2", Status: "failed", Issue: "图片提取失败"}}},
+	}}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = core.store.PutCache(name, raw); err != nil {
+		t.Fatal(err)
+	}
+	request := args{Path: name, Revision: doc.Hash, Mode: "list"}
+	data, err := core.figures(t.Context(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := data.(result)["figures"].([]parser.Figure)
+	if len(rows) != 4 || rows[0].ID == "" || rows[0].ID == rows[1].ID || rows[0].Page != 1 || rows[0].Status != "detected" || rows[0].Asset != "" || rows[1].Caption != "示例" || rows[2].ID != "p2-f1" || rows[3].Status != "failed" {
+		t.Fatalf("图库记录不符 %+v", rows)
+	}
+	request.Mode = "image"
+	for _, id := range []string{"", rows[0].ID, rows[1].ID} {
+		request.Figure = id
+		if _, err := core.figures(t.Context(), request); err == nil {
+			t.Fatal("只读记录不能读取裁图", id)
+		}
+	}
+	request.Figure = rows[2].ID
+	image, err := core.figures(t.Context(), request)
+	if err != nil || string(image.(result)["image"].([]byte)) != "image" {
+		t.Fatal("已有裁图读取失败", err)
+	}
+	if after, err := core.store.Cache(name); err != nil || !bytes.Equal(raw, after) {
+		t.Fatal("读取图库改写了缓存", err)
 	}
 }
 

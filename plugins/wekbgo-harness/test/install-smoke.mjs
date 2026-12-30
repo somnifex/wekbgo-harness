@@ -223,6 +223,36 @@ async function boot(mode) {
     }))
     const path = '收件箱/设备检查.md'
     const payload = { path, content: '检验压力保护设备' }
+    if (mode === 'approval') {
+      const query = { query:'压力保护', folder:'收件箱', limit:1 }
+      const prompts = []
+      ctx.on('approval/request', async req => {
+        prompts.push(req.reason)
+        return prompts.length === 1 ? 'allowed-once' : 'rejected'
+      })
+      agent.session.append('turn/start', { turn: 1 })
+      try {
+        agent.session.append('approval/policy', { policy:'never' })
+        for (const mode of [undefined, 'hybrid', 'keyword']) {
+          const result = await run('kb_search', mode ? {...query,mode} : query)
+          assert.equal(result.mode,'keyword')
+          assert.equal(result.results[0].path,path)
+          assert.equal(result.warning.includes('never'),mode !== 'keyword')
+        }
+        await assert.rejects(run('kb_save',payload),/never/)
+        await assert.rejects(run('kb_reindex',{}),/never/)
+        await assert.rejects(run('kb_import',{path}),/never/)
+        assert.equal(prompts.length,0)
+        agent.session.append('approval/policy', { policy:'ask' })
+        await assert.rejects(run('kb_search',query),/拒绝/)
+        assert.equal(prompts.length,2)
+        assert.match(prompts[0],/向量化查询/)
+        assert.match(prompts[1],/重排检索片段/)
+      } finally {
+        agent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+      }
+      return
+    }
     if (mode === 'restart') {
       for (const [method, jobId] of Object.entries(JSON.parse(readFileSync('jobs.json', 'utf8')))) {
         const job = await run('kb_inspect', { jobId })
@@ -316,6 +346,12 @@ try {
       writeFileSync(patch, upgraded)
       console.log('旧版独立恢复备份后，原件、任务和检索通过')
     }
+    const localConfig = readFileSync(patch, 'utf8')
+    const external = { root:join(dir,'vault'), embeddingProvider:'openai', embeddingUrl:'http://127.0.0.1:1/v1',
+      embeddingModel:'sample-embed', rerank:true, rerankUrl:'http://127.0.0.1:1/rank', rerankModel:'sample-rank' }
+    writeFileSync(patch, base + '- id: wekbgo-harness\n  config: ' + JSON.stringify(external) + '\n')
+    try { launch('approval') } finally { writeFileSync(patch, localConfig) }
+    console.log('禁止审批时只查本地索引并拒绝写入，恢复询问后逐个渠道审批通过')
     launch('rollback')
     launch('restart')
     writeFileSync(patch, base + '- id: wekbgo-harness\n  disabled: true\n')

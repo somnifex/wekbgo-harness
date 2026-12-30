@@ -12,14 +12,15 @@
 | 管理与选库 | [添加本地目录](../plugins/wekbgo-harness/README.md#管理本地目录) · [在对话中选择一个或多个知识库](../plugins/wekbgo-harness/README.md#在对话中使用资料) |
 | 升级与排障 | [备份与回退](harness/user-guide.md#如何升级和回退) · [Windows 更新报错](harness/user-guide.md#遇到问题时先检查什么) · [转录失败后继续检索](harness/user-guide.md#转录失败后继续使用知识库) |
 | Windows 启动 | [普通用户权限、兼容模式与启动诊断](../plugins/wekbgo-harness/README.md#windows-启动与兼容性) |
-| 文档管理 | [目录与筛选](harness/user-guide.md#浏览目录和筛选文档) · [任务中心](harness/user-guide.md#跨库查看任务与恢复上传) · [移动与恢复](harness/user-guide.md#移动批量处理和回收站) · [验证结果](harness/README.md#验证结果) |
+| 文档管理 | [目录与筛选](harness/user-guide.md#浏览目录和筛选文档) · [任务中心](harness/user-guide.md#跨库查看任务与恢复上传) · [移动与恢复](harness/user-guide.md#移动批量处理和回收站) |
 | 导入原件 | [导入、取消与恢复任务](../plugins/wekbgo-harness/README.md#导入与任务) · [文档解析与 MinerU](../plugins/wekbgo-harness/README.md#文档解析) |
-| 检索资料 | [选择向量模型、重建与回退](../plugins/wekbgo-harness/README.md#向量检索) · [会话工具](../plugins/wekbgo-harness/README.md#会话工具) |
+| 检索资料 | [选择向量模型、重建与回退](../plugins/wekbgo-harness/README.md#向量检索) · [完全权限下的检索与审批](harness/user-guide.md#在对话中选择资料) · [会话工具](../plugins/wekbgo-harness/README.md#会话工具) |
 | 保护数据 | [备份与外部服务](../README.md#数据与隐私) · [模型来源](../plugins/wekbgo-harness/README.md#模型来源) |
-| 开发与发布 | [构建与测试](../CONTRIBUTING.md#插件开发) · [0.10.2 发行验证与摘要](harness/README.md#0102-发行验证记录) · [发布与回退](harness/release.md) |
-| 图片 | [分离与检索插图](harness/user-guide.md#分离与检索插图) · [查看图片与原页](harness/user-guide.md#查看图片与原页) |
-| 历史版本 | [0.8.3](harness/verification-0.8.3.md) · [0.8.2](harness/verification-0.8.2.md) · [0.8.1](harness/verification-0.8.1.md) · [0.8.0](harness/verification-0.8.0.md) · [0.7.0](harness/verification-0.7.0.md) · [0.5.0](harness/verification-0.5.0.md) |
-| 历史数据 | [0.3.0 验证](harness/verification-0.3.0.md) · [0.2.2 验证](harness/verification-0.2.2.md) · [0.2.0 验证](harness/verification-0.2.0.md) · [0.1.0 测试与检索基准](harness/verification-0.1.0.md) · [原始耗时数据](harness/benchmark.csv) |
+| 开发与发布 | [构建与测试](../CONTRIBUTING.md#插件开发) · [0.10.3 发行验证与摘要](harness/README.md#0103-发行验证记录) · [发布与回退](harness/release.md) |
+| 图片 | [分离与检索插图](harness/user-guide.md#分离与检索插图) · [查看图片与原页](harness/user-guide.md#查看图片与原页) · [只有插图位置时如何查看](harness/user-guide.md#只有插图位置时如何查看) |
+| 近期验证 | [0.10.2](harness/README.md#0102-发行验证记录) · [0.10.1](harness/README.md#0101-发行验证记录) · [0.10.0](harness/verification-0.10.0.md) · [0.9.0](harness/verification-0.9.0.md) |
+| 历史验证 | [0.8.3](harness/verification-0.8.3.md) · [0.8.2](harness/verification-0.8.2.md) · [0.8.1](harness/verification-0.8.1.md) · [0.8.0](harness/verification-0.8.0.md) · [0.7.0](harness/verification-0.7.0.md) · [0.5.0](harness/verification-0.5.0.md) · [0.4.0](harness/verification-0.4.0.md) |
+| 早期验证与基准 | [0.3.0](harness/verification-0.3.0.md) · [0.2.2](harness/verification-0.2.2.md) · [0.2.0](harness/verification-0.2.0.md) · [0.1.0 测试与检索基准](harness/verification-0.1.0.md) · [原始耗时数据](harness/benchmark.csv) |
 
 ## WeKBGo 服务端
 

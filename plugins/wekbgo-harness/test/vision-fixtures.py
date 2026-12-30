@@ -70,6 +70,10 @@ with pymupdf.open() as fixture:
     p.insert_image(pymupdf.Rect(60,150,540,470),filename=str(out/'chart.png'))
     p.insert_text((60,490),'Figure 1. Relief system pressure over time')
     fixture.save(out/'figure.pdf')
+    with pymupdf.open() as detected:
+        detected.insert_pdf(fixture)
+        detected.insert_pdf(fixture)
+        detected.save(out/'detected.pdf')
     with pymupdf.open() as scanned:
         page = scanned.new_page(width=600, height=800)
         page.insert_image(page.rect, stream=p.get_pixmap(matrix=pymupdf.Matrix(2,2)).tobytes('png'))

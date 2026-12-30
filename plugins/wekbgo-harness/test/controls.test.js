@@ -118,6 +118,38 @@ test('管理页和工具分别确认向量化与重排，拒绝第二项不会�
   assert.deepEqual(routeNames(config, op, { mode: 'keyword' }), [])
 })
 
+test('按会话和渠道核对审批，只有禁止审批时检索才改查本地索引', async () => {
+  const session = {}
+  const exec = { agent:{session}, signal:AbortSignal.timeout(1000) }
+  let policy, calls = 0
+  const approval = {
+    config:{policy:'never'},
+    overrideOf(current) { assert.equal(current,session); return policy },
+    request() { calls++; policy = 'never'; return 'allowed-once' },
+  }
+  const search = () => permit({approval}, exec, 'kb_search', {}, ['库'], ['向量','重排'])
+  assert.equal(await search(),'keyword')
+  assert.equal(await permit({approval}, exec, 'kb_search', {}, []),undefined)
+  for (const method of ['kb_save','kb_import','kb_update','kb_reindex','kb_inspect']) {
+    await assert.rejects(permit({approval}, exec, method, {}, ['库']), /never/)
+  }
+  assert.equal(calls,0)
+  policy = 'ask'
+  assert.equal(await search(),'keyword')
+  assert.equal(calls,1)
+  policy = 'ask'
+  for (const [outcome, reason] of [['rejected',/拒绝/],['cancelled',/取消/],['unavailable',/不可用/]]) {
+    approval.request = () => outcome
+    await assert.rejects(search(),reason)
+  }
+  approval.request = () => { throw new Error('internal') }
+  await assert.rejects(search(),/请求失败/)
+  approval.request = () => 'allowed-once'
+  assert.equal(await search(),undefined)
+  exec.signal = AbortSignal.abort()
+  await assert.rejects(search(),{name:'AbortError'})
+})
+
 test('目录排除文字模型，测试图片只发往所选模型，附件失效或跨任务响应拒绝入库', async () => {
   let calls = 0, replay, expired = false
   const host = {

@@ -8,11 +8,11 @@ WeKBGo-Harness 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-ha
 
 ## 版本与下载
 
-本版修复了旧库升级后全局设置可以保存、库内设置却提示检查服务地址、模型和凭据的问题。升级后打开原库重新保存即可。
+**[0.10.3 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.3)**　[下载 Windows x64 插件](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.3/wekbgo-harness-0.10.3.tgz) · [PDF 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.3/wekbgo-harness-user-guide-0.10.3.pdf) · [离线 HTML 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.3/wekbgo-harness-user-guide-0.10.3.html) · [SHA256SUMS](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.3/SHA256SUMS)
 
-**[0.10.2 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.2)**　[下载 Windows x64 插件](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.2/wekbgo-harness-0.10.2.tgz) · [PDF 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.2/wekbgo-harness-user-guide-0.10.2.pdf) · [离线 HTML 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.2/wekbgo-harness-user-guide-0.10.2.html) · [SHA256SUMS](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.2/SHA256SUMS)
+本版修复查看仅含坐标的插图时面板白屏的问题。在 DSH 禁止审批的会话中，需要外发的混合检索自动改查已选库的本地关键词索引。写入和模型外发仍需批准。
 
-[本版变化](CHANGELOG.md#wekbgo-harness-01022026-12-30) · [发行包校验值](docs/harness/README.md#0102-发行验证记录) · [升级与回退](docs/harness/user-guide.md#如何升级和回退)
+[版本变化](CHANGELOG.md#wekbgo-harness-01032026-12-30) · [正式版校验值](docs/harness/README.md#0103-发行验证记录) · [升级与回退](docs/harness/user-guide.md#如何升级和回退)
 
 ## 功能
 
@@ -34,7 +34,7 @@ WeKBGo-Harness 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-ha
 
 以下示例适用于 **Windows x64**，已在 DeepSeek Harness（DSH）`0.4.0-rc.1` 上验证。请先安装 DSH 桌面版。详细步骤见[图文用户手册](docs/harness/user-guide.md)，同版 HTML 和 PDF 可独立离线阅读。
 
-1. 从[发行版](#版本与下载)下载插件包 `wekbgo-harness-0.10.2.tgz`，用同版 `SHA256SUMS` 核验，**无需解压**。
+1. 从[发行版](#版本与下载)下载 `wekbgo-harness-0.10.3.tgz`，用同版 `SHA256SUMS` 核验，**无需解压**。
 2. 按住 Shift 并右键单击压缩包，复制文件路径。
 3. 在 DSH 打开 **插件 → 添加插件**，粘贴路径，去掉首尾的双引号，点 **安装 → 立即启用**。
 

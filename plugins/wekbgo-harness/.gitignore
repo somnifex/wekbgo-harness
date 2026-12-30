@@ -1,8 +1,9 @@
-# 构建生成的程序、模型、临时头文件及根目录许可副本
+# 构建产物、离线依赖与许可副本
 /bin/
 /model/
 /.model-*/
 /.include/
+/components/wheels/
 /LICENSE
 /LICENSE-WeKnora
 
@@ -14,7 +15,6 @@
 /wekbgo-components-*.zip
 /wekbgo-components-*.zip.sha256
 /SHA256SUMS
-/components/wheels/
 
 # 隔离的 DSH 测试配置与知识库
 /.test/

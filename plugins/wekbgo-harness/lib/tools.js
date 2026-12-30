@@ -5,7 +5,7 @@ const integer = { type: 'integer' }
 const move = { type: 'object', properties: { from: required, to: required, revision: required }, additionalProperties: false }
 const scope = { folder: string, tag: string, limit: integer }
 export const specs = {
-  kb_search: ['检索知识库，回答时引用原始文件及页码。有相关插图时，在对应段落后原样输出 imageMarkdown 中对应的完整代码块。generated 标记 AI 描述，manual 标记人工校正的图片描述。extensions 可提供至多三个相关问法。仅在用户明确要求时使用 keyword 搜索已有索引。', { query: required, mode: { type: 'string', enum: ['hybrid', 'keyword'] }, extensions: list, ...scope }],
+  kb_search: ['检索知识库，回答时引用原始文件及页码。有相关插图时，在对应段落后原样输出 imageMarkdown 中对应的完整代码块。generated 标记 AI 描述，manual 标记人工校正的图片描述。extensions 可提供至多三个相关问法。keyword 只查本地已有索引。宿主禁止审批且混合检索需外发时自动改用 keyword，说明返回的 mode 和 warning。审批失败时停止，不换词重试或遍历本机目录', { query: required, mode: { type: 'string', enum: ['hybrid', 'keyword'] }, extensions: list, ...scope }],
   kb_read: ['读取笔记、章节或原件页。version 指历史版本，revision 校验当前版本。', { path: required, page: integer, figure: string, details: { type: 'boolean' }, heading: string, version: string, revision: string, cursor: string }],
   kb_save: ['新建 Markdown，默认收件箱。FAQ 请同时填写 question 和 answer。', { path: string, content: string, title: string, tags: list, question: string, answer: string, alternatives: list }],
   kb_update: ['更新笔记需最近读取的 expectedHash。移动先用 confirm=false 预览。', { mode: { type: 'string', enum: ['append', 'replace', 'restore', 'move'], required: true }, path: string, content: string, expectedHash: string, version: string, moves: { type: 'array', items: move }, confirm: { type: 'boolean' } }],
@@ -85,9 +85,24 @@ export async function permit(ctx, exec, name, args, targets, channels = []) {
   const reason = [action[name], args.path, args.moves?.map(m => m.from + ' → ' + m.to).join('\n'), ...targets].filter(Boolean).join('\n')
   for (const channel of channels.length ? channels : ['']) {
     exec.signal.throwIfAborted()
-    const result = await ctx.approval?.request({ agent: exec.agent, toolName: name, callId: exec.callId, arguments: structuredClone(args),
-      reason: channel ? reason + '\n' + channel : reason, signal: exec.signal })
+    const approval = ctx.approval
+    const session = exec.agent?.session
+    const policy = (session && approval?.overrideOf?.(session)) ?? approval?.config?.policy
+    if (policy === 'never') {
+      if (name === 'kb_search' && channels.length) return 'keyword'
+      throw new Error('DSH 当前会话禁止审批（never），操作未获批准。请切换到允许询问的权限模式后再操作')
+    }
+    let result
+    try {
+      result = await approval?.request?.({ agent: exec.agent, toolName: name, callId: exec.callId, arguments: structuredClone(args),
+        reason: channel ? reason + '\n' + channel : reason, signal: exec.signal })
+    } catch {
+      exec.signal.throwIfAborted()
+      throw new Error('DSH 审批请求失败，操作未获批准，请检查审批服务')
+    }
     exec.signal.throwIfAborted()
-    if (result !== 'allowed-once') throw new Error('操作未获批准')
+    if (result === 'cancelled') throw new Error('审批已取消，操作未获批准，请停止本次操作')
+    if (result === 'rejected') throw new Error('审批被拒绝，操作未获批准。请停止，不要重试或自行遍历本机目录')
+    if (result !== 'allowed-once') throw new Error('DSH 审批服务不可用，操作未获批准，请检查审批服务')
   }
 }

@@ -21,6 +21,7 @@ function clientHarness({ fetch = async () => response({ ok: true }) } = {}) {
   let entry, active
   const slots = new Map()
   const react = {
+    Component: class {},
     createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
     useState(initial) {
       const { hooks } = active, slot = active.index++
@@ -111,6 +112,7 @@ test('配置页按模式展示字段，保留草稿并检查修改版本', async
   let entry, render, i = 0
   const state = []
   const react = {
+    Component: class {},
     useEffect() {},
     useRef: current => ({ current }),
     createElement: (type, props, ...children) => ({ type, props, children }),

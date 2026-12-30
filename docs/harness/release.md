@@ -4,22 +4,22 @@
 
 ## 版本与附件
 
-[0.10.2 正式版](../../CHANGELOG.md#wekbgo-harness-01022026-12-30)面向 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。归档验收和摘要见[验证记录](README.md#0102-发行验证记录)。版本以插件 [package.json](../../plugins/wekbgo-harness/package.json) 为准。根目录 `VERSION`、前端版本和 Swagger 契约属于独立服务端。
+[0.10.3 正式版](../../CHANGELOG.md#wekbgo-harness-01032026-12-30)面向 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。归档验收和摘要见[验证记录](README.md#0103-发行验证记录)。版本以插件 [package.json](../../plugins/wekbgo-harness/package.json) 为准。根目录 `VERSION`、前端版本和 Swagger 契约属于独立服务端。
 
 发布附件在仓库根目录按 `dist/wekbgo-harness/<版本号>/` 存放，不纳入 Git。每个版本的目录独立，不能用旧版的 `SHA256SUMS` 校验新包。
 
 | 附件 | 内容 |
 | --- | --- |
-| `wekbgo-harness-0.10.2.tgz` | DSH 插件、原生程序、两份技能、中文 BGE 模型及许可 |
-| `wekbgo-harness-user-guide-0.10.2.html` | 独立 HTML，内嵌操作截图，可离线阅读 |
-| `wekbgo-harness-user-guide-0.10.2.pdf` | A4 用户手册，带目录、书签和页码 |
+| `wekbgo-harness-0.10.3.tgz` | DSH 插件、原生程序、两份技能、中文 BGE 模型及许可 |
+| `wekbgo-harness-user-guide-0.10.3.html` | 独立 HTML，内嵌操作截图，可离线阅读 |
+| `wekbgo-harness-user-guide-0.10.3.pdf` | A4 用户手册，带目录、书签和页码 |
 | `SHA256SUMS` | 当前目录待分发附件的 SHA-256 摘要 |
 
 本版不分发可选组件包 `wekbgo-components-win-x64-cp312.zip`。组件单独保管，不能混入本版附件目录。
 
 ## 归档复验
 
-使用新开的 PowerShell 窗口和合成资料，保持在线模型及外部语料测试变量未设置。依赖见下节。
+使用新开的 PowerShell 窗口和合成资料，保持在线模型及外部语料测试变量未设置。按下列顺序逐项运行，等待前一个 DSH 实例退出后再启动下一项。并行验收曾出现重建失败和请求顺序差异，详见[复测记录](README.md#0103-发行验证记录)。依赖见[构建与验证](#构建与验证)。
 
 已有归档时，从仓库根目录运行以下命令。第一步按插件版本检查附件清单、三个文件的字节数与 SHA-256，并与验证记录核对。安装脚本使用 `--archive` 时直接校验并安装归档主包，不需要再次执行 `npm pack`。若分发内容变化，同步更新[核验脚本](../../scripts/verify-harness-release.mjs)和验证记录。
 
@@ -35,9 +35,13 @@ try {
     if ($LASTEXITCODE) { throw '图片解析专项失败' }
     node test/install-smoke.mjs --archive --browser-only --figures
     if ($LASTEXITCODE) { throw '图库操作专项失败' }
+    node test/install-smoke.mjs --archive --browser-only --detected
+    if ($LASTEXITCODE) { throw '旧缓存图库专项失败' }
+    node test/install-smoke.mjs --archive --browser-only --figures --diagnostic
+    if ($LASTEXITCODE) { throw '待处理图库专项失败' }
     node test/install-smoke.mjs --archive --browser-only
     if ($LASTEXITCODE) { throw '浏览器专项失败' }
-    $env:WEKBGO_UPGRADE_FROM = (Resolve-Path '../../dist/wekbgo-harness/0.10.1/wekbgo-harness-0.10.1.tgz').Path
+    $env:WEKBGO_UPGRADE_FROM = (Resolve-Path '../../dist/wekbgo-harness/0.10.2/wekbgo-harness-0.10.2.tgz').Path
     node test/install-smoke.mjs --archive --web
     if ($LASTEXITCODE) { throw '升级或 Web 验收失败' }
 } finally {
@@ -48,7 +52,7 @@ try {
 
 ## 构建与验证
 
-1. 依据[插件开发](../../CONTRIBUTING.md#插件开发)准备依赖、运行 Go 短测、静态检查和 Node 测试。核对插件版本、安装示例、兼容范围和[更新日志](../../CHANGELOG.md)。发行附件归档在 `dist/wekbgo-harness/0.10.2/`。
+1. 依据[插件开发](../../CONTRIBUTING.md#插件开发)准备依赖、运行 Go 短测、静态检查和 Node 测试。核对插件版本、安装示例、兼容范围和[更新日志](../../CHANGELOG.md)。发行附件归档在 `dist/wekbgo-harness/0.10.3/`。
 2. 从仓库根目录执行以下命令。构建会编译原生程序并校验模型。测试使用独立的临时配置，不要使用个人知识库。
 
 ~~~powershell
@@ -58,7 +62,7 @@ npm pack
 $env:WEKBGO_SMART_FIXTURES = Join-Path $env:TEMP (New-Guid).ToString()
 python test/vision-fixtures.py $env:WEKBGO_SMART_FIXTURES
 node test/install-smoke.mjs --browser-only
-$env:WEKBGO_UPGRADE_FROM = (Resolve-Path '../../dist/wekbgo-harness/0.10.1/wekbgo-harness-0.10.1.tgz').Path
+$env:WEKBGO_UPGRADE_FROM = (Resolve-Path '../../dist/wekbgo-harness/0.10.2/wekbgo-harness-0.10.2.tgz').Path
 node test/install-smoke.mjs --web
 Remove-Item Env:WEKBGO_UPGRADE_FROM, Env:WEKBGO_SMART_FIXTURES
 ~~~
@@ -74,7 +78,7 @@ Remove-Item Env:WEKBGO_UPGRADE_FROM, Env:WEKBGO_SMART_FIXTURES
 - 主包保留 [MITNC-1.0](../../LICENSE)、[WeKnora 许可及第三方声明](../../LICENSE-WeKnora)、[Lucide 许可](../../plugins/wekbgo-harness/lib/LUCIDE-LICENSE.txt)和模型许可。MITNC-1.0 包含特定主体和用途限制。
 - 组件包含 PyMuPDF 1.28.2。公开分发前核对 AGPL 义务或商业授权及其他依赖的分发条件。默认不附组件包；通过许可检查后方可将组件加入下方 `$files`，并同步下载说明和验证记录。
 
-确认附件后在插件目录执行。目标版本目录已存在时停止，避免覆盖历史归档。重新构建同一候选版本时，先将旧候选包及其摘要单独归档。
+确认附件后在插件目录执行。目标版本目录已存在时停止，避免覆盖历史归档。重新构建同一候选版本时，先将旧候选包及其摘要单独归档。归档后从仓库根目录执行[归档复验](#归档复验)。仅当文件与归档的 SHA-256 一致时，才可清理插件目录的临时 `.tgz` 和 `build/wekbgo-harness/` 下对应的手册副本。保留验收日志和压测快照。
 
 ~~~powershell
 $ErrorActionPreference = 'Stop'

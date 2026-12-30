@@ -311,6 +311,9 @@ func (c *Core) figures(ctx context.Context, a args) (any, error) {
 	if a.Mode == "prepare" {
 		return c.prepareFigures(ctx, a)
 	}
+	if (a.Mode == "image" || a.Mode == "pending") && a.Figure == "" {
+		return nil, parser.ErrFormat
+	}
 	var doc parser.Artifact
 	if a.Mode == "pending" {
 		doc = c.previewDoc
@@ -326,7 +329,7 @@ func (c *Core) figures(ctx context.Context, a args) (any, error) {
 	}
 	list := []parser.Figure{}
 	for _, p := range doc.Pages {
-		for _, f := range p.Figures {
+		for index, f := range p.Figures {
 			if a.Page > 0 && p.Number != a.Page {
 				continue
 			}
@@ -342,6 +345,16 @@ func (c *Core) figures(ctx context.Context, a args) (any, error) {
 				return r, nil
 			}
 			if a.Figure == "" {
+				f.Page = p.Number
+				if f.ID == "" {
+					f.ID = fmt.Sprintf("detected-p%d-f%d", p.Number, index+1)
+					f.Asset = ""
+				}
+				if f.Asset == "" && f.Status != "failed" && f.Status != "review" {
+					f.Status = "detected"
+				} else if f.Status == "" {
+					f.Status = "pending"
+				}
 				list = append(list, f)
 			}
 		}

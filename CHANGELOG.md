@@ -2,6 +2,13 @@
 
 [插件首页](README.md) · [发布指南](docs/harness/release.md) · [服务端历史](#wekbgo-服务端)
 
+## WeKBGo-Harness 0.10.3（2026-12-30）
+
+[下载发行版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.3) · [升级与回退](docs/harness/user-guide.md#如何升级和回退) · [验证记录](docs/harness/README.md#0103-发行验证记录)
+
+- 修复 **查看图片** 和 **查看待处理图片** 遇到缺少编号的插图时导致知识库面板白屏的问题。仅检测到位置的插图可切换和定位原页。没有裁图时禁用描述校正和单图重新理解。图库渲染失败时可直接返回。无需迁移缓存或重建索引。
+- 对话中 DSH 禁止审批且混合检索需外发时，自动按原范围改查本地关键词索引，并说明原因。明确拒绝、取消或服务不可用时停止。写入和模型外发仍需审批。更新工具说明和两份技能，避免审批失败后反复重试或搜索本机目录。
+
 ## WeKBGo-Harness 0.10.2（2026-12-30）
 
 [下载发行版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.2) · [升级与回退](docs/harness/user-guide.md#如何升级和回退) · [验证记录](docs/harness/README.md#0102-发行验证记录)

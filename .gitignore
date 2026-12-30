@@ -27,7 +27,6 @@
 /data/*.db
 /data/*.db-*
 /models/
-/packages/protoc-*.zip
 
 # 原生程序与构建输出
 /wekbgo
@@ -37,13 +36,16 @@
 /server
 /server.exe
 /bin/
-/build/
-/dist/
+/packages/protoc-*.zip
 /docreader/bin/
 /api.html
 /cmd/wekbgo-harness/manifest_windows.syso
 
-# 仓库根目录的临时分发副本，按版本归档的附件保存在 /dist/
+# 本地构建与版本归档
+/build/
+/dist/
+
+# 仓库根目录的临时分发副本
 /wekbgo-harness-*.tgz
 /wekbgo-harness-user-guide-*.html
 /wekbgo-harness-user-guide-*.pdf
@@ -104,8 +106,7 @@ temp/
 /skills-lock.json
 /CLAUDE.md
 /Claude.md
-*.swp
-*.swo
+*.sw[op]
 .DS_Store
 Thumbs.db
 desktop.ini

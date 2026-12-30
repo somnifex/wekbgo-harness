@@ -356,8 +356,17 @@ export function apply(ctx, settings) {
     if (method === 'kb_update' && args.mode !== 'move') targets.push(await previewChange(run, args))
     if (channels.length || targets.length || method === 'kb_save' || method === 'kb_update' || method === 'kb_reindex') targets.unshift('知识库 · ' + config.root)
     if (tracked && !channels.length && (!selected || selected.localOnly)) targets.push('批准后由知识库后台执行，停止对话不会取消，可在任务与索引中取消')
-    await permit(host, exec, method, args, targets, channels)
+    const fallback = await permit(host, exec, method, args, targets, channels)
     exec.signal.throwIfAborted()
+    if (method === 'kb_search') {
+      const request = { ...args, extensions: config.queryExpansion ? args.extensions : [] }
+      if (fallback === 'keyword') request.mode = 'keyword'
+      const data = await run(method, request)
+      if (fallback === 'keyword') {
+        data.warning = ['DSH 当前会话禁止审批（never），已改用本地关键词检索，未向模型发送查询或片段。', data.warning].filter(Boolean).join(' ')
+      }
+      return data
+    }
     if ((tracked || ['kb_update','kb_save'].includes(method)) && source.route.busy()) throw new Error('请等待同库任务完成')
     if (tracked || method === 'kb_save' || method === 'kb_update' && (args.mode !== 'move' || args.confirm)) {
       // 仅本地且已批准的导入与重建可脱离对话。外发和会话模型仍遵守撤权。
@@ -365,7 +374,6 @@ export function apply(ctx, settings) {
       const task = jobs.start(method, args, estimateResult?.info ?? { documents: 1 }, detached ? { selected } : { agent: exec.agent, signal: exec.signal, selected })
       return task
     }
-    const request = method === 'kb_search' && !config.queryExpansion ? { ...args, extensions: [] } : args
-    return run(method, request)
+    return run(method, args)
   }
 }
