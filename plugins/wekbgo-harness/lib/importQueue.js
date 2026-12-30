@@ -111,7 +111,7 @@ export function createImportQueue(config, getWorker, jobs, recordWorker = getWor
     item.state = outcomes[result?.state] || 'failed'
     if (result?.warning) batch.warning = result.warning
     item.error = result?.error
-    item.reason = result ? result.reason || [Number.isInteger(result.report?.indexedPages) && result.report.indexedPages + ' 页可搜索', result.report?.review?.length && result.report.review.length + ' 页待复核'].filter(Boolean).join(' · ') : '任务状态不可用'
+    item.reason = result ? result.reason || [Number.isInteger(result.report?.indexedPages) && result.report.indexedPages + ' 页可搜索', result.report?.review?.length && result.report.review.length + ' 页待复核', result.report?.figureIssues && result.report.figureIssues + ' 张图片待处理', Object.keys(result.report?.figureReview || {}).length && Object.keys(result.report.figureReview).length + ' 页图片定位待复核'].filter(Boolean).join(' · ') : '任务状态不可用'
   }
   async function run(batch) {
     try {

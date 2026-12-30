@@ -1,33 +1,39 @@
+import { createVisionRuntime } from './visionRequest.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { statfs } from 'node:fs/promises'
 import { libraryRoot } from './config.js'
-import { isRecognition, visualFile } from './parsePlan.js'
+import { isRecognition, visualFile, withFigures } from './parsePlan.js'
+import { figureImport } from './figureUnderstanding.js'
 import { visionImport } from './vision.js'
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const latest = hash('latest-job-v1')
 const recent = hash('recent-imports-v1')
 const active = job => job?.state === '进行中'
-export const usesVision = (config, path) => visualFile.test(path) && (isRecognition(config) || config.parser === 'mineru' && config.mineruMode === 'compatible' && config.mineruLayout === 'vision')
+export const usesVision = (config, path) => withFigures(config,path) || visualFile.test(path) && (isRecognition(config) || config.parser === 'mineru' && config.mineruMode === 'compatible' && config.mineruLayout === 'vision')
 const mb = size => (size / 1048576).toFixed(2) + ' MB'
 
 // 只持久化已知诊断，不把服务响应或凭据写入任务。
 export function failureInfo(err, stage) {
   const code = /^[A-Z][A-Z_0-9]{1,40}$/.test(err.code) ? err.code : 'UNKNOWN'
-  const message = /^(已保留原件|无法确认识别范围|请先保存知识库|PDF 需要打开密码|本地解析器|未找到文件|响应过大|知识库任务已满|模型返回无效向量|向量维度|解析预算|模型图片|视觉模型|请选择支持|请在会话|版本冲突|知识库操作|知识库繁忙|页面图像|文档版本|转录结果|版面结果|索引空间|本地 MinerU |本地文档|页面断点|旧版 Office)/.test(err.message) ? err.message.slice(0, 80) : ({ 预检: '无法读取文件或确认页数，请检查格式及解析组件', 向量化: '向量写入失败，请检测向量模型' }[stage] || '处理未完成，请检查解析组件与模型连接')
+  const message = /^(已保留原件|无法确认识别范围|请先保存知识库|PDF 需要打开密码|本地解析器|未找到文件|响应过大|知识库任务已满|模型返回无效向量|向量维度|模型图片|视觉模型|请选择支持|请在会话|版本冲突|知识库操作|知识库繁忙|页面图像|文档版本|转录结果|版面结果|索引空间|本地 MinerU |本地文档|页面断点|旧版 Office)/.test(err.message) ? err.message.slice(0, 80) : ({ 预检: '无法读取文件或确认页数，请检查格式及解析组件', 向量化: '向量写入失败，请检测向量模型' }[stage] || '处理未完成，请检查解析组件与模型连接')
   return { code, stage, message, page: err.reviewPage ?? err.failedPage, retryable: !['PDF_PASSWORD','LIMIT','NOT_FOUND','BAD_PATH','CONFLICT'].includes(code) }
 }
 
 export async function estimate(config, method, args, run) {
   if (method === 'kb_import') {
-    const info = await run('kb_preflight', { path: args.path, revision: args.revision, confirm: config.parseAll, ...(usesVision(config, args.path) && { mode: 'vision', ...(config.parser === 'vlm' && { nativeOnly:true }), ...(isRecognition(config) && (config.parser === 'smart' || config.splitDelivery) && { nativeOnly: true, ...(args.transcript && { transcript:true }), scope: config.recognitionScope, page: args.page }) }) })
+    const images = withFigures(config,args.path) && !args.page && !args.transcript
+    if (args.figure && (!images || !args.supplement)) throw new Error('请先在智能解析中开启图片分离与智能理解')
+    const info = await run('kb_preflight', { path: args.path, revision: args.revision, confirm: config.parseAll, ...(usesVision(config, args.path) && { mode: 'vision', ...(images && { images:true, supplement:!!args.supplement, ...(args.figure && {figure:args.figure}) }), ...(config.parser === 'vlm' && { nativeOnly:true }), ...(isRecognition(config) && (config.parser === 'smart' || config.splitDelivery) && { nativeOnly: true, ...(args.transcript && { transcript:true }), scope: config.recognitionScope, page: args.page }) }) })
+    if (args.figure) {
+      if (info.target?.id !== args.figure || !info.target.asset || info.selected) throw new Error('文档版本已变化')
+      return { lines: ['第 ' + info.target.page + ' 页 · 1 张图片'], info }
+    }
     const lines = [mb(info.size)]
     if (visualFile.test(args.path)) {
       lines.push(info.pages ? info.pages + ' 页' : '页数待核实')
-      if (config.parser === 'mineru' && config.mineruMode === 'cloud') lines.push('最多上传 ' + config.parseBudget + ' 片')
       if (usesVision(config, args.path) || config.parser === 'mineru' && config.mineruMode === 'compatible') {
-        lines.push(Number.isInteger(info.selected) ? '增强 ' + info.selected + ' 页' : '增强范围待核实', '最多调用 ' + config.parseBudget + ' 次')
-        if (usesVision(config, args.path)) lines.push('最多输出 ' + config.outputBudget + ' 词元')
+        lines.push(Number.isInteger(info.selected) ? '增强 ' + info.selected + ' 页' : '增强范围待核实')
       }
     }
     return { lines, info }
@@ -96,7 +102,8 @@ export function createJobs(config, getWorker, host = {}) {
     let lastSaved = Date.now()
     const job = current = { schema: 2, sequence: 0, batch: exec?.batch, attempt: exec?.attempt, id: randomUUID(), method, mode: args.mode, path: args.path, revision: args.revision, state: '进行中',
       stage: method === 'kb_import' ? '解析' : method === 'kb_update' || method === 'kb_save' ? '更新' : '扫描', done: 0, total: info.pages || info.documents || 0, started: Date.now(),
-      scope: args.transcript ? 'VLM 全文转录 · ' + (args.page ? '第 ' + args.page + ' 页' : '整份文档') : args.page ? '第 ' + args.page + ' 页' : args.refresh ? '全部页面' : undefined,
+      reviewJobId: exec?.reviewJobId,
+      scope: exec?.correction ? '人工校正 · 第 ' + exec.correction.page + ' 页' : args.transcript ? 'VLM 全文转录 · ' + (args.page ? '第 ' + args.page + ' 页' : '整份文档') : args.page ? '第 ' + args.page + ' 页' : args.refresh ? '全部页面' : undefined,
       queuedMs: exec?.queued ? Date.now() - exec.queued : 0,
       calls: 0, cached: 0, embeddings: 0, reused: 0, outputTokens: 0,
       usage: { inputTokens: 0, outputTokens: 0, inputReports: 0, outputReports: 0 } }
@@ -108,10 +115,11 @@ export function createJobs(config, getWorker, host = {}) {
         job.reused += event.cached || 0
         return
       }
+      if (event.requests) job.requests = event.requests
+      if (event.thinking) job.thinking = event.thinking
       if (event.stage) job.stage = event.stage
       job.calls += event.calls || 0
       job.cached += event.cached || 0
-      // 预算含未退回的预留量。单独记录宿主实际返回的用量，缺项不按零消耗结算。
       job.outputTokens += event.tokens || 0
       if (event.usage?.inputTokens != null) {
         job.usage.inputReports++
@@ -147,6 +155,7 @@ export function createJobs(config, getWorker, host = {}) {
         await save(job)
       },
     }
+    const visionHost = Object.assign(Object.create(host), { visionRuntime: createVisionRuntime(config, progress) })
     async function execute() {
       try {
         await save(job)
@@ -154,10 +163,14 @@ export function createJobs(config, getWorker, host = {}) {
         let request = exec?.selected?.nativeOnly ? { ...args, nativeOnly: true } : args
         if (exec?.selected?.reason) job.warning = exec.selected.reason
         if (exec?.selected?.model) job.model = exec.selected.provider + ' · ' + exec.selected.model
-        if (method === 'kb_import' && (exec?.selected?.transcript || usesVision(config, args.path)) && !exec?.selected?.localOnly) {
+        if (method === 'kb_import' && exec?.correction) {
+          request = {path:args.path,revision:args.revision,images:true,correction:exec.correction}
+        } else if (method === 'kb_import' && exec?.selected?.images) {
+          request = await figureImport(visionHost, config, args, info, exec.selected, signal, run, checkpoint, progress, exec.agent)
+        } else if (method === 'kb_import' && (exec?.selected?.transcript || usesVision(config, args.path)) && !exec?.selected?.localOnly) {
           if (isRecognition(config) && (config.parser === 'smart' || config.splitDelivery) && (!exec?.selected?.pages || exec.selected.path !== args.path || exec.selected.revision !== args.revision)) throw new Error('请重新确认识别范围')
           if (!exec) throw new Error('请在会话中使用视觉模型导入')
-          request = await visionImport(host, exec.selected?.transcript ? { ...config, parser:'vlm' } : config, { jobId: job.id, agent: exec.agent, signal, selected: exec.selected, source: info }, run, args.path, args.revision, { checkpoint, progress })
+          request = await visionImport(visionHost, exec.selected?.transcript ? { ...config, parser:'vlm' } : config, { jobId: job.id, agent: exec.agent, signal, selected: exec.selected, source: info }, run, args.path, args.revision, { checkpoint, progress })
         }
         signal.throwIfAborted()
         const result = await run(method, request)
@@ -168,22 +181,18 @@ export function createJobs(config, getWorker, host = {}) {
             try { await record('remove', ref.key) } catch { job.warning = '待复核页缓存清理失败' }
           }
         }
-        job.report = { version: 2, revisions: result.revisions, skipped: result.skipped, indexed: Number(result.indexed), review: result.review, engine: result.engine, pages: result.pages, indexedPages: result.indexedPages, issues: result.issues, sources: result.sources, timing: result.timing }
+        job.report = { version: 2, revisions: result.revisions, skipped: result.skipped, indexed: Number(result.indexed), review: result.review, engine: result.engine, pages: result.pages, indexedPages: result.indexedPages, issues: result.issues, figures:result.figures, figureIssues:result.figureIssues, figureReview:result.figureReview, sources: result.sources, timing: result.timing }
         job.done = job.total = method === 'kb_reindex' ? result.indexed ?? job.total : result.pages || job.total || 1
         if (method === 'kb_update' || method === 'kb_save') {
           job.path = result.path || job.path
           job.revision = result.revision
           job.warning = result.warning
         }
-        job.state = (Array.isArray(result.review) ? result.review.length : Object.values(result.review || {}).some(pages => pages.length)) ? '待复核' : '已完成'
+        job.state = result.figureIssues || Object.keys(result.figureReview || {}).length || (Array.isArray(result.review) ? result.review.length : Object.values(result.review || {}).some(pages => pages.length)) ? '待复核' : '已完成'
         return { ...result, jobId: job.id, calls: job.calls, usage: { ...job.usage }, outputTokens: job.outputTokens, cacheHits: job.cached, embedded: job.embeddings, reused: job.reused }
       } catch (err) {
         const uncertain = /结果未知|连接中断/.test(err.message)
         job.state = stopped || uncertain ? '已中断' : signal.aborted ? '已取消' : '失败'
-        if (!signal.aborted && (err.code === 'PARSE_BUDGET' || Number.isInteger(err.reviewPage))) {
-          job.state = '待复核'
-          if (Number.isInteger(err.reviewPage)) job.report = { review: [err.reviewPage] }
-        }
         job.error = failureInfo(err, job.stage)
         job.errorCode = job.error.code
         job.reason = stopped ? '知识库运行时已关闭，请核对后重试' : uncertain ? '请检查索引状态' : signal.aborted ? undefined : job.error.message

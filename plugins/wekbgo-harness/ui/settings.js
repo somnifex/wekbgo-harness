@@ -66,7 +66,7 @@
             !manual && h('option', { value:'current' }, '仅跟随对话模型'),
             ...models.map((m, i) => h('option', { key:i, value:i }, m.label)),
             h('option', { value:'manual' }, '手动指定模型'))),
-        loaded && !models.length && h('small', {role:'status'}, '未发现支持图片的模型。可在 DSH 配置视觉模型，或手动指定。'),
+        loaded && !models.length && h('small', {role:'status'}, '未检测到视觉模型'),
         mode === 'manual' && (manual || ['visionProvider','visionModel'].map((name,i) => h('label', { key:name },
           h('span', null, i ? '模型名称' : '提供方'), h('input', { name, disabled, required:true, value:current[name] || '',
             onChange:e => change(i ? provider : e.target.value, i ? e.target.value : model, 'fixed') })))),
@@ -132,7 +132,7 @@
         } catch (err) { setEditor({ ...editor, error: err.message }) }
         finally { setBusy(false); onSaving?.(false) }
       }
-      const defaults = { visionProvider:'', visionModel:'', reviewPreset:'', ...presets.balanced, recognitionQuality:'balanced', recognitionScope: value.parseAll ? 'all' : 'complex', visionSelection:'auto', offlineOcr:'fallback', allowWholeDocument:false, listPageSize: 50, mineruSkipTlsVerify: true, keepImages: true, keepTables: true, windowsCompatibility: false, ...value,
+      const defaults = { visionConnection:'host', visionThinking:'off', visionThinkingFormat:'enable_thinking', visionThinkingParams:'{}', visionMaxTokens:8192, visionConcurrency:2, visionRetries:2, visionTimeout:180, imageUnderstanding:false, visionProvider:'', visionModel:'', reviewPreset:'', ...presets.balanced, recognitionQuality:'balanced', recognitionScope: value.parseAll ? 'all' : 'complex', visionSelection:'auto', offlineOcr:'fallback', allowWholeDocument:false, listPageSize: 50, mineruSkipTlsVerify: true, keepImages: true, keepTables: true, windowsCompatibility: false, ...value,
         ...(!value.splitDelivery && value.parseAll && { recognitionScope:'all', allowWholeDocument:value.parser === 'mineru' }),
       }
       const saved = mergeRecognition(defaults, scope)
@@ -152,17 +152,19 @@
         setBase(prev => prev || { revision, value })
         const resetConsent = key === 'mineruMode' || key === 'parser'
         const preset = key === 'recognitionQuality' && presets[next]
-        const custom = ['parseBudget','outputBudget','visionEdge','recognitionScope'].includes(key)
-        setDraft(prev => ({ ...prev, [key]: next, ...extra, ...preset, ...(custom && { recognitionQuality:'custom' }),
+        const thinking = key === 'visionThinking' && next === 'low' && !['reasoning_effort','custom'].includes(current.visionThinkingFormat) ? {visionThinkingFormat:'reasoning_effort'} : {}
+        const connection = key === 'visionConnection' ? {visionSelection:'auto',visionProvider:'',visionModel:'',visionUrl:'',visionCredential:''} : {}
+        const custom = ['visionEdge','recognitionScope'].includes(key)
+        setDraft(prev => ({ ...prev, [key]: next, ...extra, ...preset, ...thinking, ...connection, ...(custom && { recognitionQuality:'custom' }),
           ...(resetConsent && !scope && { parseAll:false, allowWholeDocument:false, recognitionScope:next === 'vlm' ? 'all' : 'complex' }) }))
         setMessage('')
       }
       const field = (key, label, choices, attrs = {}) => {
         const input = { name: key, disabled: !writable || busy, ...attrs }
         const check = typeof current[key] === 'boolean'
-        if (check) Object.assign(input, { type: 'checkbox', checked: current[key], onChange: e => edit(key, e.target.checked) })
+        if (check) Object.assign(input, { type: 'checkbox', checked: current[key] || (key === 'keepImages' && current.parser === 'smart' && current.imageUnderstanding), onChange: e => edit(key, e.target.checked) })
         else Object.assign(input, { value: current[key] ?? '', onChange: e => edit(key, key === 'listPageSize' ? Number(e.target.value) : attrs.type === 'number' ? e.target.valueAsNumber : e.target.value) })
-        return h('label', { key }, h('span', null, label), choices
+        return h('label', { key, className:check ? 'wk-toggle' : undefined }, h('span', null, label), choices
           ? h('select', input, Object.entries(choices).map(([id, title]) => h('option', { key: id, value: id }, title)))
           : h('input', input))
       }
@@ -219,7 +221,7 @@
         }
         if (!ops.length) return
         if (current.parser === 'mineru' && current.mineruMode === 'cloud' && !current.mineruCredential) { setMessage('请先保存凭据'); return }
-        if (current.parser === 'mineru' && ['self', 'cloud'].includes(current.mineruMode) && !current.allowWholeDocument) { setMessage('请确认原件上传范围'); return }
+        if (current.parser === 'mineru' && ['self', 'cloud'].includes(current.mineruMode) && !current.allowWholeDocument) { setMessage('请确认独立图片发送范围'); return }
         if (base.revision !== revision) {
           const labels = Array.from(event.currentTarget?.querySelectorAll('label') || [])
             .filter(label => { const name = label.querySelector('[name]')?.name; return name && base.value[name] !== value[name] })
@@ -261,7 +263,7 @@
           if (!controller.signal.aborted) setMessage(err.message || '保存失败')
         } finally { setBusy(false); onSaving?.(false) }
       }
-      const source = (key, name) => scope && h('div', { className:'wk-setting-source', key:'source-' + key },
+      const source = (key, name) => scope && h('div', { className:'wk-setting-source wk-inheritance', key:'source-' + key },
         groups.includes(key) ? [h('small', { key:'local' }, '本库自定义'), button('恢复' + name + '继承', () => inherit(key), busy || !writable)]
           : h('small', null, key === 'parser' && scope.smartDefault && value.parser === 'auto' ? '新库默认智能解析' : '继承全局'))
       const sections = { 基本信息: 'Folder', 文档解析: 'ScanText', 混合检索: 'Search', 重排: 'Layers' }
@@ -291,7 +293,7 @@
               try { const path = await (picker.pick ? picker.pick() : picker.pickDirectory()); if (path) edit('root', path) }
               catch { setMessage('无法打开目录') }
             }, busy || !writable))),
-        group('文档解析', h('strong', null, '文档解析与文字识别（OCR）'),
+        group('文档解析',
           h('label', null, h('span', null, '设置范围'), h('select', { value:scope?.root || '', disabled:dirty || busy, onChange:e=>{ setScope(e.target.value); setReset([]); setMessage('') } },
             h('option', { value:'' }, '全局默认设置'), rows.map(row=>h('option',{key:row.root,value:row.root},row.name)))),
           scopeRoot && !scope && h('strong', {role:'alert'}, '知识库已移除，请重新打开设置'),
@@ -301,24 +303,32 @@
               scope.pageGrant && button('撤销页图授权', () => edit('revoke', true),busy || !writable || draft.revoke),
               draft.revoke && h('small', null, '保存后撤销本库授权并停止相关任务')),
             ['smart','vlm'].includes(saved.parser) && h('small', null, '已保存的视觉模型 · ' + modelName(saved)),
-            dirty && h('small', null, '下方修改尚未保存。基本信息、混合检索和重排始终为全局设置。')),
-          !scopeRoot && h('small', {className:'wk-muted'}, '修改后，继承对应选项的知识库将自动跟随。'),
-          field('parser', '解析方式', { smart:'智能解析（推荐）', vlm:'AI 优先', local:'仅本地解析', auto:'自动选择（旧版，仅本机）', ...(!scope || value.parser === 'mineru' ? { mineru:'MinerU' } : {}) }),
+            dirty && h('small', null, '有未保存的修改')),
+          field('parser', '解析方式', { smart:'智能解析（推荐）', vlm:'AI 优先', local:'仅本地解析', auto:'自动选择（本地）', ...(!scope || value.parser === 'mineru' ? { mineru:'MinerU' } : {}) }),
           source('parser','解析方式'),
-          h('div', {className:'wk-recognition-info'}, ai ? '直接读取可用文字，按下方范围识别扫描件和图片。首次发送页图前需确认接收模型。' : current.parser === 'mineru' ? '使用专业文档解析服务。' : '在本机读取文字。识别扫描件需要离线文字识别，也可以选择智能解析。'),
-          ai && current.visionSelection === 'current' && h('small', null, '请在支持图片的对话中导入。管理页没有当前对话，将按离线设置处理。'),
-          ai && h(VisionPicker, {
+          ai && current.visionSelection === 'current' && h('small', null, '管理页使用离线识别'),
+          ai && h('h3', null, '视觉模型'),
+          ai && field('visionConnection','连接方式',{host:'使用 DSH 模型',compatible:'OpenAI 兼容接口'}),
+          ai && current.visionConnection === 'compatible' && [
+            field('visionUrl','服务地址',null,{type:'url',required:true,placeholder:'https://api.example.com/v1'}),
+            field('visionModel','模型名称',null,{required:true}), secret('vision'),
+              button('测试已保存连接',async()=>{ const controller=pending.current=new AbortController();setBusy(true); try {const result=await settingsRequest('probeVision',{},controller.signal,undefined,scope?.root);setMessage(result.ok ? '视觉模型测试通过' : '测试失败')} catch(error) {if(!controller.signal.aborted)setMessage(error.message)} finally {setBusy(false)}},busy || dirty)],
+          ai && current.visionConnection !== 'compatible' && h(VisionPicker, {
             key:scope?.root || 'global', scope, current, inherited:scope && !groups.includes('vision'), global:defaults, disabled:busy || !writable,
             inherit:() => inherit('vision'),
             change:(provider, model, selection) => edit('visionSelection', selection, { visionProvider:provider, visionModel:model }),
           }),
+          ai && h('h3', null, '识别内容'),
           ai && [
             field('offlineOcr','离线文字识别', {fallback:'没有视觉模型时使用',prefer:'优先使用本机识别',off:'不使用'}), source('offlineOcr','离线识别'),
             field('recognitionQuality','识别质量',{fast:'快速',balanced:'均衡',precise:'精细',custom:'自定义'}),
             field('recognitionScope','识别范围',{scan:'扫描页及不可靠文字',complex:'扫描页与复杂页面',all:'全部非空白页'}), source('quality','识别质量与参数')],
           scope && h(RecognitionStatus, { root:scope.root, version:revision }),
-          field('keepImages', '保留图片引用'), source('keepImages','图片引用'), field('keepTables', '保留表格结构'), source('keepTables','表格结构'),
-          scope && current.parser === 'mineru' && h('small', null, 'MinerU 的连接、布局与原件上传权限请在全局设置中配置。'),
+          current.parser === 'smart' && field('imageUnderstanding','图片分离与智能理解'),
+          current.parser === 'smart' && source('imageUnderstanding','图片理解'),
+          current.parser === 'smart' && current.imageUnderstanding && h('small', null, '外发范围 · 页图、插图和关联正文'),
+          field('keepImages', '保留图片引用', null, {disabled:busy || !writable || current.parser === 'smart' && current.imageUnderstanding}), source('keepImages','图片引用'), field('keepTables', '保留表格结构'), source('keepTables','表格结构'),
+          scope && current.parser === 'mineru' && h('small', null, 'MinerU 的连接、布局与独立图片发送权限请在全局设置中配置。'),
           !scope && current.parser === 'mineru' && field('mineruMode', '接入方式', { compatible: 'OpenAI 兼容接口', self: '自部署服务', cloud: '官方云服务', local: '本地组件' }),
           !scope && current.parser === 'mineru' && ['compatible','self'].includes(current.mineruMode) && channel('mineru', compatible),
           !scope && current.parser === 'mineru' && ['compatible','self'].includes(current.mineruMode) && field('mineruSkipTlsVerify', '跳过 TLS 证书校验'),
@@ -330,14 +340,21 @@
             key:'layout', current, disabled: busy || !writable, change: (provider, model, selection) => edit('visionProvider', provider, { visionModel:model, visionSelection:selection }),
             manual: [field('visionProvider', '视觉模型提供方'), field('visionModel', '视觉模型')],
           }),
-          ai && h('details', null, h('summary', null, '高级设置与调用上限'), field('visionEdge', '分区边长（像素）', null, { type: 'number', min: 256, max: 4096, required: true }),
-          field('reviewPreset', '复核智能体预设'), source('reviewPreset','复核智能体'),
-          field('outputBudget', '输出词元上限', null, { type: 'number', min: 256, max: 2097152, required: true }),
-          field('parseBudget', '最多调用次数', null, { type: 'number', min: 1, max: 512, required: true })),
-          !scope && compatible && current.mineruLayout === 'vision' && field('outputBudget', '输出词元上限', null, { type:'number',min:256,max:2097152,required:true }),
-          !scope && compatible && [field('parseAll', '增强全部页面'), field('parseBudget', '最多调用次数', null, { type: 'number', min: 1, max: 512, required: true })],
-          !scope && (current.parser === 'vlm' && current.recognitionScope === 'all' || current.parser === 'mineru' && ['cloud','self'].includes(current.mineruMode)) && field('allowWholeDocument','允许上传完整原件（另行确认）'),
-          !scope && current.parser === 'mineru' && current.mineruMode === 'cloud' && field('parseBudget', '最多上传分片数', null, { type: 'number', min: 1, max: 512, required: true })),
+          ai && h('h3', null, '请求控制'),
+          ai && field('visionThinking','思考模式',{off:'尽量关闭',low:'低',follow:'跟随模型'}),
+          ai && current.visionConnection === 'compatible' && current.visionThinking !== 'follow' && [
+            field('visionThinkingFormat','思考参数格式',{...(current.visionThinking === 'low' ? {} : {enable_thinking:'通用思考开关',chat_template_kwargs:'聊天模板开关',thinking:'思考类型'}),reasoning_effort:'推理强度',custom:'自定义思考参数'}),
+            current.visionThinkingFormat === 'custom' && h('label',null,h('span',null,'思考参数（JSON）'),h('textarea',{name:'visionThinkingParams',value:current.visionThinkingParams,disabled:busy || !writable,onChange:e=>edit('visionThinkingParams',e.target.value),rows:4}))],
+          ai && h('div',{className:'wk-request-grid'},
+            field('visionMaxTokens','单次最大输出（Token）',null,{type:'number',min:256,max:32768,required:true}),
+            field('visionConcurrency','最大并发请求数',null,{type:'number',min:1,max:8,required:true}),
+            field('visionTimeout','请求超时（秒）',null,{type:'number',min:30,max:600,required:true}),
+            field('visionRetries','自动重试次数',null,{type:'number',min:0,max:5,required:true})),
+          ai && source('requests','请求控制'),
+          ai && h('details', null, h('summary', null, '高级设置'), field('visionEdge', '分区边长（像素）', null, { type: 'number', min: 256, max: 4096, required: true }),
+          field('reviewPreset', '复核智能体预设'), source('reviewPreset','复核智能体')),
+          !scope && compatible && field('parseAll', '增强全部页面'),
+          !scope && current.parser === 'mineru' && ['cloud','self'].includes(current.mineruMode) && field('allowWholeDocument','允许发送独立图片（不支持 PDF）')),
         group('混合检索', field('embeddingProvider', '向量模型来源', { local: '本地', bge: '本地语义检索 · BGE', openai: 'OpenAI 兼容接口', ollama: 'Ollama' }),
           current.embeddingProvider === 'local' ? field('embeddingPackage', '自定义模型目录', null, { placeholder: 'D:\\Models\\bge（留空使用词形匹配）' }) : current.embeddingProvider !== 'bge' && channel('embedding'),
           ['openai','ollama'].includes(current.embeddingProvider) && [field('embeddingTokenizer', '分词器文件', null, { placeholder: 'D:\\Models\\bge\\tokenizer.json' }), current.embeddingTokenizer && [

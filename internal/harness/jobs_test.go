@@ -4,51 +4,18 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"github.com/somnifex/wekbgo/internal/harness/parser"
+
 	"github.com/somnifex/wekbgo/internal/harness/progress"
 	"github.com/somnifex/wekbgo/internal/harness/vault"
 	"strings"
 	"testing"
 )
 
-func TestPDFSource(t *testing.T) {
-	c := newCore(t)
-	data := []byte("%PDF-1.7\nversion A")
-	if err := c.store.WriteFile("a.pdf", data, 0600); err != nil {
-		t.Fatal(err)
+func TestPDFSourceRemoved(t *testing.T) {
+	if _, err := newCore(t).Run(t.Context(), "kb_pdf_source", nil); err == nil {
+		t.Fatal("不应提供完整 PDF 外发入口")
 	}
-	a := args{Path: "a.pdf", Size: int64(len(data)), Revision: vault.Hash(data), Confirm: true}
-	reject := func(b args) {
-		t.Helper()
-		if _, err := c.pdfSource(b); err == nil {
-			t.Fatal("未核实的原件不应传输")
-		}
-	}
-	t.Setenv("WEKBGO_PARSE_ALL", "true")
-	reject(a)
-	c.previewDoc = parser.Artifact{Hash: a.Revision, Pages: []parser.Page{{Number: 1}}}
-	t.Setenv("WEKBGO_PARSE_ALL", "false")
-	reject(a)
-	t.Setenv("WEKBGO_PARSE_ALL", "true")
-	b := a
-	b.Confirm = false
-	reject(b)
-	b = a
-	b.Size = 17 << 20
-	reject(b)
-	b = a
-	b.Path = "a.md"
-	reject(b)
-	if _, err := c.pdfSource(a); err != nil {
-		t.Fatal(err)
-	}
-	data[len(data)-1] = 'B'
-	if err := c.store.WriteFile(a.Path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	reject(a)
 }
-
 func TestPageReferences(t *testing.T) {
 	c := newCore(t)
 	ctx := t.Context()

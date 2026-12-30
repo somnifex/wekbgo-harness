@@ -17,11 +17,15 @@
     }
 
     // 滚动时只缓存当前页及相邻页。预取不记入人工复核进度。
-    function PageReader({ item, request, run, back, busy, report, openRecognitionSettings }) {
+    function PageReader({ item, request, run, back, busy, report, saveCorrection, openRecognitionSettings }) {
       const { path, revision, args, reviewPages } = item
       const pages = reviewPages || Array.from({ length:item.pages }, (_, i) => i+1)
       const [page, activate] = useState(item.page)
-      const [single, setSingle] = useState(false)
+      const [single, setSingle] = useState(!!reviewPages)
+      const [editing, edit] = useState(false)
+      const [notice, notify] = useState('')
+      const sequence = useRef(0)
+      const jobId = item.reviewJobId || args.id
       const [zoom, scale] = useState(100)
       const [frames, setFrames] = useState({ [item.page]:item })
       const [record, update] = useState({})
@@ -31,7 +35,10 @@
       const pending = useRef(page)
       const index = pages.indexOf(page)
       const frame = frames[page]
-      const disabled = busy || saving || !frame?.image
+      const locked = busy || saving || editing
+      const disabled = locked || !frame?.image
+      const state = record.marks?.[page]
+      const {confirmed,pending:remaining,skipped} = reviewQueue(pages,record)
       function move(n) {
         if (!pages.includes(n)) return
         pending.current = n
@@ -45,7 +52,7 @@
       }
       useEffect(position, [page, single, zoom])
       function scroll() {
-        if (single || pending.current) return
+        if (locked || single || pending.current) return
         const view = viewport.current
         let lo = 0, hi = pages.length - 1
         const y = view.scrollTop + view.clientHeight * .35
@@ -77,64 +84,89 @@
         return () => ctl.abort()
       }, [page, single, refresh])
       async function mark(mode) {
+        sequence.current++
         save(true)
         try {
-          const next = await request('reviewMarks', { mode, path, revision, page, jobId:args.id })
+          const next = await request('reviewMarks', { mode, path, revision, page, jobId })
           update(next)
-          const target = pages.slice(index+1).concat(pages.slice(0,index)).find(n => next.marks[n] !== '确认')
-          if (target) move(target)
+          if (mode==='撤销') return
+          const queue = reviewQueue(pages.slice(index+1).concat(pages.slice(0,index)),next)
+          if (queue.pending.length) { move(queue.pending[0]); viewport.current?.focus({preventScroll:true}) }
         } catch (error) { report(error.message || '复核进度保存失败') }
         finally { save(false) }
       }
+      async function correct(content) {
+        save(true)
+        try {
+          await saveCorrection({path,revision,page,jobId:args.id,previous:frame.text || '',content})
+          setFrames(old=>({...old,[page]:{...frame,text:content,source:'manual',editable:false,suspects:[],issue:''}}))
+          edit(false)
+          notify('第 '+page+' 页已保存并索引')
+          await mark('确认')
+        } finally { save(false) }
+      }
       useEffect(() => {
         if (!reviewPages || !frame?.image) return
-        let stale = false
-        request('reviewMarks', { mode:'查看', path, revision, page, jobId:args.id }).then(next => {
-          if (!stale) update(next)
-        }).catch(e => { if (!stale) report(e.message) })
-        return () => { stale = true }
+        const token = ++sequence.current
+        request('reviewMarks', { mode:'查看', path, revision, page, jobId }).then(next => {
+          if (token===sequence.current) update(next)
+        }).catch(e => { if (token===sequence.current) report(e.message) })
+        return () => { sequence.current++ }
       }, [page, !!frame?.image])
       function keys(e) {
-        if (['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName) || e.ctrlKey || e.metaKey || e.altKey) return
+        if (locked || ['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName) || e.ctrlKey || e.metaKey || e.altKey) return
         if (e.key === 'Escape' && !busy && !saving) back()
         if (['ArrowLeft','ArrowRight'].includes(e.key) && !saving) { e.preventDefault(); move(pages[index + (e.key === 'ArrowRight' ? 1 : -1)]) }
       }
-      const label = { transcript:'VLM 纯文字转录', vision:'AI 识别', scan:'扫描页', native:'文字层', mixed:'图文混排', table:'原生表格' }[frame?.source]
+      const label = { manual:'人工校正', transcript:'VLM 纯文字转录', vision:'AI 识别', scan:'扫描页', native:'文字层', mixed:'图文混排', table:'原生表格' }[frame?.source]
       return h('section', { className:'wk-reader' + (reviewPages ? ' wk-review' : ''), onKeyDown:keys },
-        h('header', {className:'wk-bar'}, button('返回', back, busy || saving), h('strong', {title:path}, directoryName(path)),
+        h('header', {className:'wk-bar'}, button('返回', back, locked), h('strong', {title:path}, directoryName(path)),
           reviewPages ? h('span', {role:'status'}, '第 ' + page + ' 页 · 复核项 ' + (index+1) + ' / ' + pages.length,
-            ' · ', { 查看:'已查看', 跳过:'已跳过', 确认:'已确认' }[record.marks?.[page]] || '未查看') :
+            ' · ', reviewLabel(state)) :
             h('div', {className:'wk-tools'}, /[.]pdf$/i.test(path) && button('预览原件', () => run('original',{path,revision}),busy),
               button('识别文字', () => run('kb_read',{path,revision,page}),busy))),
         h('div', {className:'kb-actions wk-turn'},
-          pages.length > 1 && h('div', {className:'wk-segments'}, ['连续滚动','单页'].map((name,i) => h('button',{key:name,type:'button','aria-pressed':single === !!i,
+          pages.length > 1 && h('div', {className:'wk-segments'}, ['连续滚动','单页'].map((name,i) => h('button',{key:name,type:'button','aria-pressed':single === !!i,disabled:locked,
             onClick:() => { if (single !== !!i) { pending.current = page; setSingle(!!i) } }},name))),
-          (single || reviewPages && pages.length > 1) && button(reviewPages ? '上一待复核页':'上一页', () => move(pages[index-1]), saving || !index),
-          reviewPages ? pages.length > 1 && h('select', { 'aria-label':'跳至待复核页', value:page, disabled:saving, onChange:e => move(Number(e.target.value)) },
-            pages.map(n => h('option',{key:n,value:n},'第 ' + n + ' 页'))) :
+          (reviewPages ? pages.length>1 : single) && button(reviewPages ? '上一待复核页':'上一页', () => move(pages[index-1]), locked || !index),
+          reviewPages ? pages.length > 1 && h('select', { 'aria-label':'跳至待复核页', value:page, disabled:locked, onChange:e => move(Number(e.target.value)) },
+            pages.map(n => h('option',{key:n,value:n},'第 ' + n + ' 页 · '+reviewLabel(record.marks?.[n])))) :
             h('label',null,h('input',{key:page, type:'number',min:1,max:item.pages,defaultValue:page,'aria-label':'输入页码并回车',
               onKeyDown:e => { if (e.key === 'Enter' && e.currentTarget.reportValidity()) move(Number(e.currentTarget.value)) }}), ' / ', item.pages),
-          (single || reviewPages && pages.length > 1) && button(reviewPages ? '下一待复核页':'下一页', () => move(pages[index+1]), saving || index === pages.length-1),
-          button('缩小', () => scale(zoom-25),zoom <= 50), button('适应宽度', () => scale(100)), button('放大', () => scale(zoom+25),zoom >= 300),zoom+'%'),
+          (reviewPages ? pages.length>1 : single) && button(reviewPages ? '下一待复核页':'下一页', () => move(pages[index+1]), locked || index === pages.length-1),
+          h('div',{className:'wk-tools'},tool('ZoomOut','缩小',()=>scale(zoom-25),zoom<=50),
+            h('button',{type:'button','aria-label':'适应宽度',title:'适应宽度',onClick:()=>scale(100)},zoom+'%'),tool('ZoomIn','放大',()=>scale(zoom+25),zoom>=300)),
+          reviewPages && pages.length>1 && h('span',{className:'wk-tally'},'已确认 '+confirmed+' · 跳过 '+skipped.length+' · 待核对 '+remaining.length)),
         h('div', { className:reviewPages ? 'wk-compare' : '' },
-          h('div',{className:'wk-scan' + (pages.length <= 3 ? ' wk-scan-short' : ''),ref:viewport,tabIndex:0,autoFocus:true,'aria-label':'原页阅读区',onScroll:scroll},
+          h('div',{className:'wk-scan' + (pages.length <= 3 ? ' wk-scan-short' : ''),ref:viewport,tabIndex:0,autoFocus:!args.box,'aria-label':'原页阅读区',onScroll:scroll},
             (single ? [page] : pages).map(n => {
               const data = frames[n]
-              return h('figure',{ key:n,'data-page':n,style:{width:zoom+'%'}},
+              return h('figure',{ key:n,'data-page':n,style:{width:zoom+'%',position:'relative'}},
+                n === args.page && args.box && h(FigureBox,{box:args.box}),
                 data?.image ? h('img',{src:'data:image/png;base64,'+data.image,alt:path+' · 第 '+n+' 页',
                   onLoad:e => { const img = e.currentTarget; img.parentNode.style.aspectRatio = img.naturalWidth + '/' + img.naturalHeight }}) :
                   data?.error ? h('div',{role:'alert'},data.error,button('重新加载', () => retry(v => v+1))) : h('small',null,'第 '+n+' 页 · 载入中'))
             })),
-          reviewPages && h('aside',null,
-            h('strong',null,label || '核对原页'), h('p',null,frame?.issue || '请核对原文和识别结果'),
-            h('div',{className:'kb-actions'}, h('button',{type:'button',className:'wk-primary',onClick:() => mark('确认'),disabled},'确认此页'),
-              button('跳过',() => mark('跳过'),disabled)),
-            h('small',null,'确认只记录核对进度，不修改原件或索引。'),
+          reviewPages && h('aside',{key:page},
+            h('div',{className:'wk-bar'},h('strong',null,frame?.source==='manual'?'正文':'识别文字'),h('span',{className:'wk-kind'},label || '原页')),
+            frame?.issue && h('p',{className:'wk-issue'},frame.issue),
             frame?.image && h(SuspectDetails,{...frame,key:page}),
-            h('div',{className:'kb-actions'}, frame?.localPDF && button('重新识别此页',() => run('retryPDF',{ id:args.id,path,page }),disabled),
-              /[.]pdf$/i.test(path) && button('VLM 转录此页', () => run('retryPDF', {id:args.id,path,page,transcript:true}), disabled),
-              /[.]pdf$/i.test(path) && item.pages > 1 && button('VLM 全文转录', () => run('retryPDF', {id:args.id,path,transcript:true}), disabled),
-              button('文字识别设置',() => openRecognitionSettings(page),busy || saving)),
-            /[.]pdf$/i.test(path) && h('small', null, '表格或表单识别有误时，可改用纯文字转录。全文会发送整份文档的非空白页图。'),
-            h('pre',null,frame?.text || '暂无识别文字'))))
+            editing ? h(CorrectionEditor,{label:'校正正文',initial:frame.text || '',limit:20000,allowSame:true,save:correct,cancel:()=>edit(false),saving}) :
+              h('pre',{className:'wk-recognized'},frame?.text || '暂无识别文字'),
+            !editing && h('div',{className:'wk-decision'},
+              notice && h('output',null,notice),
+              h('div',{className:'kb-actions'},
+                frame?.editable && h('button',{type:'button',className:'wk-primary',disabled,onClick:()=>{
+                  pending.current=page; setSingle(true); notify(''); edit(true)
+                }},icon('Pencil',15),frame.text?'校正正文':'录入正文'),
+                state!=='确认' && h('button',{type:'button',onClick:()=>{notify('');mark('确认')},disabled,title:'只记录核对进度'},'标记已核对'),
+                state!=='确认' && state!=='跳过' && button('跳过',()=>{notify('');mark('跳过')},disabled),
+                (state==='跳过' || state==='确认' && frame?.source!=='manual') && button(state==='跳过'?'撤销跳过':'撤销确认',()=>{notify('');mark('撤销')},disabled)),
+              !remaining.length && h('div',{className:'wk-bar'},h('strong',{role:'status'},skipped.length?'已跳过 '+skipped.length+' 页':'本次核对完成'),
+                skipped.some(n=>n!==page) ? button('查看已跳过页',()=>move(skipped.find(n=>n!==page)),disabled) : button('返回清单',back,locked))),
+            !editing && h('details',{className:'wk-retry'},h('summary',null,'重新识别与设置'),
+              h('div',{className:'kb-actions'}, frame?.localPDF && button('重新识别此页',() => run('retryPDF',{ id:args.id,path,page }),disabled),
+                /[.]pdf$/i.test(path) && button('VLM 转录此页', () => run('retryPDF', {id:args.id,path,page,transcript:true}), disabled),
+                /[.]pdf$/i.test(path) && item.pages > 1 && button('VLM 全文转录', () => run('retryPDF', {id:args.id,path,transcript:true}), disabled),
+                button('文字识别设置',() => openRecognitionSettings(page),locked))))))
     }

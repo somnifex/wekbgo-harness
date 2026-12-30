@@ -8,11 +8,9 @@
 
 # 插件目录的打包副本，最终附件按版本存放在仓库根目录的 dist/wekbgo-harness/
 /wekbgo-harness-*.tgz
-/wekbgo-harness-*.tgz.sha256
 /wekbgo-harness-user-guide-*.html
-/wekbgo-harness-user-guide-*.html.sha256
 /wekbgo-harness-user-guide-*.pdf
-/wekbgo-harness-user-guide-*.pdf.sha256
+/wekbgo-harness-*.sha256
 /wekbgo-components-*.zip
 /wekbgo-components-*.zip.sha256
 /SHA256SUMS

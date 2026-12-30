@@ -13,7 +13,7 @@ import { createImportQueue } from './importQueue.js'
 
 // 只写入当前配置档案下本插件创建的引用，已有的外部引用由其所有者管理。
 async function credential(host, config, { channel, value, name, replace }) {
-  if (!host.profile?.dir || !host.credentials || !['embedding','rerank','layout','mineru'].includes(channel)) throw new Error()
+  if (!host.profile?.dir || !host.credentials || !['embedding','rerank','layout','mineru','vision'].includes(channel)) throw new Error()
   const profile = createHash('sha256').update(host.profile.dir).digest('hex').slice(0, 16).toUpperCase()
   const ref = 'WEKBGO_' + profile + '_' + channel.toUpperCase()
   const existing = config[channel + 'Credential']
@@ -131,7 +131,7 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
         }
         if (op === 'visionModels') return reply({ models: await visionModels(host.llm, request.signal) })
         if (op === 'probeVision') {
-          try { return reply({ ok: await probeVision(host, args, request.signal) }) }
+          try { return reply({ ok: await probeVision(host, args, request.signal, config) }) }
           catch { return reply({ error: '视觉模型检测失败' }) }
         }
         if (op === 'probeLayout') {
@@ -162,7 +162,7 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
           } catch (err) {
             if (err instanceof ProgramError) throw err
             const safe = /^(请同时填写提供方和视觉模型|请选择支持图片的模型|请选择指定的视觉模型|找不到本地布局模型|请选择本地布局模型|找不到所选凭据|请检查本地布局模型及 ONNX Runtime|布局服务需要 HTTPS 或本机地址|模型服务地址无效)$/
-            return reply({ error: safe.test(err.message) ? err.message : '请检查服务地址、模型和凭据' })
+            return reply({ error: err.code === 'PARAMETER' || safe.test(err.message) ? err.message : '请检查服务地址、模型和凭据' })
           }
         }
         if (op === 'checkRoot') {
@@ -216,10 +216,11 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
               await worker.request('kb_record', { mode: 'put', key, record })
               return reply({ data: { version: record.version } })
             }
-            if (!Number.isSafeInteger(page) || page < 1 || page > 2000 || !['查看','跳过','确认'].includes(mode)) return reply({ error: '复核状态无效' })
+            if (!Number.isSafeInteger(page) || page < 1 || page > 2000 || !['查看','跳过','确认','撤销'].includes(mode)) return reply({ error: '复核状态无效' })
             const record = current || { marks: {} }
             record.page = page
-            if (mode !== '查看' || !record.marks[page]) record.marks[page] = mode
+            if (mode === '撤销') record.marks[page] = '查看'
+            else if (mode !== '查看' || !record.marks[page]) record.marks[page] = mode
             await worker.request('kb_record', { mode: 'put', key, record })
             return reply({ data: record })
           })
@@ -250,6 +251,49 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
         if (op === 'stopDocuments') { documents.cancel(args.id); return reply({ ok: true }) }
         if (op === 'documents') return reply(await documents.submit(args, consent, request.signal, reparse, () => busy() || jobs.snapshot()?.state === '进行中'))
         if (op === 'trash') return reply({ data: await (await getWorker()).request('kb_file', { mode: 'bin' }, request.signal) })
+        if (op === 'saveCorrection') {
+          const {path,revision,page,figure,asset,status:prior,previous,content} = args
+          check('kb_read',{path,page,revision,...(figure && {figure})})
+          if (!path || !/^[a-f0-9]{64}$/.test(revision) || !Number.isSafeInteger(page) || page<1 || page>2000 ||
+              typeof previous!=='string' || typeof content!=='string' || !content.trim() || content.includes('\0') || content.length>(figure?2000:20000)) return reply({error:'请检查校正内容'})
+          let task
+          if (figure) {
+            const last = (await jobs.imports()).find(row => row.path===path && row.revision===revision)
+            if (last) task = await jobs.status(last.id)
+            if (!/^[a-f0-9]{64}$/.test(asset) || !['ready','review','pending','failed'].includes(prior)) return reply({error:'请重新打开图片'})
+          } else {
+            task = args.jobId && await jobs.status(args.jobId)
+            const pages = Array.isArray(task?.report?.review) ? task.path===path && task.report.review : task?.report?.review?.[path]
+            if (task?.id!==args.jobId || !/[.]pdf$/i.test(path) || !Array.isArray(pages) || !pages.includes(page) || (task.report.revisions?.[path] || task.revision)!==revision) return reply({error:'请重新打开复核任务'})
+          }
+          if (busy() || jobs.snapshot()?.state==='进行中') return reply({error:'请等待当前任务完成'})
+          const correction = {page,previous,content:content.trim(),...(figure && {figure,asset,status:prior})}
+          // 人工校正只更新文本索引，远程向量服务仍需确认。
+          const channels = routeNames(config,'kb_save')
+          if (channels.length) {
+            const signature = createHash('sha256').update(JSON.stringify([op,path,revision,correction,channels])).digest('hex')
+            if (!consent) {
+              const token = randomUUID()
+              pendingRequest = {token,signature,expires:Date.now()+60000}
+              return reply({token,targets:['保存校正并更新索引 · '+path+' · 第 '+page+' 页',...channels]})
+            }
+            const pending = pendingRequest
+            pendingRequest = undefined
+            if (pending?.token!==consent || pending.signature!==signature || pending.expires<Date.now()) return reply({error:'请重新确认'})
+          }
+          try {
+            const result = await jobs.start('kb_import',{path,revision},{},{correction,reviewJobId:task?.reviewJobId || task?.id})
+            return reply({data:await jobs.status(result.jobId)})
+          } catch (error) {
+            return reply({error:error.code==='CONFLICT' || /冲突|版本/.test(error.message) ? '内容已更新，请重新打开后核对' : '保存失败，请检查任务与索引'})
+          }
+        }
+        if (op === 'figures' || op === 'figureImage') {
+          const {path, revision, figure} = args
+          check('kb_read', {path, ...(revision && {revision}), ...(figure && {figure})})
+          const data = await (await getWorker()).request('kb_figures',{path,revision,figure,mode:op === 'figureImage' ? 'image' : 'list'},request.signal)
+          return reply({data:{...data,path}})
+        }
         if (op === 'render' || op === 'original') {
           const { path, page, revision, offset } = args
           check('kb_read', { path, ...(page !== undefined && { page }), ...(revision && { revision }) })
@@ -274,7 +318,7 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
             return reply({ ok: true })
           } catch (err) {
             const safe = /^(该目录受保护|知识库目录无效|未找到知识库数据|设置已更新|知识库正在移除|当前设置只读)/
-            return reply({ error: safe.test(err.message) ? err.message : '操作失败，请检查目录权限和占用情况' })
+            return reply({ error: err.code === 'PARAMETER' || safe.test(err.message) ? err.message : '操作失败，请检查目录权限和占用情况' })
           }
         }
         if (op === 'importCancel') {
@@ -366,9 +410,7 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
               else if (features && !features.ocr) notices.push('当前仅在本机解析，扫描页可能无法搜索。可在文档解析中启用智能解析，或安装离线文字识别。')
             }
             if (waiting.some(item => usesVision(config, item.path) || config.parser === 'mineru')) {
-              notices.push('解析预算按每份文件单独计算：最多 ' + config.parseBudget + ' 次调用或上传分片；' + (config.parseAll ? '处理全部页面。' : '按配置选择需要增强的页面。'))
               if (waiting.some(item => usesVision(config, item.path))) {
-                notices.push('视觉模型每份文件最多输出 ' + config.outputBudget + ' 词元。')
                 if (config.reviewPreset) notices.push('管理页使用同一视觉模型进行单次复核；智能体预设复核请在对话中执行。')
               }
             }
@@ -425,8 +467,8 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
           const header = Buffer.from(frame.image.slice(0, 32), 'base64')
           const ratio = header.length >= 24 ? header.readUInt32BE(16) / header.readUInt32BE(20) : 1
           return reply({ data: { path: args.path, page: args.page, image: frame.image, suspects: frame.suspects, ratio,
-            revision: frame.revision || job.revision, pages: frame.pages || job.report.pages, reviewPages: pages,
-            text: frame.text, source: frame.source, issue: frame.issue || job.report.issues?.[args.page], localPDF: job.path === args.path && /[.]pdf$/i.test(args.path) && (planned || ['auto','local'].includes(config.parser) && job.report.engine === 'local') } })
+            revision: frame.revision || job.revision, pages: frame.pages || job.report.pages, reviewPages: pages, reviewJobId:job.reviewJobId || job.id,
+            text: frame.text, source: frame.source, editable:frame.review === true && !frame.blank && /[.]pdf$/i.test(args.path), issue: frame.source==='manual' ? '' : frame.issue || job.report.issues?.[args.page], localPDF: job.path === args.path && /[.]pdf$/i.test(args.path) && (planned || ['auto','local'].includes(config.parser) && job.report.engine === 'local') } })
         }
         if (op === 'cancel') {
           jobs.cancel(args.id)
@@ -571,9 +613,10 @@ export function managementRoute(config, getWorker, jobs = createJobs(config, get
         const targets = note ? [(op === 'kb_save' ? '新建笔记 · ' : '替换笔记 · ') + args.path] : []
         let info, selected
         if (op === 'kb_import') {
+          if (args.supplement && !(config.parser === 'smart' && config.imageUnderstanding)) return reply({error:'请先在智能解析中开启图片分离与智能理解'})
           if (!transcript && !planned && usesVision(config, args.path)) return reply({ error: '原件已保留，请在会话中使用视觉模型导入' })
           if (transcript) targets.push('VLM 全文转录 · 按阅读顺序提取文字和字段值，不重建表格。成功后更新所选页的索引，原件保持不变。')
-          targets.unshift((args.page ? '仅重新识别第 ' + args.page + ' 页' : args.refresh ? '重新解析全部页面' : '继续处理未完成或待复核页') + ' · ' + args.path + ' · 使用库内原件，无需重传')
+          targets.unshift((args.figure ? '重新理解图片' : args.supplement ? '补充图片理解' : args.page ? '仅重新识别第 ' + args.page + ' 页' : args.refresh ? '重新解析全部页面' : '继续处理未完成或待复核页') + ' · ' + args.path + ' · 使用库内原件，无需重传')
         }
         if (op === 'kb_reindex') targets.unshift(args.mode === 'rollback' ? '回退索引' : '重建索引')
         if (targets.length || channels.length) {

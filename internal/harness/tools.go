@@ -17,11 +17,13 @@ import (
 )
 
 type visualPage struct {
-	Edge   int
-	Tiles  []parser.Tile
-	Page   int
-	Text   string
-	Review bool
+	FigureIssue string
+	Figures     []parser.Figure
+	Edge        int
+	Tiles       []parser.Tile
+	Page        int
+	Text        string
+	Review      bool
 }
 type pageRef struct {
 	Key, Digest string
@@ -29,6 +31,10 @@ type pageRef struct {
 	Layout      bool
 }
 type args struct {
+	Correction                                                          *reviewEdit
+	Images, Supplement                                                  bool
+	Figure                                                              string
+	Descriptions                                                        []parser.FigureDescription
 	State, To                                                           string
 	Refresh                                                             bool
 	Jobs                                                                map[string]fileJob
@@ -150,8 +156,8 @@ func (c *Core) Run(ctx context.Context, method string, raw json.RawMessage) (any
 			return nil, err
 		}
 		return c.ingest(ctx, a)
-	case "kb_pdf_source":
-		return c.pdfSource(a)
+	case "kb_figures":
+		return c.figures(ctx, a)
 	case "kb_preview":
 		return c.preview(ctx, a)
 	case "kb_reindex":
@@ -267,6 +273,10 @@ func (c *Core) change(ctx context.Context, a args, create bool) (any, error) {
 func markdown(p string) bool  { return strings.EqualFold(path.Ext(p), ".md") }
 func supported(p string) bool { return markdown(p) || parser.Supported(p) }
 func (c *Core) read(ctx context.Context, a args) (any, error) {
+	if a.Figure != "" {
+		a.Mode = "detail"
+		return c.figures(ctx, a)
+	}
 	var text string
 	var e error
 	var b []byte
@@ -291,6 +301,11 @@ func (c *Core) read(ctx context.Context, a args) (any, error) {
 			return nil, e
 		}
 		r["versions"] = v
+		if a.Version == "" {
+			if doc, err := c.cachedFigures(a); err == nil && len(doc.Pages) > 0 {
+				r["figures"] = doc.Pages[0].Figures
+			}
+		}
 	} else {
 		if a.Version != "" {
 			return nil, errors.New("仅笔记支持历史版本")
@@ -306,14 +321,22 @@ func (c *Core) read(ctx context.Context, a args) (any, error) {
 		if a.Page > 0 {
 			text = ""
 			for _, pg := range doc.Pages {
-				if pg.Number == a.Page && !pg.Review {
-					text += pg.Text
+				if pg.Number == a.Page {
+					if !pg.Review {
+						text += pg.Text
+					}
+					if len(pg.Figures) > 0 {
+						r["figures"] = pg.Figures
+					}
+					if pg.Review {
+						continue
+					}
 					r["sheet"] = pg.Sheet
 					if pg.ContinuationReview != "" {
 						r["continuationReview"] = pg.ContinuationReview
 					}
 					if a.Details {
-						detail, _ := json.Marshal(result{"geometry": pg.Geometry, "regions": pg.Regions, "tables": pg.Tables, "merged": pg.Merged, "cells": pg.Cells, "headers": pg.Headers, "headerRows": pg.HeaderRows, "inherited": pg.Inherited, "images": pg.Images, "continuation": pg.Continuation, "layouts": pg.Layouts, "rowLines": pg.RowLines, "attachments": pg.Attachments, "topics": pg.Topics, "blocks": pg.Blocks, "reviewBlocks": pg.ReviewBlocks, "tableSpans": pg.TableSpans, "mergedRanges": pg.MergedRanges, "reviewCells": pg.ReviewCells})
+						detail, _ := json.Marshal(result{"figures": pg.Figures, "geometry": pg.Geometry, "regions": pg.Regions, "tables": pg.Tables, "merged": pg.Merged, "cells": pg.Cells, "headers": pg.Headers, "headerRows": pg.HeaderRows, "inherited": pg.Inherited, "images": pg.Images, "continuation": pg.Continuation, "layouts": pg.Layouts, "rowLines": pg.RowLines, "attachments": pg.Attachments, "topics": pg.Topics, "blocks": pg.Blocks, "reviewBlocks": pg.ReviewBlocks, "tableSpans": pg.TableSpans, "mergedRanges": pg.MergedRanges, "reviewCells": pg.ReviewCells})
 						if len(detail) <= 256<<10 {
 							r["details"] = json.RawMessage(detail)
 						} else {
@@ -322,7 +345,7 @@ func (c *Core) read(ctx context.Context, a args) (any, error) {
 					}
 				}
 			}
-			if text == "" {
+			if text == "" && r["figures"] == nil {
 				return nil, errors.New("指定页不存在或待复核")
 			}
 			r["page"] = a.Page

@@ -196,7 +196,7 @@ func extraChunks(d Document, p Page) ([]chunk, error) {
 			continue
 		}
 		seen[k] = true
-		add(Source{Kind: kind, Attachment: region.Attachment, Box: box}, region.Text, 0)
+		add(Source{Kind: kind, Attachment: region.Attachment, Box: box, Caption: region.Caption, Generated: kind == "caption" && !region.Manual, Manual: region.Manual, FigureContext: region.Context}, region.Text, 0)
 	}
 	return result, nil
 }

@@ -24,21 +24,11 @@ export async function testPdfRoutes(ctx, anchor, dir) {
       seen.push(mode)
       const blocks = options.messages[0].content
       const instruction = blocks[0].text
-      let result
-      if (mode === 'original') {
-        assert.equal(options.wekbgoPdf.mediaType, 'application/pdf')
-        assert.deepEqual(Buffer.from(options.wekbgoPdf.data, 'base64'), original)
-        assert.equal(blocks.length, 1)
-        const binding = instruction.match(/"binding":"([a-f0-9-]+)"/)[1]
-        result = { binding, pages: [1,2].map(page => ({ page, text: 'Inspection pump ' + page, review: false })) }
-        if (malformed) result.pages.pop()
-      } else {
-        assert.equal(mode, 'image')
-        assert.equal(options.wekbgoPdf, undefined)
-        assert.equal(blocks[1].type, 'image')
-        const page = Number(instruction.match(/当前页码 (\d+)/)[1])
-        result = { binding: instruction.split('binding=')[1], page, text: 'Inspection pump ' + page, review: false }
-      }
+      assert.notEqual(mode,'text')
+      assert.equal(options.wekbgoPdf, undefined)
+      assert.deepEqual(blocks.map(b=>b.type),['text','image'])
+      const page = Number(instruction.match(/当前页码 (\d+)/)[1])
+      const result = {binding:instruction.split('binding=')[1], page:malformed ? 0 : page, text:'Inspection pump ' + page,review:false}
       const text = JSON.stringify(result)
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text }
@@ -63,9 +53,7 @@ export async function testPdfRoutes(ctx, anchor, dir) {
   try {
     const load = () => run('kb_import', { path })
     await assert.rejects(load(), /未获批准/)
-    assert.match(reasons.at(-1), /发送完整 PDF 原件/)
-    assert.match(reasons.at(-1), /调用 1 次/)
-    assert.doesNotMatch(reasons.at(-1), /页图/)
+    assert.match(reasons.at(-1), /页图/)
     decision = 'allowed-once'
     change = true
     await assert.rejects(load(), /冲突|知识库操作失败/)
@@ -78,10 +66,10 @@ export async function testPdfRoutes(ctx, anchor, dir) {
     for (mode of Object.keys(modes)) {
       const report = await load()
       assert.ok(report.indexed)
-      assert.equal(report.calls, { original: 1, image: 2, text: 0 }[mode])
+      assert.equal(report.calls, { original: 2, image: 0, text: 0 }[mode])
       assert.equal(report.outputTokens, report.calls * 24)
       assert.deepEqual(report.usage, { inputTokens: report.calls * 35, outputTokens: report.calls * 24, inputReports: report.calls, outputReports: report.calls })
-      assert.match(reasons.at(-1), { original: /发送完整 PDF 原件/, image: /页图/, text: /本地解析/ }[mode])
+      assert.match(reasons.at(-1), { original: /页图/, image: /页图/, text: /本地解析/ }[mode])
       assert.match((await run('kb_read', { path, page: 2 })).content, /Inspection pump 2/)
     }
     if (process.env.WEKBGO_TEST_OCR) {
@@ -95,8 +83,8 @@ export async function testPdfRoutes(ctx, anchor, dir) {
       assert.ok(page.details.regions[0].confidence >= 0.75)
       console.log('纯文字会话扫描页本地 OCR 通过')
     }
-    assert.deepEqual(seen, ['original','original','image','image'])
-    console.log('DSH 原件、页图、本地文字、拒绝、原件变化和漏页通过')
+    assert.deepEqual(seen, ['original','original','original'])
+    console.log('DSH 声明支持 PDF 时也只发页图、本地文字、拒绝、原件变化和错页通过')
   } finally {
     agent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     unregister()
@@ -108,7 +96,7 @@ async function testWideTable(host, config, dir, agent, signal) {
   mkdirSync(root)
   const path = 'wide.pdf'
   copyFileSync(join(dir, path), join(root, path))
-  const settings = { ...defaults, ...config, root, parseAll: true, outputBudget: 8192, reviewPreset: '' }
+  const settings = { ...defaults, ...config, root, parseAll: true, reviewPreset: '' }
   const worker = await startWorker(await environment(host, settings))
   const jobs = createJobs(settings, async () => worker, host)
   try {
@@ -200,7 +188,7 @@ export async function testVision(ctx, agent, anchor, dir) {
   const reviewPreset = 'wekbgo-review'
   const release = await host.agentPresets.register({id:reviewPreset, plugins:[]})
   try {
-    const config = { parser:'vlm', parseBudget:4, outputBudget:1536, visionProvider:provider, visionModel:model, reviewPreset }
+    const config = { parser:'vlm', visionProvider:provider, visionModel:model, reviewPreset }
     async function sample(name, parser = 'vlm') {
       const image = readFileSync(join(dir, name + '.png')).toString('base64')
       let chart = false

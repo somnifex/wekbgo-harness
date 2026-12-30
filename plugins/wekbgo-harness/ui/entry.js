@@ -6,6 +6,21 @@ window.__ModuleLoader__.load({
     const { createElement: h, useState, useEffect, useRef, useSyncExternalStore } = require('react')
     // Lucide 图标数据随插件离线分发，许可见 lib/LUCIDE-LICENSE.txt。
     const icons = {
+      Image: [["rect",{"width":"18","height":"18","x":"3","y":"3","rx":"2","ry":"2"}],["circle",{"cx":"9","cy":"9","r":"2"}],["path",{"d":"m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"}]],
+      Images: [["path",{"d":"M18 22H4a2 2 0 0 1-2-2V6"}],["path",{"d":"m22 13-1.296-1.296a2.41 2.41 0 0 0-3.408 0L11 18"}],["circle",{"cx":"12","cy":"8","r":"2"}],["rect",{"width":"16","height":"16","x":"6","y":"2","rx":"2"}]],
+      ArrowLeft: [["path",{"d":"m12 19-7-7 7-7"}],["path",{"d":"M19 12H5"}]],
+      Download: [["path",{"d":"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"}],["polyline",{"points":"7 10 12 15 17 10"}],["line",{"x1":"12","x2":"12","y1":"15","y2":"3"}]],
+      LocateFixed: [["line",{"x1":"2","x2":"5","y1":"12","y2":"12"}],["line",{"x1":"19","x2":"22","y1":"12","y2":"12"}],["line",{"x1":"12","x2":"12","y1":"2","y2":"5"}],["line",{"x1":"12","x2":"12","y1":"19","y2":"22"}],["circle",{"cx":"12","cy":"12","r":"7"}],["circle",{"cx":"12","cy":"12","r":"3"}]],
+      ZoomIn: [["circle",{"cx":"11","cy":"11","r":"8"}],["line",{"x1":"21","x2":"16.65","y1":"21","y2":"16.65"}],["line",{"x1":"11","x2":"11","y1":"8","y2":"14"}],["line",{"x1":"8","x2":"14","y1":"11","y2":"11"}]],
+      ZoomOut: [["circle",{"cx":"11","cy":"11","r":"8"}],["line",{"x1":"21","x2":"16.65","y1":"21","y2":"16.65"}],["line",{"x1":"8","x2":"14","y1":"11","y2":"11"}]],
+      Maximize2: [["polyline",{"points":"15 3 21 3 21 9"}],["polyline",{"points":"9 21 3 21 3 15"}],["line",{"x1":"21","x2":"14","y1":"3","y2":"10"}],["line",{"x1":"3","x2":"10","y1":"21","y2":"14"}]],
+      ListChecks: [["path",{"d":"m3 17 2 2 4-4"}],["path",{"d":"m3 7 2 2 4-4"}],["path",{"d":"M13 6h8"}],["path",{"d":"M13 12h8"}],["path",{"d":"M13 18h8"}]],
+      Inbox: [["polyline",{"points":"22 12 16 12 14 15 10 15 8 12 2 12"}],["path",{"d":"M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"}]],
+      Files: [["path",{"d":"M20 7h-3a2 2 0 0 1-2-2V2"}],["path",{"d":"M9 18a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h7l4 4v10a2 2 0 0 1-2 2Z"}],["path",{"d":"M3 7.6v12.8A1.6 1.6 0 0 0 4.6 22h9.8"}]],
+      FileSpreadsheet: [["path",{"d":"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"}],["path",{"d":"M14 2v4a2 2 0 0 0 2 2h4"}],["path",{"d":"M8 13h2"}],["path",{"d":"M14 13h2"}],["path",{"d":"M8 17h2"}],["path",{"d":"M14 17h2"}]],
+      FileImage: [["path",{"d":"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"}],["path",{"d":"M14 2v4a2 2 0 0 0 2 2h4"}],["circle",{"cx":"10","cy":"12","r":"2"}],["path",{"d":"m20 17-1.296-1.296a2.41 2.41 0 0 0-3.408 0L9 22"}]],
+      Plus: [["path",{"d":"M5 12h14"}],["path",{"d":"M12 5v14"}]],
+      ChevronLeft: [["path",{"d":"m15 18-6-6 6-6"}]],
       Library: [["path",{"d":"m16 6 4 14"}],["path",{"d":"M12 6v14"}],["path",{"d":"M8 8v12"}],["path",{"d":"M4 4v16"}]],
       Folder: [["path",{"d":"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"}]],
       FolderPlus: [["path",{"d":"M12 10v6"}],["path",{"d":"M9 13h6"}],["path",{"d":"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"}]],
@@ -35,7 +50,14 @@ window.__ModuleLoader__.load({
         stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', fill: filled ? 'currentColor' : 'none' },
         icons[name].map(([tag, attrs], key) => h(tag, { ...attrs, key })))
     }
-    const button = (label, onClick, disabled = false) => h('button', { type: 'button', onClick, disabled }, label)
+    const actionIcons = {
+      返回:'ArrowLeft', 查看图片:'Images', 补充图片理解:'ScanText', 重新理解:'RefreshCw', 定位原页:'LocateFixed',
+      预览原件:'FileText', 预览页图:'FileImage', 识别文字:'ScanText', 编辑笔记:'Pencil', 移入回收站:'Trash2',
+      上一页:'ChevronLeft', 下一页:'ChevronRight', 放大:'ZoomIn', 缩小:'ZoomOut', 适应宽度:'Maximize2',
+      导入文件夹:'Folder', 新建笔记:'Plus', 查看任务:'ListChecks', 检索:'Search', 目录:'Folder',
+    }
+    const button = (label, onClick, disabled = false) => h('button', { type: 'button', onClick, disabled },
+      actionIcons[label] && icon(actionIcons[label],15), label)
     const panelId = 'wekbgo-harness'
     const rootExample = 'D:\\WeKnowledge\\项目资料 或 ~/WeKnowledge'
     class ManagementError extends Error {
@@ -88,6 +110,7 @@ window.__ModuleLoader__.load({
 // @include libraries
 // @include imports
 // @include workspace
+// @include figures
 // @include reader
 // @include review
 // @include manager
@@ -98,6 +121,9 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'configForms'],
       apply(ctx) {
+        ctx.slots.inject('conversation.chat.markdown.fence', () => ctx.slots.register({
+          name:'conversation.chat.markdown.fence', key:'wekbgo-image', id:panelId + '/image', inject: sessionId => ({sessionId}),
+        }, ChatFigure))
         ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
           name: 'conversation.input.left', id: panelId, order: 20, inject: sessionId => ({ sessionId }),
         }, ({ sessionId }) => sessionId && h(ChatLibraries, { key: sessionId, sessionId, store: ctx.configForms.get(panelId) })))

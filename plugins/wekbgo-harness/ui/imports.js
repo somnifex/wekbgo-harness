@@ -47,7 +47,7 @@
         async function refresh() {
           try { await queue.refresh(); warn('') }
           catch (err) { warn(err.message) }
-          if (!stopped) timer = setTimeout(refresh, phase === 'done' ? 1500 : 850)
+          if (!stopped) timer = setTimeout(refresh, document.hidden ? 10000 : phase === 'done' ? 5000 : 1200)
         }
         refresh()
         return () => { stopped = true; clearTimeout(timer) }
@@ -57,9 +57,9 @@
       if (state.recognition) {
         const { path, summary, canRemember } = state.recognition
         const decide = choice => queue.decide(choice).catch(err => warn(err.message))
-        return h(Modal, { title: '确认 AI 文字识别', className: 'wk-import wk-preview', close: () => decide('skip') },
+        return h(Modal, { title: '确认图文解析', className: 'wk-import wk-preview', close: () => decide('skip') },
           h('strong', null, name + ' · ' + path), summary.map((line,i) => h('p', { key: i }, line)),
-          h('small', null, '页图可能包含敏感信息，模型服务可能收费。记住后仅允许本库向该模型发送所选页图，可在文档解析中撤销。'),
+          h('small', null, '图片和关联文字可能包含敏感信息，模型服务可能收费。记住后仅限本库、当前模型和识别范围，可在文档解析中撤销。'),
           error && h('p', { role:'alert' }, error), h('footer', null,
             button('仅保存原件', () => decide('skip')), canRemember && button('允许并记住', () => decide('remember')),
             h('button', { type:'button', className:'wk-primary', onClick: () => decide('once') }, '仅允许本次')))
@@ -87,6 +87,8 @@
       const pages = Math.ceil(list.length / 50), current = Math.max(0, Math.min(page, pages - 1))
       const size = n => n == null ? '' : n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : n >= 1024 ? Math.ceil(n / 1024) + ' KB' : n + ' B'
       const bytes = rows.filter(row => row.state === 'waiting').reduce((sum, row) => sum + row.size, 0)
+      const stages = ['上传文件','解析内容','写入索引']
+      const stage = ready || uploading || phase === 'pending' ? 0 : done ? 3 : rows.some(row => row.stage === '向量化') ? 2 : 1
       const header = h('div', { className: 'wk-bar wk-import-head' },
         h('div', { className: 'wk-crumb' }, icon(ready ? 'Folder' : 'Upload', 18), h('strong', null, name)),
         ready && h('small', null, size(bytes)))
@@ -95,7 +97,7 @@
           type: 'button', key: label, 'aria-pressed': label === filter, onClick: () => { choose(label); turn(0) } }, label, h('small', null, items.length)))),
         h('ul', { key: 'list', className: 'wk-import-list' }, list.slice(current * 50, current * 50 + 50).map((row, i) => h('li', { key: row.index ?? row.path + i },
           icon('FileText', 17), h('div', null, h('span', { title: row.path }, row.path),
-            h('small', null, [size(row.size), row.error?.stage, row.error?.code, row.reason, row.total && row.done + ' / ' + row.total].filter(Boolean).join(' · '))),
+            h('small', null, [size(row.size), row.error?.stage, row.reason, row.total && row.done + ' / ' + row.total].filter(Boolean).join(' · '))),
           inspect && row.jobId && ['failed','review'].includes(row.state) ? button(row.state === 'review' ? '查看复核' : '查看任务', () => { fold(true); inspect(item.root, row.jobId) }) : h('span', { className: 'wk-status ' + row.state }, row.state === 'uploading' ? Math.round(row.loaded / row.size * 100) + '%' : row.stage || (row.saved && row.state === 'waiting' ? '已上传' : importLabels[row.state])),
           done && retryable(row) && tool('RefreshCw', '重试 ' + row.path, () => queue.retry(row.index))))),
         pages > 1 && h('div', { key: 'pages', className: 'wk-bar wk-pages' }, button('上一页', () => turn(current - 1), current === 0),
@@ -117,6 +119,7 @@
           h('span', { role: 'status', 'aria-atomic': true }, summary),
           done && rows.some(retryable) && button('重试未成功项', () => queue.start(true)),
           phase === 'pending' ? button('结束上传并处理已保存项', () => queue.finishUpload().catch(err => warn(err.message))) : done ? button('关闭结果', queue.dismiss) : button('取消剩余导入', () => queue.cancel())),
+        !done && h('ol',{className:'wk-import-steps','aria-label':'导入步骤'}, stages.map((label,i)=>h('li',{key:label,'aria-current':i === stage ? 'step' : undefined,className:i < stage ? 'is-complete' : ''},h('span',null,i+1),label))),
         (error || state.warning) && h('output', { role: 'alert' }, error || state.warning),
         !folded && content)
     }

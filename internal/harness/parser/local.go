@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -34,7 +35,7 @@ func (b *limitedOutput) Write(p []byte) (int, error) {
 func (b *limitedOutput) Bytes() []byte { return b.buf.Bytes() }
 func localEnv() []string {
 	var env []string
-	for _, k := range []string{"PATH", "ProgramFiles", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP", "WINDIR", "LANG", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TESSDATA_PREFIX", "WEKBGO_SHEET_ROWS", "WEKBGO_READER_LIB"} {
+	for _, k := range []string{"PATH", "ProgramFiles", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP", "WINDIR", "LANG", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TESSDATA_PREFIX", "WEKBGO_SHEET_ROWS", "WEKBGO_FIGURES", "WEKBGO_READER_LIB"} {
 		if v := os.Getenv(k); v != "" {
 			env = append(env, k+"="+v)
 		}
@@ -164,7 +165,7 @@ func (pool *readerPool) run(ctx context.Context, py, format string, data []byte,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if pool.current != nil && pool.current.py != py {
+	if p := pool.current; p != nil && (p.py != py || !slices.Equal(p.cmd.Env, localEnv())) {
 		pool.stop()
 	}
 	if pool.current == nil {

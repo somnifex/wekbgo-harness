@@ -23,6 +23,7 @@ export async function visionModels(llm, signal) {
 
 // 选择接收方不会发送样张。显式指定失效时不擅自更换服务商。
 export async function resolveVisionRoute(host, cfg, agent, signal) {
+  if (cfg.visionConnection === 'compatible') return { provider: 'compatible:' + new URL(cfg.visionUrl).origin, model: cfg.visionModel }
   const fixed = cfg.visionProvider || cfg.visionSelection === 'fixed'
   const current = agent?.model?.current()
   async function inspect(route) {

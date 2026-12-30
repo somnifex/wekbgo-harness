@@ -169,6 +169,13 @@ func split(d Document) ([]chunk, error) {
 			}
 		}
 		emit()
+		for k := len(out) - 1; k >= 0 && out[k].Page == p.Page; k-- {
+			for _, r := range p.Regions {
+				if r.Kind == "caption" && r.Attachment != "" && !r.Review && ((r.Offset >= out[k].Start && r.Offset < out[k].End) || (r.Caption != "" && strings.Contains(out[k].Snippet, r.Caption))) {
+					out[k].Source.Related = append(out[k].Source.Related, r.Attachment)
+				}
+			}
+		}
 		extra, e := extraChunks(d, p)
 		if e != nil {
 			return nil, e

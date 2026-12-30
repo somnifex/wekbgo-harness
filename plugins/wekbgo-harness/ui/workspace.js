@@ -65,7 +65,7 @@
         const stats = overview.find(item => item.root === row.root)?.stats
         return h('article', { key: row.root, className: 'wk-card' },
           h('button', { className: 'wk-link', type: 'button', disabled: busy, onClick: () => enter(row), 'aria-label': '打开 ' + row.name, title: row.root },
-            h('strong', null, icon('Folder'), h('span', null, row.name)),
+            h('span',{className:'wk-folder'},icon('Folder',22)), h('strong', null, h('span', null, row.name)),
             h('span', { className: 'wk-summary' }, row.description || row.root),
             h('small', null, icon('Database', 14), stats ? stats.count + ' 份文档' + (stats.updated ? ' · 更新于 ' + new Date(stats.updated).toLocaleDateString('zh-CN') : '') : '本地知识库', !stats && !!row.opened && h('time', null, new Date(row.opened).toLocaleDateString('zh-CN')))),
           h('div', { className: 'wk-tools' },
@@ -81,11 +81,11 @@
         const collapsed = !!(!keyword && folded[label])
         return h('section', null, h('button', { type: 'button', className: 'wk-group', 'aria-expanded': !collapsed,
           onClick: () => fold({ ...folded, [label]: !collapsed }), disabled: !!keyword }, label, ' ', rows.length, icon(collapsed ? 'ChevronRight' : 'ChevronDown', 14)),
-          !collapsed && h('div', { className: 'wk-grid' }, rows.map(card)))
+          !collapsed && h('div', { className: 'wk-shelf' }, rows.map(card)))
       }
       const activeCount = overview.filter(row => ['进行中','后台解析','正在上传','正在整理文件'].includes(row.state)).length
       const gear = h('div', { className: 'wk-tools' },
-        button('任务中心' + (activeCount ? ' · ' + activeCount : ''), () => showCenter(true)),
+        h('button',{type:'button',onClick:()=>showCenter(true)},icon('ListChecks'), '任务中心' + (activeCount ? ' · ' + activeCount : '')),
         tool('Settings', '知识库设置', () => configure({ scopeRoot:opened && current ? current.root : '', section:'基本信息' }), busy))
       return h('div', { className: 'wk-app wk-panel' }, h('style', null, css),
         h('div', { className: 'wk-content' },
@@ -93,24 +93,23 @@
           opened && current ? h('div', null,
             h('header', { className: 'wk-bar' }, h('div', { className: 'wk-crumb' },
               h('button', { type: 'button', onClick: () => open(null) }, icon('Library', 20), '知识库'), icon('ChevronRight'), h('h2', null, current.name)), gear),
-            h('p', { className: 'wk-muted' }, current.root),
-            h(Manager, { openRecognitionSettings: () => configure({ scopeRoot:current.root, section:'文档解析' }), key: current.root, root: current.root, name: current.name, imports, taskView, pageSize: value.listPageSize, full: true, compatible: value.parser === 'mineru' && value.mineruMode === 'compatible' })) :
+            h('p', { className: 'wk-muted wk-path',title:current.root }, current.root),
+            h(Manager, { settingsRevision:revision, openRecognitionSettings: () => configure({ scopeRoot:current.root, section:'文档解析' }), key: current.root, root: current.root, name: current.name, imports, taskView, pageSize: value.listPageSize, full: true, compatible: value.parser === 'mineru' && value.mineruMode === 'compatible' })) :
           h('div', null,
             h('header', { className: 'wk-bar' }, h('h1', null, icon('Library', 24), '知识库'),
               h('div', { className: 'wk-tools' }, gear,
                 h('select', { 'aria-label': '排序', value: order, onChange: e => sort(e.target.value) }, ['最近访问','名称'].map(v => h('option', { key: v, value: v }, '排序 · ' + v))),
                 h('button', { className: 'wk-primary', type: 'button', disabled, onClick: () => editor(null) }, icon('FolderPlus'), '新建知识库'))),
-            h('div', { className: 'wk-bar wk-filter' },
+            h('div', { className: 'wk-bar wk-filter wk-directory-filter' },
               h('div', { className: 'wk-segments' }, Object.entries(groups).map(([name, rows]) => h('button', { type: 'button', key: name,
                 'aria-pressed': scope === name, onClick: () => filter(name) }, name, h('small', null, rows.length)))),
               h('label', { className: 'wk-search' }, icon('Search'), h('input', { type: 'search', placeholder: '搜索', 'aria-label': '搜索知识库', value: query, onChange: e => search(e.target.value) }))),
             !edit && error && h('output', { role: 'alert' }, error),
             section('置顶', shown.filter(item => item.pinned)), section('我的知识库', shown.filter(item => !item.pinned)),
-            !shown.length && h('div', { className: 'wk-empty' }, icon('Search', 24), keyword ? '未找到匹配的知识库' : scope === '全部' ? '暂无知识库。新建知识库后添加资料，处理完成即可检索。' : '暂无' + scope + '知识库',
+            !shown.length && h('div', { className: 'wk-empty' }, icon('Search', 24), keyword ? '未找到匹配的知识库' : scope === '全部' ? '暂无知识库' : '暂无' + scope + '知识库',
               (keyword || scope !== '全部') && button('查看全部', () => { filter('全部'); search('') })),
             edit && h(LibraryEditor, { ctx, row: edit.row, close, busy, error, save })),
           center && h(Modal, { title: '任务中心', close: () => showCenter(false) },
-            h('p', { className: 'wk-muted' }, '本次运行中每个知识库的最近任务。打开相应知识库可查看导入清单和历史结果。'),
             h('input',{ type:'search', placeholder:'按知识库或文件名筛选', 'aria-label':'查找知识库任务', value:taskQuery, onChange:e=>findTask(e.target.value) }),
             h('select', { 'aria-label':'按任务状态筛选知识库', value: taskFilter, onChange: e => filterTasks(e.target.value) },
               ['','进行中','待处理','失败','已完成'].map(v => h('option', {key:v,value:v}, v || '全部状态'))),

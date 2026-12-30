@@ -31,7 +31,7 @@
         h('small', null, [info.local ? '本库指定策略' : '继承全局模型', parser === 'smart' ? '智能解析' : 'AI 优先', quality[info.quality], offline[info.offline]].join(' · ')))
     }
     const presets = {
-      fast:{ visionEdge:1536, parseBudget:16, outputBudget:65536, recognitionScope:'scan' },
-      balanced:{ visionEdge:2200, parseBudget:32, outputBudget:131072, recognitionScope:'complex' },
-      precise:{ visionEdge:3072, parseBudget:128, outputBudget:524288, recognitionScope:'complex' },
+      fast:{ visionEdge:1536, recognitionScope:'scan' },
+      balanced:{ visionEdge:2200, recognitionScope:'complex' },
+      precise:{ visionEdge:3072, recognitionScope:'complex' },
     }

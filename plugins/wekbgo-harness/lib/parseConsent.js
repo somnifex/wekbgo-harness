@@ -2,7 +2,7 @@
 export function grantKey(config, route) {
   if (!config.registration || !route?.provider || !route.model) return
   return JSON.stringify(['page-recognition-v1', config.registration, config.root, route.provider, route.model,
-    config.parser, config.visionSelection, config.visionProvider, config.visionModel, config.recognitionScope])
+    config.visionConnection, config.visionUrl, config.visionCredential, config.parser, config.visionSelection, config.visionProvider, config.visionModel, config.recognitionScope, config.imageUnderstanding ? 'figures-context-v1' : 'pages'])
 }
 
 export function pageConsent(config, libraries, save) {

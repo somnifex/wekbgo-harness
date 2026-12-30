@@ -166,7 +166,7 @@ test('本库只改质量时不会保存全局固定模型，撤销覆盖保留�
   input(page.draw(),'recognitionQuality').props.onChange({target:{value:'precise'}})
   await save()
   const saved = value.libraries[0].recognition
-  assert.equal(saved.parseBudget,128)
+  assert.equal(saved.parseBudget,undefined)
   assert.equal(saved.visionModel,undefined)
   assert.equal(saved.parser,undefined)
   assert.equal(saved.keepImages,false)

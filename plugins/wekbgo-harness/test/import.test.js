@@ -357,3 +357,49 @@ test('笔记写入确认与内容绑定，原件已存但索引失败时保留�
   assert.equal(api.calls.filter(row => row.op === 'kb_save').length,1)
   assert.ok((await api.raw('kb_save',args,{ consent })).error)
 })
+
+test('人工校正绑定任务及版本，跳过进度可撤销，正文不写入任务记录', async () => {
+  const api = fixture({}, (op, args) => {
+    if (op === 'kb_import') return {indexed:true,pages:3,review:args.correction?[1]:[1,2]}
+    if (op === 'kb_render') return {image:'aW1hZ2U=',review:true}
+  })
+  await api.init()
+  let state
+  const queue = createImportQueue({ request:api.request, signal:new AbortController().signal, change:v=>{state=v} })
+  await queue.prepare([file('泵.pdf')]); await queue.start(); await settle(queue,()=>state)
+  const {id:jobId,path,revision} = await api.request('status')
+  const mark = {path,revision,jobId,page:1}
+  await api.request('reviewMarks',{...mark,mode:'跳过'})
+  const data = {...mark,page:2,previous:'',content:'人工录入的正文'}
+  for (const bad of [{page:3},{revision:'1'.repeat(64)},{jobId:crypto.randomUUID()},{content:' '},{content:'字'.repeat(20001)}]) {
+    assert.ok((await api.raw('saveCorrection',{...data,...bad})).error)
+  }
+  assert.ok((await api.raw('saveCorrection',data,{session:'other'})).error)
+  const task = await api.request('saveCorrection',data)
+  assert.equal(task.calls,0)
+  assert.equal(task.reviewJobId,jobId)
+  assert.equal(api.calls.filter(row=>row.op==='kb_import' && row.correction).length,1)
+  assert.ok(!JSON.stringify(api.calls.filter(row=>row.op==='kb_record')).includes(data.content))
+  await api.restart()
+  const frame = await api.request('review',{path,id:task.id,page:1})
+  assert.equal(frame.reviewJobId,jobId)
+  assert.equal(frame.editable,true)
+  assert.equal((await api.request('reviewMarks',{...mark,mode:'查看'})).marks[1],'跳过')
+  assert.equal((await api.request('reviewMarks',{...mark,mode:'撤销'})).marks[1],'查看')
+})
+
+test('人工修改图片只确认远程向量化，授权不可换内容或重复使用', async () => {
+  const api = fixture({parser:'smart',embeddingProvider:'openai',embeddingUrl:'https://example.org/v1'})
+  await api.init()
+  const data = {path:'资料/泵.pdf',revision:'1'.repeat(64),page:1,figure:'p1-f1',asset:'2'.repeat(64),status:'review',previous:'',content:'蓝色水泵'}
+  const first = await api.raw('saveCorrection',data)
+  assert.equal(first.targets.length,2)
+  assert.match(first.targets[1],/向量化资料正文/)
+  assert.ok((await api.raw('saveCorrection',{...data,content:'已更改'},{consent:first.token})).error)
+  assert.ok(!api.calls.some(row=>row.op==='kb_import'))
+  const {token:consent} = await api.raw('saveCorrection',data)
+  const response = await api.raw('saveCorrection',data,{consent})
+  assert.equal(response.data.calls,0)
+  assert.ok((await api.raw('saveCorrection',data,{consent})).error)
+  assert.equal(api.calls.filter(row=>row.op==='kb_import').length,1)
+})

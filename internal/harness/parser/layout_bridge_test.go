@@ -150,7 +150,7 @@ func TestServicePreflightAndIsolation(t *testing.T) {
 		}
 	}
 	t.Setenv("WEKBGO_ROOT", t.TempDir())
-	o := Options{Mode: "mineru", MinerUMode: "compatible", LayoutMode: "service", AllowRemote: true, Endpoint: "https://example.invalid", AllPages: true, MaxRequests: 4}
+	o := Options{Mode: "mineru", MinerUMode: "compatible", LayoutMode: "service", AllowRemote: true, Endpoint: "https://example.invalid", AllPages: true}
 	o.Authorize = func(hash, address string, n int) bool { return address == o.Endpoint }
 	a := Artifact{Hash: "doc", Pages: []Page{{Number: 1}}}
 	if err := enhance(t.Context(), &a, "doc.png", nil, o); err == nil || err.Error() != "页面外发未授权" || requests != 6 {

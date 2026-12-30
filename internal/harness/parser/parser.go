@@ -13,7 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
+
 	"strings"
 	"unicode/utf8"
 )
@@ -24,11 +24,6 @@ const maxPages = 2000
 
 var ErrReview = errors.New("无可检索正文，请复核扫描页或启用图像识别")
 
-// BudgetError 保留首次因预算不足而未处理的原页。零表示尚未确定页码。
-type BudgetError struct{ Page int }
-
-func (BudgetError) Error() string { return "解析预算已用尽" }
-
 var ErrLimit = errors.New("文档超出解析限制")
 var ErrFormat = errors.New("文档格式不支持或内容损坏")
 
@@ -38,7 +33,6 @@ type Options struct {
 	Endpoint, Model, Key         string
 	InsecureTLS                  bool
 	AllowRemote, AllPages        bool
-	MaxRequests                  int
 	Authorize                    func(hash, service string, page int) bool
 }
 
@@ -68,6 +62,10 @@ type SuspectCell struct {
 }
 
 type Page struct {
+	FigureIssue        string                 `json:"figureIssue,omitempty"`
+	FigureScan         bool                   `json:"figureScan,omitempty"`
+	Detect             bool                   `json:"detect,omitempty"`
+	Figures            []Figure               `json:"figures,omitempty"`
 	Source             string                 `json:"source,omitempty"`
 	Issue              string                 `json:"issue,omitempty"`
 	Suspects           []SuspectCell          `json:"suspects,omitempty"`
@@ -127,8 +125,7 @@ func FromEnv() Options {
 	if mode == "vlm" {
 		prefix = "WEKBGO_VLM_"
 	}
-	budget, _ := strconv.Atoi(os.Getenv("WEKBGO_PARSE_BUDGET"))
-	return Options{Mode: mode, LayoutMode: os.Getenv("WEKBGO_MINERU_LAYOUT"), MinerUMode: os.Getenv("WEKBGO_MINERU_MODE"), Endpoint: os.Getenv(prefix + "URL"), Model: os.Getenv(prefix + "MODEL"), Key: os.Getenv(prefix + "KEY"), InsecureTLS: os.Getenv("WEKBGO_MINERU_INSECURE_TLS") == "true", AllPages: os.Getenv("WEKBGO_PARSE_ALL") == "true", AllowRemote: os.Getenv("WEKBGO_ALLOW_REMOTE_PARSE") == "true", MaxRequests: budget}
+	return Options{Mode: mode, LayoutMode: os.Getenv("WEKBGO_MINERU_LAYOUT"), MinerUMode: os.Getenv("WEKBGO_MINERU_MODE"), Endpoint: os.Getenv(prefix + "URL"), Model: os.Getenv(prefix + "MODEL"), Key: os.Getenv(prefix + "KEY"), InsecureTLS: os.Getenv("WEKBGO_MINERU_INSECURE_TLS") == "true", AllPages: os.Getenv("WEKBGO_PARSE_ALL") == "true", AllowRemote: os.Getenv("WEKBGO_ALLOW_REMOTE_PARSE") == "true"}
 }
 
 func ext(name string) string { return strings.ToLower(strings.TrimPrefix(filepath.Ext(name), ".")) }
@@ -209,9 +206,6 @@ func Parse(ctx context.Context, name string, data []byte, options ...Options) (A
 	if o.MinerUMode == "" {
 		o.MinerUMode = "compatible"
 	}
-	if o.MaxRequests <= 0 {
-		o.MaxRequests = 32
-	}
 	a := Artifact{Version: 1, Hash: fmt.Sprintf("%x", sha256.Sum256(data)), Engine: "local"}
 	switch o.Mode {
 	case "auto", "local", "vlm", "mineru":
@@ -225,6 +219,9 @@ func Parse(ctx context.Context, name string, data []byte, options ...Options) (A
 				return a, err
 			}
 			return a.Finalize(ctx)
+		}
+		if format == "pdf" {
+			return a, errors.New("此接口要求 PDF 原件，请改用智能解析或 MinerU 图片兼容接口")
 		}
 		if !o.AllPages || !o.allowed(a.Hash, 0) {
 			return a, errors.New("完整文档解析需要明确授权原件上传")
@@ -326,7 +323,7 @@ func (a Artifact) Finalize(ctx context.Context) (Artifact, error) {
 		}
 	}
 	a.Text = buf.String()
-	if a.Text == "" {
+	if a.Text == "" && !a.HasDescriptions() {
 		return a, ErrReview
 	}
 	return a, ctx.Err()

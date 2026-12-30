@@ -1,3 +1,4 @@
+import { requestDefaults, validateRequestSettings } from './visionRequest.js'
 import { mergeRecognition, recognitionFields } from './recognitionSettings.js'
 import { checkLayout } from './worker.js'
 import { modelFiles } from './model.js'
@@ -8,7 +9,8 @@ import { access, stat, constants, realpath, opendir, open, unlink, mkdtemp, rmdi
 import { isAbsolute, join, normalize, dirname, relative, sep } from 'node:path'
 
 export const defaults = {
-  configVersion: 1, listPageSize: 50, outputBudget: 131072, root: '~/WeKnowledge', windowsCompatibility: false, parser: 'auto', keepImages: true, keepTables: true, parseAll: false, parseBudget: 32,
+  ...requestDefaults,
+  configVersion: 1, listPageSize: 50, imageUnderstanding: false, root: '~/WeKnowledge', windowsCompatibility: false, parser: 'auto', keepImages: true, keepTables: true, parseAll: false,
   mineruLayout: 'auto', mineruMode: 'compatible', mineruUrl: '', mineruModel: 'MinerU-4.0', mineruCredential: '',
   mineruSkipTlsVerify: true,
   librariesInitialized: false,
@@ -22,6 +24,8 @@ export const defaults = {
 }
 
 export const choices = {
+  visionConnection: ['host','compatible'], visionThinking: ['off','low','follow'],
+  visionThinkingFormat: ['enable_thinking','chat_template_kwargs','thinking','reasoning_effort','custom'],
   visionSelection: ['auto','current','fixed'], recognitionScope: ['scan','complex','all'],
   recognitionQuality: ['fast','balanced','precise','custom'], offlineOcr: ['off','prefer','fallback'],
   parser: ['smart','auto', 'local', 'mineru', 'vlm'],
@@ -60,7 +64,7 @@ export function routeNames(config, method, args = {}) {
     if (args.probe === 'embedding') return ['向量检测 · 两次样张 · ' + (['local','bge'].includes(config.embeddingProvider) ? '本地' : endpoint('embedding'))]
     if (config.parser !== 'mineru' || config.mineruMode !== 'compatible') throw new Error('请先配置 MinerU 兼容接口')
     const limit = { basic: 2, full: 5, table: 1, formula: 1, image: 1 }[args.probe]
-    if (!limit || limit > config.parseBudget) throw new Error('检测次数超出限制')
+    if (!limit) throw new Error('检测次数超出限制')
     return ['合成样张 · 最多 ' + limit + ' 次 · ' + endpoint('mineru')]
   }
   const targets = []
@@ -74,7 +78,8 @@ export function routeNames(config, method, args = {}) {
       if (config.mineruLayout === 'service') targets.push('版面分析 · ' + endpoint('layout'))
       if (config.mineruLayout === 'vision') targets.push('版面分析 · ' + (config.visionModel || '当前视觉模型'))
     }
-    else targets.push('上传完整原件 · ' + (config.mineruMode === 'cloud' ? cloud : endpoint('mineru')))
+    else if (/[.]pdf$/i.test(args.path)) throw new Error('此接口要求 PDF 原件，请改用智能解析或 MinerU 图片兼容接口')
+    else targets.push('上传图片 · ' + (config.mineruMode === 'cloud' ? cloud : endpoint('mineru')))
   }
   if (method === 'kb_import' && config.parser === 'vlm' && !config.splitDelivery) {
     targets.push('页图 · ' + (config.visionModel || '当前视觉模型'))
@@ -158,9 +163,9 @@ export async function validateSettings(host, config, patch, signal, row) {
   if (candidate.parser === 'mineru' && candidate.mineruMode === 'cloud' && !candidate.mineruCredential) throw new Error('找不到所选凭据')
   if (candidate.parser === 'smart' || candidate.parser === 'vlm' || compatible && candidate.mineruLayout === 'vision') {
     const { visionProvider, visionModel } = candidate
-    if (candidate.visionSelection === 'fixed' && !visionProvider) throw new Error('请选择指定的视觉模型')
-    if (!!visionProvider !== !!visionModel) throw new Error('请同时填写提供方和视觉模型')
-    if (visionProvider) {
+    if (candidate.visionConnection !== 'compatible' && candidate.visionSelection === 'fixed' && !visionProvider) throw new Error('请选择指定的视觉模型')
+    if (candidate.visionConnection !== 'compatible' && !!visionProvider !== !!visionModel) throw new Error('请同时填写提供方和视觉模型')
+    if (candidate.visionConnection !== 'compatible' && visionProvider) {
       const info = await host.llm?.resolveModelInfo(visionProvider, visionModel, signal)
       if (!info?.inputModalities?.includes('image')) throw new Error('请选择支持图片的模型')
     }
@@ -171,15 +176,15 @@ export async function validateSettings(host, config, patch, signal, row) {
 }
 
 export async function environment(ctx, config, checkOnly = false) {
+  validateRequestSettings({ ...requestDefaults, ...config })
+  if (config.visionCredential && checkOnly && !(await ctx.credentials?.describe(config.visionCredential))?.configured) throw new Error('找不到所选凭据')
   if (config.configVersion !== 1) throw new Error('配置版本不兼容')
-  if (!Number.isSafeInteger(config.outputBudget) || config.outputBudget < 256 || config.outputBudget > 2097152) throw new Error('输出预算无效')
   const env = {}
   if (config.windowsCompatibility === true) env.WEKBGO_WINDOWS_COMPATIBILITY = '1'
   for (const k of ['PATH','ProgramFiles','SYSTEMROOT','WINDIR','TMPDIR','TMP','TEMP','HOME','USERPROFILE','LOCALAPPDATA','APPDATA','LANG','TESSDATA_PREFIX','WEKBGO_PYTHON','WEKBGO_EMBEDDING_PYTHON','WEKBGO_SHEET_ROWS']) {
     if (process.env[k]) env[k] = process.env[k]
   }
   const root = libraryRoot(config.root)
-  if (!Number.isSafeInteger(config.parseBudget) || config.parseBudget < 1 || config.parseBudget > 512) throw new Error('解析次数须为 1 至 512')
   for (const [key, values] of Object.entries(choices)) if (!values.includes(config[key])) throw new Error('配置项无效')
   async function channel(kind) {
     const prefix = 'WEKBGO_' + kind.toUpperCase()
@@ -244,9 +249,9 @@ export async function environment(ctx, config, checkOnly = false) {
   if (config.rerank) await channel('rerank')
   if (['smart','vlm'].includes(config.parser) && config.offlineOcr === 'off') env.WEKBGO_NATIVE_ONLY = 'true'
   env.WEKBGO_PARSER = ['smart','vlm'].includes(config.parser) ? 'local' : config.parser
-  env.WEKBGO_KEEP_IMAGES = String(config.keepImages !== false)
+  env.WEKBGO_FIGURES = String(config.parser === 'smart' && !!config.imageUnderstanding)
+  env.WEKBGO_KEEP_IMAGES = String(config.keepImages !== false || env.WEKBGO_FIGURES === 'true')
   env.WEKBGO_KEEP_TABLES = String(config.keepTables !== false)
-  env.WEKBGO_PARSE_BUDGET = String(config.parseBudget)
   env.WEKBGO_PARSE_ALL = String(config.parseAll)
   if (config.parser === 'mineru') {
     env.WEKBGO_MINERU_MODE = config.mineruMode

@@ -14,8 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
-	"os/exec"
+
 	"slices"
 	"strconv"
 	"strings"
@@ -33,25 +32,9 @@ func enhance(ctx context.Context, a *Artifact, name string, data []byte, o Optio
 		if !o.allowed(a.Hash, n) {
 			return errors.New("页面外发未授权")
 		}
-		if o.MaxRequests <= 0 {
-			return BudgetError{Page: n}
-		}
-		o.MaxRequests--
+
 		progress.Report(ctx, progress.Event{Stage: "解析", Done: max(0, n-1), Total: len(a.Pages), Calls: 1})
 		return nil
-	}
-	if os.Getenv("WEKBGO_ROOT") == "" && o.LayoutMode != "vision" && o.LayoutMode != "page" && o.Mode == "mineru" && o.AllPages && ext(name) == "pdf" && len(a.Pages) <= 200 {
-		_, infoErr := exec.LookPath("pdfinfo")
-		_, renderErr := exec.LookPath("pdftoppm")
-		if infoErr == nil && renderErr == nil {
-			pages, err := compatible(layoutContext(ctx, o.LayoutMode, 0, reserve), data, a.Hash, "pdf", o, reserve)
-			if err != nil {
-				return err
-			}
-			a.Pages = pages
-			a.Engine = "mineru/compatible"
-			return nil
-		}
 	}
 	cache, err := openCheckpoints(ctx, a.Hash, o)
 	if err != nil {
@@ -82,9 +65,7 @@ func enhance(ctx context.Context, a *Artifact, name string, data []byte, o Optio
 			a.Engine = o.Mode
 			continue
 		}
-		if o.MaxRequests <= 0 {
-			return BudgetError{Page: p.Number}
-		}
+
 		png, e := Render(ctx, name, data, p.Number)
 		if e != nil {
 			return e
@@ -140,6 +121,9 @@ func enhance(ctx context.Context, a *Artifact, name string, data []byte, o Optio
 }
 
 func compatible(ctx context.Context, data []byte, digest, format string, o Options, reserve func(int) error) ([]Page, error) {
+	if format != "png" || http.DetectContentType(data) != "image/png" {
+		return nil, ErrFormat
+	}
 	if o.Model == "" {
 		o.Model = "MinerU-4.0"
 	}
@@ -159,6 +143,9 @@ func compatible(ctx context.Context, data []byte, digest, format string, o Optio
 }
 
 func vision(ctx context.Context, png []byte, n int, o Options, tile ...string) (Page, error) {
+	if len(png) < 8 || !bytes.HasPrefix(png, []byte("\x89PNG\r\n\x1a\n")) {
+		return Page{}, ErrFormat
+	}
 	endpoint := strings.TrimSuffix(strings.TrimRight(o.Endpoint, "/"), "/chat/completions") + "/chat/completions"
 	u, e := url.Parse(endpoint)
 	if e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || o.Model == "" || !(u.Scheme == "https" || u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost" || u.Hostname() == "::1")) {
@@ -219,6 +206,9 @@ func vision(ctx context.Context, png []byte, n int, o Options, tile ...string) (
 }
 
 func miner(ctx context.Context, format string, b []byte, o Options) ([]Page, error) {
+	if format == "pdf" || !strings.HasPrefix(http.DetectContentType(b), "image/") {
+		return nil, ErrFormat
+	}
 	req := &types.ReadRequest{FileContent: b, FileName: "document." + format, FileType: format}
 	var r *types.ReadResult
 	var e error
@@ -230,13 +220,11 @@ func miner(ctx context.Context, format string, b []byte, o Options) ([]Page, err
 		if !o.AllPages || !o.allowed(digest, 0) {
 			return errors.New("原件上传未授权")
 		}
-		if o.MaxRequests <= 0 {
-			return BudgetError{Page: first}
-		}
+
 		if last > maxPages {
 			return ErrLimit
 		}
-		o.MaxRequests--
+
 		progress.Report(ctx, progress.Event{Stage: "解析", Done: first - 1, Calls: 1})
 		return nil
 	}
@@ -260,33 +248,17 @@ func miner(ctx context.Context, format string, b []byte, o Options) ([]Page, err
 		}
 		reader := docparser.NewMinerUCloudReader(map[string]string{"mineru_api_key": o.Key, "mineru_cloud_model": o.Model})
 		reader.BeforeUpload = reserve
-		if _, err := exec.LookPath("qpdf"); format == "pdf" && err != nil {
-			pages, chunks, err := cloudParts(ctx, b)
-			if err != nil {
-				return nil, err
-			}
-			r, e = reader.ReadPDFParts(ctx, req, pages, chunks)
-		} else {
-			r, e = reader.Read(ctx, req)
-		}
+		r, e = reader.Read(ctx, req)
 	default:
 		return nil, errors.New("未知 MinerU 接入方式")
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	var exhausted BudgetError
-	if errors.As(e, &exhausted) {
-		return nil, exhausted
-	}
 	if e != nil || r == nil || r.Error != "" || len(r.MarkdownContent) > maxResult {
 		return nil, errors.New("MinerU 文档解析失败，请检查渠道和凭据")
 	}
-	pages, err := minerPages(r, b)
-	if err != nil || format != "pdf" || o.MinerUMode != "cloud" {
-		return pages, err
-	}
-	return matchCloudPages(ctx, b, pages, r.Metadata["pages"])
+	return minerPages(r, b)
 }
 
 func minerPages(r *types.ReadResult, b []byte) ([]Page, error) {

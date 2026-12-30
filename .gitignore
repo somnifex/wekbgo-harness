@@ -45,11 +45,9 @@
 
 # 仓库根目录的临时分发副本，按版本归档的附件保存在 /dist/
 /wekbgo-harness-*.tgz
-/wekbgo-harness-*.tgz.sha256
 /wekbgo-harness-user-guide-*.html
-/wekbgo-harness-user-guide-*.html.sha256
 /wekbgo-harness-user-guide-*.pdf
-/wekbgo-harness-user-guide-*.pdf.sha256
+/wekbgo-harness-*.sha256
 /wekbgo-components-*.zip
 /wekbgo-components-*.zip.sha256
 /SHA256SUMS

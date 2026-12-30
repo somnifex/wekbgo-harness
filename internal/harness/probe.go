@@ -39,8 +39,8 @@ func (c *Core) probe(ctx context.Context, mode string) (any, error) {
 
 func (c *Core) probeFeatures(ctx context.Context, mode string, o parser.Options, predict func(context.Context, *types.ParserEngineConfig, string) (bool, error)) (any, error) {
 	tests := map[string][]string{"basic": {"layout", "text"}, "full": {"layout", "text", "table", "formula", "image"}, "table": {"table"}, "formula": {"formula"}, "image": {"image"}}[mode]
-	if len(tests) == 0 || len(tests) > o.MaxRequests {
-		return nil, errors.New("检测项目无效或次数超出限制")
+	if len(tests) == 0 {
+		return nil, errors.New("检测项目无效")
 	}
 	cfg := &types.ParserEngineConfig{MinerUCompatibleBaseURL: o.Endpoint, MinerUCompatibleModel: o.Model, MinerUCompatibleAPIKey: o.Key}
 	if c.probes == nil {

@@ -63,6 +63,17 @@ draw.line((106, 246, 256, 98, 406, 172, 556, 246), 'blue', 6)
 line(draw, 402, 28, 'A', 24)
 draw.line((440, 44, 525, 44), 'blue', 6)
 image.save(out / 'chart.png')
+image.save(out / 'chart.jpg', quality=92)
+with pymupdf.open() as fixture:
+    p = fixture.new_page(width=600, height=800)
+    p.insert_text((40, 115),'Relief system training manual - pressure observations during equipment checks.')
+    p.insert_image(pymupdf.Rect(60,150,540,470),filename=str(out/'chart.png'))
+    p.insert_text((60,490),'Figure 1. Relief system pressure over time')
+    fixture.save(out/'figure.pdf')
+    with pymupdf.open() as scanned:
+        page = scanned.new_page(width=600, height=800)
+        page.insert_image(page.rect, stream=p.get_pixmap(matrix=pymupdf.Matrix(2,2)).tobytes('png'))
+        scanned.save(out/'figure-scan.pdf')
 
 image = Image.new('RGB', (920, 390), 'white')
 draw = ImageDraw.Draw(image)

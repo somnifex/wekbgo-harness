@@ -123,10 +123,7 @@ func serve(in io.Reader, out io.Writer, run Handler, disconnect func() error) er
 			} else {
 				code := "CORE_ERROR"
 				var minerErr parser.MinerUError
-				var budget parser.BudgetError
 				switch {
-				case errors.As(err, &budget):
-					code, err = "PARSE_BUDGET", budget
 				case errors.As(err, &minerErr):
 					code = "MINERU_LOCAL"
 					err = minerErr
@@ -157,7 +154,7 @@ func serve(in io.Reader, out io.Writer, run Handler, disconnect func() error) er
 				case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 					code = "CANCELLED"
 				}
-				send(r.ID, nil, code, publicError(err), budget.Page)
+				send(r.ID, nil, code, publicError(err), 0)
 			}
 		}
 	}

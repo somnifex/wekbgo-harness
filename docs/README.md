@@ -16,8 +16,9 @@
 | 导入原件 | [导入、取消与恢复任务](../plugins/wekbgo-harness/README.md#导入与任务) · [文档解析与 MinerU](../plugins/wekbgo-harness/README.md#文档解析) |
 | 检索资料 | [选择向量模型、重建与回退](../plugins/wekbgo-harness/README.md#向量检索) · [会话工具](../plugins/wekbgo-harness/README.md#会话工具) |
 | 保护数据 | [备份与外部服务](../README.md#数据与隐私) · [模型来源](../plugins/wekbgo-harness/README.md#模型来源) |
-| 开发与发布 | [构建与测试](../CONTRIBUTING.md#插件开发) · [0.8.3 候选验证与摘要](harness/README.md#083-候选验证记录) · [发布与回退](harness/release.md) |
-| 历史版本 | [0.8.2](harness/verification-0.8.2.md) · [0.8.1](harness/verification-0.8.1.md) · [0.8.0](harness/verification-0.8.0.md) · [0.7.0](harness/verification-0.7.0.md) · [0.5.0](harness/verification-0.5.0.md) |
+| 开发与发布 | [构建与测试](../CONTRIBUTING.md#插件开发) · [0.10.1 发行验证与摘要](harness/README.md#0101-发行验证记录) · [发布与回退](harness/release.md) |
+| 图片 | [分离与检索插图](harness/user-guide.md#分离与检索插图) · [查看图片与原页](harness/user-guide.md#查看图片与原页) |
+| 历史版本 | [0.8.3](harness/verification-0.8.3.md) · [0.8.2](harness/verification-0.8.2.md) · [0.8.1](harness/verification-0.8.1.md) · [0.8.0](harness/verification-0.8.0.md) · [0.7.0](harness/verification-0.7.0.md) · [0.5.0](harness/verification-0.5.0.md) |
 | 历史数据 | [0.3.0 验证](harness/verification-0.3.0.md) · [0.2.2 验证](harness/verification-0.2.2.md) · [0.2.0 验证](harness/verification-0.2.0.md) · [0.1.0 测试与检索基准](harness/verification-0.1.0.md) · [原始耗时数据](harness/benchmark.csv) |
 
 ## WeKBGo 服务端
@@ -31,7 +32,7 @@
 | 团队协作 | [分配权限](permissions.md#给团队分配权限) · [选择角色模板](permissions.md#选择角色模板) · [核对权限变更](permissions.md#核对权限变更) · [可见范围与发布](permissions.md#可见范围与发布) · [交接与注销](permissions.md#交接与注销) |
 | 接入应用 | [授权给应用](permissions.md#给应用和-mcp-客户端授权) · [REST API 示例](integrations.md) · [代用户调用](integrations.md#应用代用户调用) · [MCP 客户端](integrations.md#连接-mcp-客户端) |
 | 运行维护 | [端口与服务](deployment.md#端口与服务) · [子路径部署](deployment.md#子路径部署) · [备份与恢复](deployment.md#备份与恢复) · [故障排查](deployment.md#故障排查) |
-| 切换版本 | [更新与回退](deployment.md#更新与回退) · [从 v0.10.0 及更早版本迁移](../CHANGELOG.md#部署与回退) · [发布前检查](../CONTRIBUTING.md#发布前检查) |
+| 切换版本 | [更新与回退](deployment.md#更新与回退) · [从 v0.10.1 及更早版本迁移](../CHANGELOG.md#部署与回退) · [发布前检查](../CONTRIBUTING.md#发布前检查) |
 
 默认部署可直接打开 [WeKBGo 使用指南](http://localhost:18080/help.html)。使用子路径部署时，请保留站点前缀，例如 `/wekbgo/help.html`。
 

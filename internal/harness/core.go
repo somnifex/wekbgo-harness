@@ -21,6 +21,8 @@ var imageReference = regexp.MustCompile(`!\[[^\]]*\]\((?:attachment:|wekbgo://)[
 var ErrSearchInit = errors.New("检索初始化失败")
 
 type Core struct {
+	figurePath                       string
+	figuresPrepared                  bool
 	previewNative, previewTranscript bool
 	store                            *vault.Store
 	catalog                          map[string]fileMetadata
@@ -107,6 +109,7 @@ func (c *Core) parse(ctx context.Context, a args, b []byte, explicit bool) (pars
 			for i := range doc.Pages {
 				p := &doc.Pages[i]
 				if doc.OmitImages {
+					p.Figures = nil
 					p.Images = nil
 					p.Attachments = nil
 					p.Text = imageReference.ReplaceAllString(p.Text, "[图片]")
@@ -147,8 +150,14 @@ func (c *Core) parseOriginal(ctx context.Context, a args, b []byte, explicit boo
 	if a.Revision != "" && a.Revision != rev {
 		return doc, vault.ErrConflict
 	}
-	if !explicit && !markdown(a.Path) {
-		if data, e := c.store.Cache(a.Path); e == nil && json.Unmarshal(data, &doc) == nil && doc.Hash == rev && doc.Version == 1 && (doc.Text != "" || len(doc.Review) > 0) && retained(doc) {
+	if a.Correction != nil {
+		return c.applyReview(ctx, a, rev)
+	}
+	if a.Images {
+		return c.finishFigures(ctx, a, rev)
+	}
+	if !explicit {
+		if data, e := c.store.Cache(a.Path); e == nil && json.Unmarshal(data, &doc) == nil && doc.Hash == rev && doc.Version == 1 && (doc.Text != "" || len(doc.Review) > 0 || doc.HasDescriptions()) && retained(doc) {
 			return doc, nil
 		}
 	}
@@ -161,15 +170,6 @@ func (c *Core) parseOriginal(ctx context.Context, a args, b []byte, explicit boo
 			return doc, e
 		}
 		ctx = parser.WithLayout(ctx, a.Layouts)
-		if o.LayoutMode == "vision" {
-			if a.LayoutCalls < 0 {
-				return doc, parser.ErrFormat
-			}
-			if a.LayoutCalls >= o.MaxRequests {
-				return doc, parser.BudgetError{}
-			}
-			o.MaxRequests -= a.LayoutCalls
-		}
 	}
 	o.Transcript = a.Transcript
 	o.NativeOnly = a.NativeOnly || os.Getenv("WEKBGO_NATIVE_ONLY") == "true"
@@ -196,7 +196,7 @@ func (c *Core) parseOriginal(ctx context.Context, a args, b []byte, explicit boo
 		return doc, vault.ErrConflict
 	}
 	var prior parser.Artifact
-	if a.Transcript {
+	if a.Transcript || a.Page > 0 {
 		if raw, err := c.store.Cache(a.Path); err == nil && json.Unmarshal(raw, &prior) == nil && prior.Version == 1 && prior.Hash == rev && retained(prior) && len(prior.Pages) == len(doc.Pages) {
 			// 重新转录失败时，同版本已经可用的内容保留。
 		} else {
@@ -255,6 +255,10 @@ func (c *Core) parseOriginal(ctx context.Context, a args, b []byte, explicit boo
 			parser.ReconcileVision(original, p)
 			p.Source = "vision"
 		}
+		if len(prior.Pages) >= n {
+			p.Figures = prior.Pages[n-1].Figures
+			p.FigureScan, p.FigureIssue = prior.Pages[n-1].FigureScan, prior.Pages[n-1].FigureIssue
+		}
 		if p.Review {
 			// 冲突转录不进入解析缓存，原件仍可按修订和页号复核。
 			if a.Transcript && len(prior.Pages) >= n {
@@ -306,6 +310,7 @@ func (c *Core) preview(ctx context.Context, a args) (any, error) {
 			r["suspects"] = pg.Suspects
 			r["source"], r["issue"] = pg.Source, pg.Issue
 			r["text"] = pg.Text
+			r["review"] = pg.Review
 			r["blank"] = pg.Blank
 		}
 		return r, nil
@@ -315,6 +320,7 @@ func (c *Core) preview(ctx context.Context, a args) (any, error) {
 		if err != nil && !errors.Is(err, parser.ErrReview) {
 			return nil, err
 		}
+		c.figurePath = ""
 		c.previewDoc = doc
 		c.previewNative = a.NativeOnly
 		c.previewTranscript = a.Transcript
@@ -361,7 +367,7 @@ func (c *Core) preview(ctx context.Context, a args) (any, error) {
 }
 func (c *Core) prepare(ctx context.Context, a args, b []byte, explicit bool) (search.Document, parser.Artifact, error) {
 	doc, e := c.parse(ctx, a, b, explicit)
-	if e != nil && !(errors.Is(e, parser.ErrReview) && len(doc.Review) > 0) {
+	if e != nil && !(errors.Is(e, parser.ErrReview) && (a.Images || len(doc.Review) > 0)) {
 		return search.Document{}, doc, e
 	}
 	d := search.Document{Path: a.Path, Revision: vault.Hash(b), Title: strings.TrimSuffix(path.Base(a.Path), path.Ext(a.Path))}
@@ -372,7 +378,10 @@ func (c *Core) prepare(ctx context.Context, a args, b []byte, explicit bool) (se
 	}
 	for _, p := range doc.Pages {
 		if p.Review || strings.TrimSpace(p.Text) == "" {
-			continue
+			if len(p.Figures) == 0 {
+				continue
+			}
+			p = parser.Page{Number: p.Number, Figures: p.Figures, Sheet: p.Sheet}
 		}
 		page := search.Page{Page: p.Number, Text: p.Text, Sheet: p.Sheet, OmitTables: doc.OmitTables, Tables: p.Tables, Headers: p.Headers, HeaderRows: p.HeaderRows, Inherited: p.Inherited}
 		if !doc.OmitTables && len(p.Layouts) == len(p.Tables) {
@@ -391,9 +400,17 @@ func (c *Core) prepare(ctx context.Context, a args, b []byte, explicit bool) (se
 			}
 			page.Regions = append(page.Regions, search.Region{Kind: "ocr", Text: region.Text, Box: region.Box})
 		}
-		d.Pages = append(d.Pages, page)
+		for _, f := range p.Figures {
+			if f.Status != "ready" || f.Description == "" || f.Asset == "" {
+				continue
+			}
+			page.Regions = append(page.Regions, search.Region{Kind: "caption", Text: strings.TrimSpace(f.Caption + "\n" + f.Description), Attachment: f.ID, Box: f.Box, Offset: f.Offset, Caption: f.Caption, Context: f.Context, Manual: f.Manual})
+		}
+		if strings.TrimSpace(p.Text) != "" || len(page.Regions) > 0 {
+			d.Pages = append(d.Pages, page)
+		}
 	}
-	if !markdown(a.Path) {
+	if !markdown(a.Path) || a.Images || doc.HasDescriptions() {
 		latest, e := c.source(a.Path)
 		if e != nil || vault.Hash(latest) != d.Revision {
 			return d, doc, vault.ErrConflict
@@ -419,14 +436,14 @@ func (c *Core) ingest(ctx context.Context, a args) (any, error) {
 	}
 	read := time.Now()
 	var previous []byte
-	if !markdown(a.Path) {
+	if !markdown(a.Path) || a.Images {
 		previous, e = c.store.Cache(a.Path)
 		if e != nil && !errors.Is(e, os.ErrNotExist) {
 			return nil, e
 		}
 	}
 	rollback := func(err error) error {
-		if markdown(a.Path) {
+		if markdown(a.Path) && !a.Images {
 			return err
 		}
 		if restore := c.store.RollbackCache(a.Path, previous); restore != nil && !errors.Is(restore, os.ErrNotExist) {
@@ -438,11 +455,34 @@ func (c *Core) ingest(ctx context.Context, a args) (any, error) {
 	parsed := time.Now()
 	summary := func(indexed int) result {
 		r := pageSummary(art, vault.Hash(b), indexed)
+		for _, p := range art.Pages {
+			if p.FigureIssue != "" {
+				if r["figureReview"] == nil {
+					r["figureReview"] = map[int]string{}
+				}
+				r["figureReview"].(map[int]string)[p.Number] = p.FigureIssue
+			}
+			for _, f := range p.Figures {
+				if r["figures"] == nil {
+					r["figures"] = 0
+					r["figureIssues"] = 0
+				}
+				r["figures"] = r["figures"].(int) + 1
+				if f.Status != "ready" {
+					r["figureIssues"] = r["figureIssues"].(int) + 1
+				}
+			}
+		}
 		r["timing"] = map[string]int64{"read": read.Sub(started).Milliseconds(), "parse": parsed.Sub(read).Milliseconds(), "index": time.Since(parsed).Milliseconds()}
 		r["path"] = a.Path
 		return r
 	}
-	if errors.Is(e, parser.ErrReview) && len(art.Review) > 0 {
+	if errors.Is(e, parser.ErrReview) && (len(art.Review) > 0 || a.Images) {
+		// 同版原件重新解析全部失败时，缓存与索引必须一起保留。
+		var prior parser.Artifact
+		if len(previous) > 0 && json.Unmarshal(previous, &prior) == nil && prior.Hash == vault.Hash(b) && prior.Version == 1 && retained(prior) && (strings.TrimSpace(prior.Text) != "" || prior.HasDescriptions()) {
+			return nil, rollback(errors.New("本地文档未获得可检索内容，已保留上次解析结果"))
+		}
 		if err := c.index.Remove(ctx, a.Path); err != nil {
 			return nil, rollback(err)
 		}

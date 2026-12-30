@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -47,10 +48,10 @@ func TestMinerUJobRecovery(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	b := []byte("%PDF-1.7 sample")
+	b := []byte("\x89PNG\r\n\x1a\n sample")
 	o := Options{Mode: "mineru", MinerUMode: "self", Model: "fixture", Endpoint: server.URL, AllPages: true, AllowRemote: true, Key: "synthetic"}
 	open := func() *checkpoints {
-		c, err := openCheckpoints(t.Context(), fmt.Sprintf("jobs-pdf-%x", sha256.Sum256(b)), o)
+		c, err := openCheckpoints(t.Context(), fmt.Sprintf("jobs-png-%x", sha256.Sum256(b)), o)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -63,13 +64,13 @@ func TestMinerUJobRecovery(t *testing.T) {
 	c.root.Close()
 	revoked := o
 	revoked.AllowRemote = false
-	if _, err := Parse(t.Context(), "x.pdf", b, revoked); err == nil || polls.Load() != 0 {
+	if _, err := Parse(t.Context(), "x.png", b, revoked); err == nil || polls.Load() != 0 {
 		t.Fatal("恢复前须重新授权")
 	}
 	calls := 0
 	ctx := progress.With(t.Context(), func(ev progress.Event) { calls += ev.Calls })
-	a, err := Parse(ctx, "x.pdf", b, o)
-	if err != nil || calls != 0 || a.Text != "校验记录" || uploads.Load() != 0 || polls.Load() != 1 {
+	a, err := Parse(ctx, "x.png", b, o)
+	if err != nil || calls != 0 || !strings.HasSuffix(a.Text, "校验记录") || uploads.Load() != 0 || polls.Load() != 1 {
 		t.Fatal(a, err, uploads.Load(), polls.Load())
 	}
 	c = open()
@@ -103,7 +104,7 @@ func TestMinerURejectsInconsistentTask(t *testing.T) {
 			defer service.Close()
 			calls := 0
 			ctx := progress.With(t.Context(), func(ev progress.Event) { calls += ev.Calls })
-			_, err := Parse(ctx, "x.pdf", []byte("%PDF-1.7 sample"), Options{Mode: "mineru", MinerUMode: "self", Endpoint: service.URL, AllPages: true, AllowRemote: true})
+			_, err := Parse(ctx, "x.png", []byte("\x89PNG\r\n\x1a\n sample"), Options{Mode: "mineru", MinerUMode: "self", Endpoint: service.URL, AllPages: true, AllowRemote: true})
 			if err == nil || calls != 1 || creates.Load() != 1 || reads.Load() != 0 {
 				t.Fatal(err, creates.Load(), reads.Load())
 			}

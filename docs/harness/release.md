@@ -4,15 +4,15 @@
 
 ## 版本与附件
 
-[0.8.3 候选版](../../CHANGELOG.md#wekbgo-harness-083待发布)面向 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。验收范围和摘要见[验证记录](README.md#083-候选验证记录)。版本以插件 [package.json](../../plugins/wekbgo-harness/package.json) 为准。根目录 `VERSION`、前端版本和 Swagger 契约属于独立服务端。
+[0.10.1 正式版](../../CHANGELOG.md#wekbgo-harness-01012026-12-30)面向 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。归档验收和摘要见[验证记录](README.md#0101-发行验证记录)。版本以插件 [package.json](../../plugins/wekbgo-harness/package.json) 为准。根目录 `VERSION`、前端版本和 Swagger 契约属于独立服务端。
 
 发布附件在仓库根目录按 `dist/wekbgo-harness/<版本号>/` 存放，不纳入 Git。每个版本的目录独立，不能用旧版的 `SHA256SUMS` 校验新包。
 
 | 附件 | 内容 |
 | --- | --- |
-| `wekbgo-harness-0.8.3.tgz` | DSH 插件、原生程序、两份技能、中文 BGE 模型及许可 |
-| `wekbgo-harness-user-guide-0.8.3.html` | 独立 HTML，内嵌操作截图，可离线阅读 |
-| `wekbgo-harness-user-guide-0.8.3.pdf` | A4 用户手册，带目录、书签和页码 |
+| `wekbgo-harness-0.10.1.tgz` | DSH 插件、原生程序、两份技能、中文 BGE 模型及许可 |
+| `wekbgo-harness-user-guide-0.10.1.html` | 独立 HTML，内嵌操作截图，可离线阅读 |
+| `wekbgo-harness-user-guide-0.10.1.pdf` | A4 用户手册，带目录、书签和页码 |
 | `SHA256SUMS` | 当前目录待分发附件的 SHA-256 摘要 |
 
 本版不分发可选组件包 `wekbgo-components-win-x64-cp312.zip`。组件单独保管，不能混入本版附件目录。
@@ -31,9 +31,13 @@ try {
     $env:WEKBGO_SMART_FIXTURES = Join-Path $env:TEMP (New-Guid).ToString()
     python test/vision-fixtures.py $env:WEKBGO_SMART_FIXTURES
     if ($LASTEXITCODE) { throw '样张生成失败' }
+    node test/install-smoke.mjs --archive --smart-only --figures
+    if ($LASTEXITCODE) { throw '图片解析专项失败' }
+    node test/install-smoke.mjs --archive --browser-only --figures
+    if ($LASTEXITCODE) { throw '图库操作专项失败' }
     node test/install-smoke.mjs --archive --browser-only
     if ($LASTEXITCODE) { throw '浏览器专项失败' }
-    $env:WEKBGO_UPGRADE_FROM = (Resolve-Path '../../dist/wekbgo-harness/0.8.2/wekbgo-harness-0.8.2.tgz').Path
+    $env:WEKBGO_UPGRADE_FROM = (Resolve-Path '../../dist/wekbgo-harness/0.10.0/wekbgo-harness-0.10.0.tgz').Path
     node test/install-smoke.mjs --archive --web
     if ($LASTEXITCODE) { throw '升级或 Web 验收失败' }
 } finally {
@@ -44,7 +48,7 @@ try {
 
 ## 构建与验证
 
-1. 依据[插件开发](../../CONTRIBUTING.md#插件开发)准备依赖、运行 Go 短测、静态检查和 Node 测试。核对插件版本、安装示例、兼容范围和[更新日志](../../CHANGELOG.md)。候选附件归档在 `dist/wekbgo-harness/0.8.3/`。
+1. 依据[插件开发](../../CONTRIBUTING.md#插件开发)准备依赖、运行 Go 短测、静态检查和 Node 测试。核对插件版本、安装示例、兼容范围和[更新日志](../../CHANGELOG.md)。发行附件归档在 `dist/wekbgo-harness/0.10.1/`。
 2. 从仓库根目录执行以下命令。构建会编译原生程序并校验模型。测试使用独立的临时配置，不要使用个人知识库。
 
 ~~~powershell
@@ -54,7 +58,7 @@ npm pack
 $env:WEKBGO_SMART_FIXTURES = Join-Path $env:TEMP (New-Guid).ToString()
 python test/vision-fixtures.py $env:WEKBGO_SMART_FIXTURES
 node test/install-smoke.mjs --browser-only
-$env:WEKBGO_UPGRADE_FROM = (Resolve-Path '../../dist/wekbgo-harness/0.8.2/wekbgo-harness-0.8.2.tgz').Path
+$env:WEKBGO_UPGRADE_FROM = (Resolve-Path '../../dist/wekbgo-harness/0.10.0/wekbgo-harness-0.10.0.tgz').Path
 node test/install-smoke.mjs --web
 Remove-Item Env:WEKBGO_UPGRADE_FROM, Env:WEKBGO_SMART_FIXTURES
 ~~~
@@ -90,9 +94,9 @@ Copy-Item -LiteralPath $files -Destination $out
 
 ## 发布与回退
 
-- [ ] 确认合成 PDF 导入和识别设置保存后恢复复核页的稳定性，核对[专项复验记录](README.md#已知问题)。
-- [ ] 从最终目录重新校验每个附件。核对[验证记录](README.md#交付范围)中的字节数、摘要、实际验证范围和已知限制。
-- [ ] 运行 `git status --short --untracked-files=all` 和 `git diff --check`。确认新增源码、技能、许可、测试和文档截图齐全，附件和临时目录没有进入 Git。
+- [ ] 功能回归抽取边界文件，检索和问答优先复用快照。压力测试显式选择半量或全量，记录候选包摘要、终态、逐文件结果、内存采样和复核项。
+- [ ] 安装归档包并验证原页、图库、描述中的读数检索与纯文本问答。仅重试有问题的图片，无法核实的保留待复核。
+- [ ] 运行归档核验脚本、git status --short --untracked-files=all 和 git diff --check，核对附件、文档、源码、测试及许可。发布附件与临时目录不得进入 Git。
 - [ ] 正式发布时将更新日志中的“待发布”改为实际发布日期，同步更新项目首页、验证记录和下载链接。发行说明列出兼容平台、升级步骤、已知限制及回退方法，只附上已通过检查的文件和对应的 `SHA256SUMS`。
 
-升级和回退按[用户手册](user-guide.md#如何升级和回退)执行。公开发布前核对[已知问题](README.md#已知问题)，开始下一版前单独保存本版验证记录，保留历史附件和摘要。
+升级和回退按[用户手册](user-guide.md#如何升级和回退)执行。公开发布前核对[已知问题](README.md#已知限制)，开始下一版前单独保存本版验证记录，保留历史附件和摘要。

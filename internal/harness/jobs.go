@@ -16,28 +16,6 @@ import (
 )
 
 // 以下操作只在插件与原生进程之间使用，不注册为模型工具。
-// 仅读取已预检并明确授权的 PDF 版本。Base64 编码后仍须小于 24 MiB 帧上限。
-func (c *Core) pdfSource(a args) (any, error) {
-	if !a.Confirm || !parser.FromEnv().AllPages || !strings.EqualFold(filepath.Ext(a.Path), ".pdf") ||
-		a.Revision == "" || c.previewDoc.Hash != a.Revision || len(c.previewDoc.Pages) == 0 {
-		return nil, vault.ErrConflict
-	}
-	if a.Size <= 0 || a.Size > 16<<20 {
-		return nil, parser.ErrLimit
-	}
-	data, err := c.store.Load(a.Path, a.Size)
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) != a.Size || vault.Hash(data) != a.Revision {
-		return nil, vault.ErrConflict
-	}
-	if err := parser.Validate(a.Path, data); err != nil {
-		return nil, err
-	}
-	return result{"data": data, "pages": len(c.previewDoc.Pages)}, nil
-}
-
 func (c *Core) receive(ctx context.Context, a args) (any, error) {
 	if a.Mode == "plan" {
 		return c.planUpload(a.Files)
@@ -208,6 +186,9 @@ func (c *Core) preflight(ctx context.Context, a args) (any, error) {
 		return nil, vault.ErrConflict
 	}
 	out := result{"revision": rev, "size": len(data)}
+	if a.Images {
+		return c.figurePlan(ctx, a, data, out)
+	}
 	if strings.EqualFold(filepath.Ext(a.Path), ".pdf") && a.Mode != "vision" {
 		if count, _, err := parser.PDFInfo(ctx, data); err == nil {
 			out["pages"] = count
@@ -222,6 +203,7 @@ func (c *Core) preflight(ctx context.Context, a args) (any, error) {
 		}
 		c.previewNative = a.NativeOnly
 		c.previewTranscript = a.Transcript
+		c.figurePath = ""
 		c.previewDoc = doc
 		selected := []int{}
 		reasons := map[int]string{}

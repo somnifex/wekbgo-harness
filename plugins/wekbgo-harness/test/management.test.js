@@ -107,7 +107,8 @@ test('按接入方式显示实际接收方，配置只保存引用', async () =>
   const env = await environment({ credentials: { resolve: async () => ({ value: 'synthetic' }) } }, config)
   assert.equal(env.WEKBGO_MINERU_URL, 'https://mineru.net/api/v4')
   assert.equal(env.WEKBGO_MINERU_KEY, 'synthetic')
-  assert.match(routeNames(config, 'kb_import')[0], /完整原件/)
+  assert.match(routeNames(config, 'kb_import',{path:'a.png'})[0], /上传图片/)
+  assert.throws(()=>routeNames(config,'kb_import',{path:'a.pdf'}),/PDF 原件/)
   assert.deepEqual(routeNames(config, 'kb_read'), [])
   assert.throws(() => routeNames(config, 'kb_inspect', { probe: 'full' }))
   await assert.rejects(environment({}, { ...defaults, configVersion: 2 }))
@@ -149,7 +150,7 @@ test('管理页换库隔离、外发确认、任务取消和禁止修改原文',
   assert.equal((await post({ op: 'status' })).state, '已取消')
 })
 
-test('宿主视觉切块共享次数和输出预算', async () => {
+test('宿主视觉切块按单页处理且不设文件级调用预算', async () => {
   let used, wrong = false, calls = 0, sections = 2
   const signal = new AbortController().signal
   const host = {
@@ -164,17 +165,15 @@ test('宿主视觉切块共享次数和输出预算', async () => {
   const run = () => ({ page: 1, pages: 1, revision: 'v1', complex: true, tiles: ['a','b','c','d'].slice(0, sections).map(region => ({ region, image: 'iVBORw0KGgo=' })) })
   const parse = opts => visionImport(host, { ...defaults, visionProvider: 'local', visionModel: 'image', ...opts }, { signal, agent: {} }, run, '输入.pdf')
   assert.equal((await parse({})).pages[0].tiles.length, 2)
-  await assert.rejects(parse({ parseBudget: 1 }))
-  await assert.rejects(parse({ outputBudget: 4096 }))
   used = 256
-  assert.equal((await parse({ outputBudget: 512 })).pages[0].tiles.length, 2)
-  used = 513
-  await assert.rejects(parse({ outputBudget: 512 }))
+  assert.equal((await parse({})).pages[0].tiles.length, 2)
+  used = 4097
+  await assert.rejects(parse({visionMaxTokens:4096}),/单次输出上限/)
   used = undefined
   sections = 4
   calls = 0
-  await assert.rejects(parse({ parseBudget: 2 }), /预算/)
-  assert.equal(calls, 2)
+  assert.equal((await parse({})).pages[0].tiles.length, 4)
+  assert.equal(calls, 4)
   wrong = true
   await assert.rejects(parse({}), /转录结果/)
 })

@@ -5,13 +5,13 @@ const integer = { type: 'integer' }
 const move = { type: 'object', properties: { from: required, to: required, revision: required }, additionalProperties: false }
 const scope = { folder: string, tag: string, limit: integer }
 export const specs = {
-  kb_search: ['检索知识库，回答时引用原始文件及页码。extensions 可提供至多三个相关问法。仅在用户明确要求时使用 keyword 搜索已有索引。', { query: required, mode: { type: 'string', enum: ['hybrid', 'keyword'] }, extensions: list, ...scope }],
-  kb_read: ['读取笔记、章节或原件页。version 指历史版本，revision 校验当前版本。', { path: required, page: integer, details: { type: 'boolean' }, heading: string, version: string, revision: string, cursor: string }],
+  kb_search: ['检索知识库，回答时引用原始文件及页码。有相关插图时，在对应段落后原样输出 imageMarkdown 中对应的完整代码块。generated 标记 AI 描述，manual 标记人工校正的图片描述。extensions 可提供至多三个相关问法。仅在用户明确要求时使用 keyword 搜索已有索引。', { query: required, mode: { type: 'string', enum: ['hybrid', 'keyword'] }, extensions: list, ...scope }],
+  kb_read: ['读取笔记、章节或原件页。version 指历史版本，revision 校验当前版本。', { path: required, page: integer, figure: string, details: { type: 'boolean' }, heading: string, version: string, revision: string, cursor: string }],
   kb_save: ['新建 Markdown，默认收件箱。FAQ 请同时填写 question 和 answer。', { path: string, content: string, title: string, tags: list, question: string, answer: string, alternatives: list }],
   kb_update: ['更新笔记需最近读取的 expectedHash。移动先用 confirm=false 预览。', { mode: { type: 'string', enum: ['append', 'replace', 'restore', 'move'], required: true }, path: string, content: string, expectedHash: string, version: string, moves: { type: 'array', items: move }, confirm: { type: 'boolean' } }],
   kb_list: ['浏览知识库目录和标签。', { ...scope, cursor: string, mode: { type: 'string', enum: ['recent'] } }],
   kb_inspect: ['检查重复、孤立、失效链接及索引状态。传入 jobId 查询笔记更新、导入或重建任务。向量检测用 embedding。MinerU 检测请在插件设置中操作。', { jobId: string, probe: { type: 'string', enum: ['embedding'] } }],
-  kb_import: ['解析并索引已放入知识库的相对路径文件。', { path: required, revision: string }],
+  kb_import: ['解析并索引已放入知识库的相对路径文件。supplement 仅补充图片理解。', { path: required, figure:string, supplement: {type:'boolean'}, revision: string }],
   kb_reindex: ['从知识库原文重新生成全文和向量索引。回退时先选回上一个模型并设置 mode 为 rollback。', { mode: { type: 'string', enum: ['rebuild','rollback'] } }],
 }
 

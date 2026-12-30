@@ -87,7 +87,7 @@ func pageSummary(art parser.Artifact, rev string, indexed int) result {
 			}
 		}
 		if pg.Source != "" {
-			sources[pg.Number] = map[string]string{"native": "文字层", "mixed": "图文混排", "table": "表格", "scan": "扫描页", "vision": "AI 识别", "transcript": "VLM 纯文字转录"}[pg.Source]
+			sources[pg.Number] = map[string]string{"native": "文字层", "mixed": "图文混排", "table": "表格", "scan": "扫描页", "vision": "AI 识别", "transcript": "VLM 纯文字转录", "manual": "人工校正"}[pg.Source]
 		}
 		switch {
 		case pg.Issue != "":
@@ -96,7 +96,7 @@ func pageSummary(art parser.Artifact, rev string, indexed int) result {
 			issues[pg.Number] = "本地表格检测存在疑点，请核对原页"
 		case pg.Blank:
 			issues[pg.Number] = "空白页，未建立索引"
-		case strings.TrimSpace(pg.Text) == "":
+		case strings.TrimSpace(pg.Text) == "" && len(pg.Figures) == 0:
 			issues[pg.Number] = "此页尚无可搜索文字，请配置 AI 或离线文字识别"
 			if len(pg.Regions) > 0 {
 				onlyMargins := true

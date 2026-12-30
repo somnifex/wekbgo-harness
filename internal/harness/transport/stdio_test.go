@@ -14,15 +14,12 @@ import (
 )
 
 func TestReaderFailure(t *testing.T) {
-	for code, reason := range map[string]error{"PARSE_BUDGET": parser.BudgetError{Page: 7}, "OFFICE_MISSING": parser.ErrOfficeMissing, "OFFICE_OUTPUT": parser.ErrOfficeOutput, "READER_TIMEOUT": parser.ErrReaderTimeout} {
+	for code, reason := range map[string]error{"OFFICE_MISSING": parser.ErrOfficeMissing, "OFFICE_OUTPUT": parser.ErrOfficeOutput, "READER_TIMEOUT": parser.ErrReaderTimeout} {
 		in := strings.NewReader(`{"id":"x","v":1,"method":"kb_import"}`)
 		var out bytes.Buffer
 		err := Serve(in, &out, func(context.Context, string, json.RawMessage) (any, error) {
 			return nil, fmt.Errorf("private-path: %w", reason)
 		})
-		if code == "PARSE_BUDGET" && !strings.Contains(out.String(), `"reviewPage":7`) {
-			t.Fatal(out.String())
-		}
 		if err != nil || !strings.Contains(out.String(), code) || strings.Contains(out.String(), "private-path") {
 			t.Fatal(code, out.String(), err)
 		}

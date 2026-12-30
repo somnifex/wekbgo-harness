@@ -185,14 +185,6 @@ export class Worker {
       }
       if (Object.hasOwn(msg, 'error')) {
         const code = msg.error?.code
-        if (code === 'PARSE_BUDGET') {
-          const page = msg.error.reviewPage
-          const error = new Error('解析预算已用尽')
-          error.code = code
-          if (Number.isSafeInteger(page) && page > 0) error.reviewPage = page
-          task.reject(error)
-          continue
-        }
         const reason = {
           PDF_PASSWORD: 'PDF 需要打开密码，请提供可直接打开的副本', READER_START_TIMEOUT: '本地解析器启动超时，请检查组件',
           TOO_LARGE: '响应过大，请缩小范围或在本地打开原件', INDEX_FULL: '索引空间不足，请释放磁盘空间', CONFLICT: '版本冲突，请重新读取', NOT_FOUND: '未找到文件',

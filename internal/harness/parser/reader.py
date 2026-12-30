@@ -15,6 +15,7 @@ import os
 if sys.platform == 'win32' and sys.version_info[:2] == (3, 12) and os.environ.get('WEKBGO_READER_LIB'):
     sys.path.append(os.environ['WEKBGO_READER_LIB'])
 
+collect_figures = os.getenv('WEKBGO_FIGURES') == 'true'
 native_only = False
 text_only = False
 
@@ -520,23 +521,154 @@ def page_features(doc, number, source):
     if doc is None:
         resources = source.get('/Resources')
         objects = resources.get_object().get('/XObject') if resources else None
-        return bool(objects), False, True
+        return bool(objects), False, True, [], False
     with contextlib.closing(doc[number-1]) as sheet:
         width, height = sheet.get_size()
         from pypdfium2 import raw
         picture = body = False
+        boxes, paths = [], 0
         horizontal = vertical = 0
         for obj in sheet.get_objects():
             left, bottom, right, top = obj.get_bounds()
             w, h = right-left, top-bottom
+            if collect_figures and obj.type == raw.FPDF_PAGEOBJ_IMAGE:
+                import ctypes
+                def device(x,y):
+                    a,b = ctypes.c_int(),ctypes.c_int()
+                    if not raw.FPDF_PageToDevice(sheet,0,0,10000,10000,0,x,y,a,b):
+                        raise ValueError()
+                    return a.value/10000,b.value/10000
+                x,y = device(left,top)
+                xx,yy = device(right,bottom)
+                boxes.append([min(x,xx),min(y,yy),max(x,xx),max(y,yy)])
             if obj.type == raw.FPDF_PAGEOBJ_IMAGE and w*h > width*height*.35:
                 picture = True
             elif obj.type == raw.FPDF_PAGEOBJ_TEXT and top > height*.12 and bottom < height*.88:
                 body = True
             elif not text_only and obj.type == raw.FPDF_PAGEOBJ_PATH:
+                paths += 1
                 horizontal += w > width*.1 and h < 4
                 vertical += h > height*.1 and w < 4
-        return picture, horizontal >= 3 and vertical >= 3, body
+        return picture, horizontal >= 3 and vertical >= 3, body, boxes, paths >= 5
+
+
+def join_strips(boxes):
+    # 部分 PDF 以连续条带存储照片，必须在过滤极小图块之前还原。
+    groups = {}
+    for i, (x, y, r, b) in enumerate(boxes):
+        w, h = r-x, b-y
+        if min(w, h) <= 0 or max(w, h) < 6*min(w, h):
+            continue
+        if w > h:
+            key, start, end = (0, x, r), y, b
+        else:
+            key, start, end = (1, y, b), x, r
+        groups.setdefault(key, []).append((start, end, i))
+    merged = {}
+    for (axis, left, right), strips in groups.items():
+        strips.sort()
+        start = 0
+        for stop in range(1, len(strips)+1):
+            a, end, _ = strips[stop-1]
+            if stop < len(strips):
+                pos, next_end, _ = strips[stop]
+                if -.5*min(end-a, next_end-pos) <= pos-end <= .00025:
+                    continue
+            if stop-start >= 3:
+                first = strips[start][0]
+                indices = [row[2] for row in strips[start:stop]]
+                merged.update(dict.fromkeys(indices))
+                merged[min(indices)] = [first,left,end,right] if axis else [left,first,right,end]
+            start = stop
+    # Some PDFs tile full-page figures as a grid whose rows have different
+    # heights or whose columns have different widths. Join only edge-connected
+    # image objects whose combined coverage nearly fills one rectangle.
+    parent = list(range(len(boxes)))
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    def connect(a, b):
+        a, b = root(a), root(b)
+        if a != b:
+            parent[b] = a
+    for i, (x, y, r, bottom) in enumerate(boxes):
+        for j in range(i):
+            xx, yy, rr, bb = boxes[j]
+            vertical = min(bottom, bb) - max(y, yy)
+            horizontal = min(r, rr) - max(x, xx)
+            edge_x = abs(x-rr) <= .012 or abs(r-xx) <= .012
+            edge_y = abs(y-bb) <= .012 or abs(bottom-yy) <= .012
+            if edge_x and vertical > .72*min(bottom-y, bb-yy) or edge_y and horizontal > .72*min(r-x, rr-xx):
+                connect(i, j)
+    components = {}
+    for i, box in enumerate(boxes):
+        components.setdefault(root(i), []).append((i, box))
+    tiled = {}
+    for cells in components.values():
+        if len(cells) < 2:
+            continue
+        xs, ys = [box[0] for _, box in cells], [box[1] for _, box in cells]
+        rs, bottoms = [box[2] for _, box in cells], [box[3] for _, box in cells]
+        bounds = [min(xs), min(ys), max(rs), max(bottoms)]
+        area = (bounds[2]-bounds[0])*(bounds[3]-bounds[1])
+        coverage = sum((box[2]-box[0])*(box[3]-box[1]) for _, box in cells) / max(area, 1e-12)
+        xs_span = max(rs)-min(xs)
+        ys_span = max(bottoms)-min(ys)
+        aligned_x = min(min(rs)-box[0] for _, box in cells) >= .985*xs_span
+        aligned_y = min(min(bottoms)-box[1] for _, box in cells) >= .985*ys_span
+        if coverage >= .91 and (len(cells) >= 4 or aligned_x or aligned_y):
+            tiled[cells[0][0]] = bounds
+            for i, _ in cells[1:]:
+                tiled[i] = None
+    merged.update(tiled)
+    return [merged.get(i, box) for i, box in enumerate(boxes) if i not in merged or merged[i]]
+
+
+def add_figures(item, boxes, vectors):
+    if not collect_figures or item.get('blank'):
+        return
+    figures = []
+    unique = {}
+    for box in boxes:
+        a,b,c,d = [min(1,max(0,x)) for x in box]
+        location = tuple(round(v, 7) for v in (a,b,c,d))
+        unique.setdefault(location, (a,b,c,d))
+    for a,b,c,d in join_strips(list(unique.values())):
+        area = (c-a)*(d-b)
+        if c-a < .008 or d-b < .008 or area < .00035:
+            continue
+        if area > .83 or (item.get('source') == 'scan' and area > .35):
+            vectors = True
+            continue
+        figures.append(dict(box=[a,b,c,d]))
+    item.update(figures=figures, detect=vectors or item.get('source') == 'scan')
+
+
+def pdf_captions(doc, number, item):
+    # 只读图下窄带中独立的图注，不按 PDF 内部资源顺序分配编号。
+    figures = item.get('figures')
+    if not figures or len(figures) > 64 or item.get('source') == 'scan' or not item.get('text'):
+        return
+    with contextlib.closing(doc[number-1]) as sheet:
+        if sheet.get_rotation() or sheet.get_bbox()[:2] != (0, 0):
+            return
+        width, height = sheet.get_size()
+        with contextlib.closing(sheet.get_textpage()) as layer:
+            for f in figures:
+                x, _, right, bottom = f['box']
+                if bottom >= .94 or right-x < .18:
+                    continue
+                others = [g['box'] for g in figures if g is not f]
+                if any(b[1] < bottom+.06 and b[3] > bottom-.01 for b in others):
+                    continue
+                strip = layer.get_text_bounded(0, (1-bottom-.06)*height, width, (1-bottom)*height)
+                lines = [line.strip() for line in strip.splitlines() if line.strip()]
+                if len(lines) != 1 or len(lines[0]) > 240 or item['text'].count(lines[0]) != 1:
+                    continue
+                if re.match(r'^(?:附?图|fig(?:ure)?[.]?)\s*[A-Z]?\d+', lines[0], re.I):
+                    f['caption'] = lines[0]
 
 
 def pdf(data, render, emit, skip=''):
@@ -578,7 +710,7 @@ def pdf(data, render, emit, skip=''):
                                 text = layer.get_text_bounded().replace(chr(13), '').strip()
                     else:
                         text = source.extract_text().strip()
-                    picture, grid, body = page_features(render_doc, n, source)
+                    picture, grid, body, boxes, vectors = page_features(render_doc, n, source)
                     scanlike = not text or text.count(chr(65533))*5 > len(text) or (picture and (len(text) < 36 or not body))
                     if scanlike and render_doc:
                         with contextlib.closing(render_doc[n-1]) as sheet:
@@ -592,6 +724,12 @@ def pdf(data, render, emit, skip=''):
                                         item['source'] = 'scan'
                     else:
                         item = page(n, text, source='scan' if scanlike else 'mixed' if picture else 'table' if grid else 'native', complex=scanlike or picture or grid, review=scanlike)
+                    add_figures(item,boxes,vectors)
+                    if render_doc and item.get('figures'):
+                        try:
+                            pdf_captions(render_doc, n, item)
+                        except (ValueError, RuntimeError):
+                            pass  # 局部文字层异常时保留正文和图片。
                 except (MemoryError, ModuleNotFoundError):
                     raise
                 except subprocess.TimeoutExpired:
@@ -625,6 +763,12 @@ def pdf_pages(pdf, doc, render, emit, skip):
             continue
         try:
             item = pdf_page(pdf, p, n, margins, png)
+            if collect_figures:
+                boxes = []
+                for pic in p.get_image_info():
+                    r = pdf.Rect(pic['bbox']) * p.rotation_matrix & p.rect
+                    boxes.append([r.x0/p.rect.width,r.y0/p.rect.height,r.x1/p.rect.width,r.y1/p.rect.height])
+                add_figures(item, boxes, len(p.get_drawings()) >= 5)
         except (MemoryError, ModuleNotFoundError):
             raise
         except subprocess.TimeoutExpired:
@@ -781,7 +925,12 @@ def workbook_pages(book, data):
                     val = val.strftime('%H:%M' if len(fmt)==5 else '%H:%M:%S')
                 values.append(str(val))
             rows.append(values)
-        yield page(n, '# ' + sheet.title + '\n\n' + table(rows), sheet=sheet.title, tables=[rows], merged=merges, cells=cells, **sheet_layout(rows,merges))
+        figures = []
+        if collect_figures:
+            from openpyxl.utils import get_column_letter
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                figures = sheet_figures(z, sheet._worksheet_path, get_column_letter)
+        yield page(n, '# ' + sheet.title + '\n\n' + table(rows), figures=figures, sheet=sheet.title, tables=[rows], merged=merges, cells=cells, **sheet_layout(rows,merges))
 
 
 def word_document(data):
@@ -859,12 +1008,16 @@ def office(fmt, data):
     deck = pptx.Presentation(io.BytesIO(data))
     pages = []
     for n, slide in enumerate(deck.slides, 1):
-        parts, tables, refs = [], [], []
+        parts, tables, refs, figures = [], [], [], []
         for shape in sorted(slide.shapes, key=lambda s: (s.top or 0, s.left or 0)):
             if shape.shape_type == 13:
                 ref = shape._element.blip_rId
                 if ref in slide.part.rels and not slide.part.rels[ref].is_external:
                     name = str(slide.part.rels[ref].target_part.partname)
+                    if collect_figures:
+                        x,y,w,h = shape.left,shape.top,shape.width,shape.height
+                        figures.append(dict(resource=name,box=[x/deck.slide_width,y/deck.slide_height,(x+w)/deck.slide_width,(y+h)/deck.slide_height],
+                                            crop=[shape.crop_left,shape.crop_top,1-shape.crop_right,1-shape.crop_bottom]))
                     refs.append(name)
                     parts.append('![插图](attachment:' + name + ')')
                 else:
@@ -875,11 +1028,11 @@ def office(fmt, data):
                 rows = [[cell.text for cell in row.cells] for row in shape.table.rows]
                 tables.append(rows)
                 parts.append(table(rows))
-        pages.append(page(n, '\n\n'.join(parts), tables=tables, attachments=refs, blank=not parts))
+        pages.append(page(n, '\n\n'.join(parts), tables=tables, figures=figures, attachments=refs, blank=not parts))
     return pages
 
 
-def legacy(fmt, data):
+def legacy_bytes(fmt, data):
     exe = shutil.which('soffice')
     if not exe and sys.platform == 'win32':
         import os
@@ -915,6 +1068,11 @@ def legacy(fmt, data):
             entries = archive_file.infolist()
             if len(entries) > 10000 or sum(e.file_size for e in entries) > 256 << 20 or any(e.flag_bits & 1 or e.file_size > 64 << 20 for e in entries):
                 raise ValueError('OFFICE_OUTPUT')
+    return target, converted
+
+
+def legacy(fmt, data):
+    target, converted = legacy_bytes(fmt, data)
     try:
         yield from office(target, converted)
     except (ModuleNotFoundError, MemoryError, subprocess.TimeoutExpired):
@@ -1035,7 +1193,7 @@ def archive(fmt, data):
     sheets = ET.fromstring(z.read('content.xml')).findall('./{*}sheet') if xml else json.loads(z.read('content.json'))
     pages = []
     for n, sheet in enumerate(sheets,1):
-        lines, topics = [], []
+        lines, topics, figures = [], [], []
         def outline(node, parents, ordinal):
             if len(parents) >= 64 or len(lines) >= 50000:
                 raise ValueError()
@@ -1043,13 +1201,20 @@ def archive(fmt, data):
             ident = node.get('id') or str(ordinal)
             path = parents + [ident]
             topics.append(path)
+            if collect_figures:
+                image = node.find('.//{*}img') if xml else node.get('image')
+                if image is not None:
+                    src = image.get('src','') if not xml else next((v for k,v in image.attrib.items() if k.endswith('src')), '')
+                    src = src.removeprefix('xap:')
+                    if src in z.NameToInfo:
+                        figures.append(dict(resource=src,caption=title,anchor='/'.join(path)))
             lines.append('  ' * len(parents) + '- ' + title)
             children = node.findall('./{*}children/{*}topics/{*}topic') if xml else node.get('children',{}).get('attached',[])
             for i,child in enumerate(children,1):
                 outline(child,path,i)
         outline(sheet.find('./{*}topic') if xml else sheet['rootTopic'],[],1)
         title = sheet.findtext('./{*}title') if xml else sheet.get('title')
-        pages.append(page(n,'\n'.join(lines), sheet=title or str(n), topics=topics))
+        pages.append(page(n,'\n'.join(lines), sheet=title or str(n), topics=topics, figures=figures))
     return pages
 
 
@@ -1084,6 +1249,88 @@ def emit_page(item, send, batch):
             send(b'P', data + b']]}')
 
 
+def sheet_figures(z, sheet, col_name):
+    import xml.etree.ElementTree as ET
+    import posixpath
+    def rels(src):
+        folder,name = posixpath.split(src)
+        rel = posixpath.join(folder,'_rels',name+'.rels')
+        if rel not in z.NameToInfo:
+            return {}
+        return {r.get('Id'):posixpath.normpath(posixpath.join(folder,r.get('Target'))).lstrip('/')
+                for r in ET.fromstring(z.read(rel)) if r.get('TargetMode') != 'External'}
+    figures = []
+    for drawing in rels(sheet).values():
+        if not drawing.startswith('xl/drawings/') or drawing not in z.NameToInfo:
+            continue
+        images = rels(drawing)
+        for item in ET.fromstring(z.read(drawing)):
+            start = item.find('{*}from')
+            if start is None:
+                continue
+            row = int(start.findtext('{*}row'))+1
+            col = int(start.findtext('{*}col'))+1
+            for pic in item.findall('.//{*}blip'):
+                ref = images.get(next((v for k,v in pic.attrib.items() if k.endswith('}embed')),None))
+                if ref in z.NameToInfo:
+                    figures.append(dict(resource=ref,anchor=col_name(col)+str(row),row=row))
+    return figures
+
+
+def figure_image(request, data, page_number):
+    # 使用实际可视页面的坐标。只接受库内原件字节或文档包内的资源名称。
+    from PIL import Image, ImageOps
+    import math
+    _,fmt,coords,key = request.split(':')
+    x,y,r,b = map(float,coords.split(','))
+    if not (0 <= x < r <= 1 and 0 <= y < b <= 1):
+        raise ValueError()
+    resource = bytes.fromhex(key).decode('utf8').lstrip('/')
+    if fmt in ('doc','xls','ppt','wps','et','ods','dps'):
+        fmt,data = legacy_bytes(fmt,data)
+    if fmt == 'pdf':
+        try:
+            import pypdfium2 as pdfium
+            with open_pdfium(pdfium,data) as doc, contextlib.closing(doc[page_number-1]) as sheet:
+                w,h = sheet.get_size()
+                scale = min(4200/max(w,h), 3000/max(w*(r-x),h*(b-y)))
+                with contextlib.closing(sheet.render(scale=scale)) as bmp:
+                    im = bmp.to_pil().copy()
+        except ImportError:
+            import pymupdf
+            with pymupdf.open(stream=data,filetype='pdf') as doc:
+                page = doc[page_number-1]
+                zoom = 4200/max(page.rect.width,page.rect.height)
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom,zoom), alpha=False)
+                im = Image.frombytes('RGB',(pix.width,pix.height),pix.samples)
+    else:
+        if resource:
+            if fmt in ('mht','mhtml'):
+                from email import policy
+                from email.parser import BytesParser
+                msg = BytesParser(policy=policy.default).parsebytes(data)
+                data = next(p.get_payload(decode=True) for n,p in enumerate(msg.walk())
+                            if resource == 'part-'+str(n) and p.get_content_maintype() == 'image')
+            else:
+                with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    if z.getinfo(resource).file_size > 64 << 20:
+                        raise ValueError()
+                    data = z.read(resource)
+        with Image.open(io.BytesIO(data)) as pic:
+            if fmt in ('tif','tiff','gif'):
+                pic.seek(page_number-1)
+            if pic.width*pic.height > MAX_PIXELS:
+                raise ValueError()
+            im = ImageOps.exif_transpose(pic).convert('RGBA')
+    im = im.crop((int(im.width*x),int(im.height*y),math.ceil(im.width*r),math.ceil(im.height*b)))
+    im.thumbnail((4200,4200))
+    while True:
+        out = output_image(im)
+        if len(out) <= 12 << 20:
+            return out
+        im.thumbnail((im.width*3//4,im.height*3//4))
+
+
 def read_document(fmt, data, render, send, emit):
     global native_only, text_only
     text_only = fmt == 'text-pdf'
@@ -1104,6 +1351,8 @@ def read_document(fmt, data, render, send, emit):
                       render=available('pymupdf') or (available('pypdfium2') and available('PIL')) or bool(shutil.which('pdftoppm')),
                       ocr=bool(shutil.which('tesseract')) or available('rapidocr_onnxruntime'),
                       image=available('PIL'), vectors=available('onnxruntime') and available('tokenizers')))
+        elif fmt.startswith('figure:'):
+            send(b'I', figure_image(fmt, data, int(render)))
         elif fmt == 'pdfinfo':
             emit(pdf_info(data))
         elif fmt == 'pdf' and render.startswith('0'):

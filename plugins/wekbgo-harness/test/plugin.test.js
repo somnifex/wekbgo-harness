@@ -106,8 +106,8 @@ test('乱序、拆包、中文、取消与迟到响应', async () => {
     await assert.rejects(request, expected)
   }
   const paused = worker.request('kb_import', {})
-  child.stdout.write(JSON.stringify({ id: frames.at(-1).id, v: 1, error: { code: 'PARSE_BUDGET', reviewPage: 7, message: 'private-path' } }) + '\n')
-  await assert.rejects(paused, { code: 'PARSE_BUDGET', reviewPage: 7, message: '解析预算已用尽' })
+  child.stdout.write(JSON.stringify({ id: frames.at(-1).id, v: 1, error: { code: 'CONFLICT', message: 'private-path' } }) + '\n')
+  await assert.rejects(paused, { code: 'CONFLICT', message: '版本冲突，请重新读取' })
   assert.equal(worker.pending.size, 0)
   worker.dispose()
 })

@@ -102,7 +102,7 @@ test('旧快照保持独立，单独恢复视觉模型不影响精细预设和�
   assert.equal(before.visionModel,'old')
   assert.equal(after.visionModel,'new')
   assert.equal(after.keepImages,false)
-  assert.equal(after.parseBudget,128)
+  assert.equal(after.parseBudget,undefined)
   assert.ok(grantChanged(before,after))
   assert.ok(executionChanged(after,effectiveConfig(old, { ...row, recognition })))
   assert.equal(grantChanged(after,{ ...after, parseBudget:32 }),false)
@@ -112,7 +112,7 @@ test('本库跟随对话时清空全局固定模型，新的接收方不沿用�
   const global = { ...config, parser:'vlm', visionSelection:'fixed', visionProvider:'test', visionModel:'image', allowWholeDocument:true }
   const change = { visionSelection:'current', visionProvider:'', visionModel:'' }
   const recognition = updateOverrides({}, change, [], { ...global, ...change })
-  assert.deepEqual(recognition,change)
+  assert.deepEqual(recognition,{...change,visionConnection:'host',visionUrl:'',visionCredential:''})
   const local = effectiveConfig(global, { ...row, recognition })
   assert.equal(local.allowWholeDocument,false)
   assert.equal(await resolveVisionRoute(host,local,null,signal),undefined)

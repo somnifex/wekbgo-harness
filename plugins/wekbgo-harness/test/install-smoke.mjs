@@ -1,7 +1,7 @@
 // 默认安装 npm pack 的输出。--archive 直接验证当前版本的归档包。
 import { createHash } from 'node:crypto'
 import { spawnSync, spawn } from 'node:child_process'
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
@@ -33,6 +33,13 @@ if (archive) {
 const upgradeFrom = process.env.WEKBGO_UPGRADE_FROM && resolve(process.env.WEKBGO_UPGRADE_FROM)
 const smartOnly = process.argv.includes('--smart-only')
 const browserOnly = process.argv.includes('--browser-only')
+const bulkOnline = process.argv.includes('--bulk-online')
+const modes = ['samples','half','full'].filter(mode => process.argv.includes('--bulk-' + mode))
+const bulkMode = modes[0] || 'samples'
+const bulkVerify = process.argv.includes('--bulk-verify')
+const bulkSampleVerify = process.argv.includes('--bulk-sample-verify')
+const bulkConcurrency = Number(process.env.WEKBGO_BULK_CONCURRENCY || 8)
+assert.ok(Number.isSafeInteger(bulkConcurrency) && bulkConcurrency >= 1 && bulkConcurrency <= 8, 'WEKBGO_BULK_CONCURRENCY 须为 1 至 8')
 const withWeb = process.argv.includes('--web') || smartOnly || browserOnly
 assert.ok(!(smartOnly && browserOnly), '请分开运行 --smart-only 和 --browser-only')
 if (smartOnly || browserOnly || process.env.WEKBGO_TEST_AI_KEY) {
@@ -43,26 +50,36 @@ if (process.env.WEKBGO_TEST_AI_KEY) {
   assert.ok(process.env.WEKBGO_TEST_AI_URL && process.env.WEKBGO_TEST_RANK_URL, '请设置在线模型和重排服务地址')
 }
 if (process.env.WEKBGO_PDF_CORPUS) {
-  assert.ok(smartOnly && !process.env.WEKBGO_TEST_AI_KEY, '批量资料仅允许离线专项测试')
+  assert.ok(smartOnly && (!process.env.WEKBGO_TEST_AI_KEY || bulkOnline), '在线批量资料需要 --bulk-online')
 }
+if (bulkOnline) assert.ok(smartOnly && process.env.WEKBGO_PDF_CORPUS && process.env.WEKBGO_TEST_AI_KEY && process.env.WEKBGO_BULK_REPORT, '在线批量测试缺少资料、模型凭据或报告路径')
+assert.ok(!modes.length || (modes.length === 1 && bulkOnline), '请选择单一 --bulk-online 测试范围')
+assert.ok(!(bulkVerify && bulkSampleVerify),'请分开运行两种快照验证')
+const saveSnapshot = bulkOnline || (bulkVerify && !!process.env.WEKBGO_RETRY_REPORT)
+if (saveSnapshot) {
+  const output = resolve(process.env.WEKBGO_BULK_REPORT)
+  assert.ok(!existsSync(output) && !existsSync(join(dirname(output),'vault-snapshot')), '请使用新的批次目录')
+}
+if (bulkVerify) assert.ok(smartOnly && !bulkOnline && process.env.WEKBGO_BULK_SNAPSHOT && process.env.WEKBGO_TEST_AI_KEY && process.env.WEKBGO_BULK_REPORT, '批量验证缺少快照、模型凭据或报告路径')
+if (bulkSampleVerify) assert.ok(smartOnly && !bulkOnline && process.env.WEKBGO_BULK_SNAPSHOT && process.env.WEKBGO_BULK_SOURCE_REPORT && process.env.WEKBGO_TEST_AI_KEY && process.env.WEKBGO_BULK_REPORT, '样本验证缺少快照、样本报告、模型凭据或报告路径')
 const dir = mkdtempSync(join(import.meta.dirname, 'profile-'))
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(path|pathext|systemroot|windir|comspec|programfiles|processor_architecture)$/i.test(k))),
   ELECTRON_RUN_AS_NODE: '1', DSH_HOME: dir, DSH_TELEMETRY_DISABLED: '1', HOME: dir, USERPROFILE: dir,
-  APPDATA: dir, LOCALAPPDATA: dir, PNPM_HOME: dir, TEMP: dir, TMP: dir, TMPDIR: dir,
+  APPDATA: dir, LOCALAPPDATA: dir, PNPM_MAX_WORKERS:'1', OPENBLAS_NUM_THREADS:'1', PNPM_HOME: dir, TEMP: dir, TMP: dir, TMPDIR: dir,
   XDG_DATA_HOME: dir, XDG_CACHE_HOME: dir, XDG_CONFIG_HOME: dir, npm_config_cache: join(dir, 'npm-cache'),
   npm_config_store_dir: join(dir, 'store'), npm_config_offline: 'true', npm_config_update_notifier: 'false',
 }
 function electron(...args) {
   const recognition = args[1] === 'recognition'
-  const timeout = recognition && env.WEKBGO_PDF_CORPUS ? 2400000
+  const timeout = recognition && bulkOnline ? 12 * 60 * 60 * 1000 : recognition && (bulkVerify || bulkSampleVerify) ? 35 * 60 * 1000 : recognition && env.WEKBGO_PDF_CORPUS ? 2400000
     : recognition || ['vision', 'pdf'].includes(args[1]) ? 420000 : 30000
   const run = spawnSync(join(host, 'DeepSeek Harness.exe'), ['--expose-internals', ...args], {
     cwd: dir, env, windowsHide: true, encoding: 'utf8', timeout, maxBuffer: 8 << 20,
   })
   if (run.error) throw run.error
-  assert.equal(run.status, 0, (run.stderr.slice(-3300) + run.stdout.slice(args[1] === 'vision' ? -6500 : -1500)).replace(/^dsh web:.*$/gm,''))
-  return run.stdout.replace(/^dsh web:.*$/gm,'')
+  assert.equal(run.status, 0, ((run.stderr || '').slice(-3300) + (run.stdout || '').slice(args[1] === 'vision' ? -6500 : -1500)).replace(/^dsh web:.*$/gm,''))
+  return (run.stdout || '').replace(/^dsh web:.*$/gm,'')
 }
 const cli = (...args) => electron(cliPath, ...args)
 async function boot(mode) {
@@ -88,6 +105,14 @@ async function boot(mode) {
       await new Promise(() => {}) // Web 回归结束时由父进程关闭隔离宿主。
     }
     if (mode === 'recognition') {
+      if (process.env.WEKBGO_BULK_VERIFY) {
+        const { testBulkVerification } = await import('./bulk-online.mjs')
+        return await testBulkVerification(ctx, anchor)
+      }
+      if (process.env.WEKBGO_BULK_ONLINE) {
+        const { testBulkOnline } = await import('./bulk-online.mjs')
+        return await testBulkOnline(ctx, anchor)
+      }
       const { testRecognition } = await import('./recognition-smoke.mjs')
       return await testRecognition(ctx, anchor, process.argv[3])
     }
@@ -307,6 +332,13 @@ try {
   if (withWeb) {
     const { webSmoke } = await import('./web-smoke.mjs')
     cli('--profile', 'smoke', '--from-default-profile', 'web', '--dump-config')
+    if (process.argv.includes('--install-guide')) {
+      const startBrowser = () => spawn(join(host, 'DeepSeek Harness.exe'), [cliPath,'--profile','smoke','--no-open','--host','127.0.0.1','--port','0'],{cwd:dir,env,windowsHide:true})
+      await webSmoke(startBrowser(),dir,tarball)
+      await webSmoke(startBrowser(),dir)
+    } else await verifyInstalledWeb(webSmoke)
+  }
+  async function verifyInstalledWeb(webSmoke) {
     cli('plugin', '--profile', 'smoke', 'add', tarball)
     writeFileSync(patch, '- id: wekbgo-harness\n')
     if (process.env.WEKBGO_PYTHON) env.WEKBGO_PYTHON = process.env.WEKBGO_PYTHON
@@ -315,17 +347,38 @@ try {
       const root = join(dir,'smart-vault')
       const row = { root, registration:crypto.randomUUID(), smartDefault:true, name:'合成资料' }
       const config = { root, librariesInitialized:true, libraries:[row] }
+      if (bulkVerify || bulkSampleVerify) {
+        cpSync(resolve(process.env.WEKBGO_BULK_SNAPSHOT),root,{recursive:true})
+        env.WEKBGO_BULK_VERIFY='1'
+        if (bulkSampleVerify) env.WEKBGO_BULK_SOURCE_REPORT=resolve(process.env.WEKBGO_BULK_SOURCE_REPORT)
+        else if (process.env.WEKBGO_RETRY_REPORT) env.WEKBGO_RETRY_REPORT=resolve(process.env.WEKBGO_RETRY_REPORT)
+      }
+      if(process.env.WEKBGO_RECALL) env.WEKBGO_RECALL=resolve(process.env.WEKBGO_RECALL)
+      if (process.argv.includes('--figures')) { config.imageUnderstanding=true; env.WEKBGO_FIGURE_TEST='1' }
       if (process.env.WEKBGO_PDF_CORPUS) {
         env.WEKBGO_PDF_CORPUS = resolve(process.env.WEKBGO_PDF_CORPUS)
         Object.assign(config, { visionSelection:'current', offlineOcr:'off' })
       }
+      if (bulkOnline) {
+        env.WEKBGO_BULK_ONLINE = '1'
+        env.WEKBGO_BULK_MODE = bulkMode
+        env.WEKBGO_BULK_CONCURRENCY = String(bulkConcurrency)
+        if(process.env.WEKBGO_BULK_SAMPLE_PATTERNS) env.WEKBGO_BULK_SAMPLE_PATTERNS=process.env.WEKBGO_BULK_SAMPLE_PATTERNS
+      }
+      if (bulkOnline || bulkVerify || bulkSampleVerify) {
+        env.WEKBGO_BULK_REPORT = resolve(process.env.WEKBGO_BULK_REPORT)
+        Object.assign(config, { parser:'smart', offlineOcr:'off', recognitionScope:'scan', imageUnderstanding:true,
+          visionConcurrency:bulkConcurrency, visionMaxTokens:8192, visionRetries:2, visionTimeout:180 })
+      }
       if (process.env.WEKBGO_TEST_AI_KEY) {
         env.WEKBGO_TEST_AI_KEY = process.env.WEKBGO_TEST_AI_KEY
         env.WEKBGO_TEST_AI_URL = process.env.WEKBGO_TEST_AI_URL
+        if(process.env.WEKBGO_ONLINE_BUSINESS) env.WEKBGO_ONLINE_BUSINESS='1'
         if (process.env.WEKBGO_PUBLIC_PDF) env.WEKBGO_PUBLIC_PDF = resolve(process.env.WEKBGO_PUBLIC_PDF)
-        Object.assign(config,{ embeddingProvider:'openai',embeddingModel:'Qwen3-Embedding-8B',embeddingUrl:env.WEKBGO_TEST_AI_URL,
+        Object.assign(config,{ ...(process.env.WEKBGO_ONLINE_BUSINESS && {visionConnection:'compatible',visionUrl:env.WEKBGO_TEST_AI_URL,visionModel:'Qwen4-35B-A3B',visionCredential:'WEKBGO_TEST_VISION'}), embeddingProvider:'openai',embeddingModel:'Qwen3-Embedding-8B',embeddingUrl:env.WEKBGO_TEST_AI_URL,
           rerank:true,rerankUrl:process.env.WEKBGO_TEST_RANK_URL,rerankModel:'Qwen3-Reranker-8B',
           embeddingCredential:'WEKBGO_TEST_EMBED',rerankCredential:'WEKBGO_TEST_RANK' })
+        if (bulkOnline || bulkVerify || bulkSampleVerify) Object.assign(config, {visionConnection:'compatible',visionUrl:env.WEKBGO_TEST_AI_URL,visionModel:'Qwen4-35B-A3B',visionCredential:'WEKBGO_TEST_VISION'})
       }
       const oldPython = env.WEKBGO_PYTHON
       delete env.WEKBGO_PYTHON
@@ -342,6 +395,8 @@ try {
         launch('chat')
         console.log('真实 Web 会话隔离、首条消息离线工具调度、忙时改选拒绝及清空撤权通过')
       }
+      if (browserOnly && process.argv.includes('--review-queue')) env.WEKBGO_REVIEW_QUEUE='1'
+      if (browserOnly && process.argv.includes('--diagnostic')) env.WEKBGO_DIAGNOSTIC='1'
       const web = spawn(join(host, 'DeepSeek Harness.exe'), [
         '--expose-internals', ...(browserOnly ? [import.meta.filename,'browser'] : [cliPath, '--profile', 'smoke', '--no-open', '--host', '127.0.0.1', '--port', '0']),
       ], { cwd: dir, env, windowsHide: true })
@@ -352,5 +407,10 @@ try {
   }
   if (!smartOnly && !browserOnly) console.log('DSH 临时配置安装、八个工具、两份技能、授权、检索、重载失败回滚、重启、禁用和卸载后保留原文均通过')
 } finally {
+  if (saveSnapshot && existsSync(join(dir,'smart-vault'))) {
+    const snapshot = join(dirname(resolve(process.env.WEKBGO_BULK_REPORT)), 'vault-snapshot')
+    cpSync(join(dir,'smart-vault'),snapshot,{recursive:true})
+    console.log('已保存批量测试知识库快照')
+  }
   rmSync(dir, { recursive: true, force: true, maxRetries: 8 })
 }

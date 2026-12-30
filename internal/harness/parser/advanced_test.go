@@ -60,7 +60,7 @@ func TestPageCheckpoints(t *testing.T) {
 	}
 }
 
-func TestInterruptedParse(t *testing.T) {
+func TestParseWithoutFileQuota(t *testing.T) {
 	fixture := "from PIL import Image; import io,sys; out=io.BytesIO(); im=Image.new('RGB',(50,50),'red'); im.save(out,'TIFF',save_all=True,append_images=[Image.new('RGB',(50,50),'blue')]);sys.stdout.buffer.write(out.getvalue())"
 	data, e := exec.CommandContext(t.Context(), "python", "-I", "-B", "-c", fixture).Output()
 	if e != nil {
@@ -74,11 +74,7 @@ func TestInterruptedParse(t *testing.T) {
 		json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"finish_reason": "stop", "message": map[string]any{"content": string(result)}}}})
 	}))
 	defer server.Close()
-	o := Options{Mode: "vlm", Endpoint: server.URL, Model: "sample", AllowRemote: true, AllPages: true, MaxRequests: 1}
-	var exhausted BudgetError
-	if _, e = Parse(t.Context(), "scan.tiff", data, o); !errors.As(e, &exhausted) || exhausted.Page != 2 || calls.Load() != 1 {
-		t.Fatal(e)
-	}
+	o := Options{Mode: "vlm", Endpoint: server.URL, Model: "sample", AllowRemote: true, AllPages: true}
 	o.AllowRemote = false
 	if _, e = Parse(t.Context(), "scan.tiff", data, o); e == nil || !strings.Contains(e.Error(), "授权") {
 		t.Fatal(e)

@@ -102,8 +102,8 @@ func TestLegacyImportKeepsLastResult(t *testing.T) {
 	for k, v := range map[string]string{"WEKBGO_ROOT": t.TempDir(), "WEKBGO_PARSER": "mineru", "WEKBGO_MINERU_MODE": "self", "WEKBGO_MINERU_URL": srv.URL, "WEKBGO_PARSE_ALL": "true", "WEKBGO_ALLOW_REMOTE_PARSE": "true"} {
 		t.Setenv(k, v)
 	}
-	const file = "验收.pdf"
-	if err := c.store.WriteFile(file, []byte("%PDF-1.7"), 0600); err != nil {
+	const file = "验收.png"
+	if err := c.store.WriteFile(file, img.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
 	in := result{"path": file}

@@ -59,14 +59,17 @@ func TestVLMContract(t *testing.T) {
 	}))
 	defer server.Close()
 	o := Options{Endpoint: server.URL + "/v1", Model: "fixture"}
-	if _, e := vision(t.Context(), []byte{1}, 1, o); e == nil {
-		t.Fatal("wrong page")
+	if _, e := vision(t.Context(), []byte("%PDF-1.7"), 2, o); e == nil {
+		t.Fatal("PDF 原件不得发往 VLM")
 	}
-	p, e := vision(t.Context(), []byte{1}, 2, o)
+	if _, e := vision(t.Context(), []byte{1}, 1, o); e == nil {
+		t.Fatal("拒绝非图片字节")
+	}
+	p, e := vision(t.Context(), []byte("\x89PNG\r\n\x1a\n"), 2, o)
 	if e != nil || p.Text != "见表" {
 		t.Fatal(p, e)
 	}
-	if _, e = Parse(t.Context(), "示例.pdf", []byte("%PDF-1.7"), Options{Mode: "mineru", MinerUMode: "cloud", AllowRemote: true}); e == nil || !strings.Contains(e.Error(), "授权") {
+	if _, e = Parse(t.Context(), "示例.pdf", []byte("%PDF-1.7"), Options{Mode: "mineru", MinerUMode: "cloud", AllowRemote: true}); e == nil || !strings.Contains(e.Error(), "PDF 原件") {
 		t.Fatal(e)
 	}
 }

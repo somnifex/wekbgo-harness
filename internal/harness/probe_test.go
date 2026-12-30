@@ -25,7 +25,7 @@ func TestLayoutChoice(t *testing.T) {
 
 func TestProbeIsIndependent(t *testing.T) {
 	c := newCore(t)
-	o := parser.Options{MaxRequests: 2, Endpoint: "https://example.invalid", Model: "A"}
+	o := parser.Options{Endpoint: "https://example.invalid", Model: "A"}
 	calls := 0
 	test := func(ctx context.Context, cfg *types.ParserEngineConfig, name string) (bool, error) {
 		calls++
@@ -47,12 +47,14 @@ func TestProbeIsIndependent(t *testing.T) {
 			t.Fatal(caps)
 		}
 	}
-	if _, err := c.probeFeatures(t.Context(), "full", o, test); err == nil || calls != 5 {
-		t.Fatal("检测超出预算")
+	out, err := c.probeFeatures(t.Context(), "full", o, test)
+	if err != nil || out.(result)["calls"] != 4 {
+		t.Fatal(out, err)
 	}
 	stop, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := c.probeFeatures(stop, "basic", o, test); err == nil || calls != 5 {
+	previous := calls
+	if _, err := c.probeFeatures(stop, "basic", o, test); err == nil || calls != previous {
 		t.Fatal("取消后仍发出请求")
 	}
 }

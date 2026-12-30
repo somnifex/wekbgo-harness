@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { defaults } from '../lib/config.js'
 import { createJobs, estimate } from '../lib/jobs.js'
 
-function fixture(rejected = [], finish = 'stop') {
+function fixture(rejected = [], finish = 'stop', extra = {}) {
   const saved = new Map(), calls = []
   const request = async (op, args, signal, timeout, progress) => {
     signal?.throwIfAborted()
@@ -18,7 +18,7 @@ function fixture(rejected = [], finish = 'stop') {
       assert.deepEqual(args.pageRefs.map(v => v.page), [1,2,3])
       assert.ok(args.pageRefs.every(ref => saved.has(ref.key)))
       progress({ stage: '向量化', calls: 2, cached: 1 })
-      return { indexed: true, pages: 3, review: rejected.splice(0), engine: 'dsh-vlm' }
+      return { indexed: true, pages: 3, review: rejected.splice(0), engine: 'dsh-vlm', ...extra }
     }
     throw Error(op)
   }
@@ -36,13 +36,24 @@ function fixture(rejected = [], finish = 'stop') {
   return { create, calls, saved }
 }
 
+test('图片定位问题与正文复核分开持久化并结算为待复核', async () => {
+  const {create}=fixture([], 'stop', {figureReview:{2:'图片坐标无效'}})
+  const jobs=create({})
+  await jobs.start('kb_import',{path:'资料/图文.pdf',revision:'rev'},{pages:3},{agent:{}})
+  const state=await create({}).status(jobs.snapshot().id)
+  assert.equal(state.state,'待复核')
+  assert.deepEqual(state.report.figureReview,{2:'图片坐标无效'})
+  assert.deepEqual(state.report.review,[])
+  assert.equal(state.report.indexed,1)
+})
+
 test('视觉断点在重启后仅补缺页，损坏、原件变化和模型变化使缓存失效', async () => {
-  const { create, calls, saved } = fixture()
+  const { create, calls, saved } = fixture([3])
   const run = (jobs, revision = 'rev') => jobs.start('kb_import', { path: '资料/测试.pdf', revision }, { pages: 3 }, { signal: new AbortController().signal, agent: {} })
-  const first = create({ parseBudget: 2 })
-  await assert.rejects(run(first), /预算/)
+  const first = create({})
+  await run(first)
   const id = first.snapshot().id
-  assert.equal(first.snapshot().calls, 2)
+  assert.equal(first.snapshot().calls, 3)
   const second = create({})
   assert.equal((await second.status(id)).state, '待复核')
   assert.deepEqual((await second.status(id)).report.review, [3])
@@ -53,7 +64,7 @@ test('视觉断点在重启后仅补缺页，损坏、原件变化和模型变�
   assert.equal(report.outputTokens, 128)
   assert.deepEqual(report.usage, { inputTokens: 0, outputTokens: 128, inputReports: 0, outputReports: 1 })
   assert.deepEqual((await create({}).status(report.jobId)).usage, report.usage)
-  assert.deepEqual(calls, [1,2,3])
+  assert.deepEqual(calls, [1,2,3,3])
   const corrupt = [...saved.values()].find(item => item.payload && JSON.parse(Buffer.from(item.payload,'base64')).page === 2)
   corrupt.sum = 'bad'
   assert.equal((await run(create({}))).cacheHits, 2)
@@ -66,7 +77,7 @@ test('视觉断点在重启后仅补缺页，损坏、原件变化和模型变�
 test('截断后仍结算已上报用量，重启不丢失记录或复用失败页', async () => {
   const { create, calls } = fixture([], 'length')
   for (let attempt = 1; attempt <= 2; attempt++) {
-    const jobs = create({ outputBudget: 1024 })
+    const jobs = create({})
     const task = jobs.start('kb_import', { path: '手册.pdf', revision: 'r' }, { pages: 3 }, { agent: {} })
     await assert.rejects(task, /输出不完整/)
     const state = await create({}).status(jobs.snapshot().id)
@@ -80,21 +91,20 @@ test('截断后仍结算已上报用量，重启不丢失记录或复用失败�
   }
 })
 
-test('原生解析耗尽预算时保留已用次数和原页，未确定页码时不伪造页码', async () => {
+test('解析错误保存已用次数与已知页码，不再设置文件级调用预算', async () => {
   for (const reviewPage of [7, undefined]) {
     const jobs = createJobs({ ...defaults, parser: 'mineru' }, async () => ({
       async request(op, args, signal, timeout, progress) {
         if (op === 'kb_record') return
         assert.equal(op, 'kb_import')
         progress({ stage: '解析', done: 6, total: 40, calls: 3 })
-        throw Object.assign(new Error('解析预算已用尽'), { code: 'PARSE_BUDGET', reviewPage })
+        throw Object.assign(new Error('页面解析失败'), { code: 'PARSE_FAILED', reviewPage })
       },
     }))
-    await assert.rejects(jobs.start('kb_import', { path: '手册.pdf' }, { pages: 40 }), /预算/)
+    await assert.rejects(jobs.start('kb_import', { path: '手册.pdf' }, { pages: 40 }), /页面解析失败/)
     const job = jobs.snapshot()
-    assert.equal(job.state, '待复核')
-    assert.equal(job.reason, '解析预算已用尽')
-    assert.deepEqual(job.report?.review, reviewPage ? [7] : undefined)
+    assert.equal(job.state, '失败')
+    assert.equal(job.error.page, reviewPage)
     assert.equal(job.calls, 3)
   }
 })
@@ -131,7 +141,7 @@ test('导入预估尊重复杂页范围，缺少页数标为待核实', async ()
   assert.match(await preview({}, { pages: 5 }), /增强 2 页/)
   assert.match(await preview({ parseAll: true }, { pages: 5 }), /增强 5 页/)
   assert.match(await preview({}, {}), /页数待核实/)
-  assert.match(await preview({ parser: 'mineru', mineruMode: 'cloud', parseBudget: 7 }, { pages: 205 }), /最多上传 7 片/)
+  assert.match(await preview({ parser: 'mineru', mineruMode: 'cloud' }, { pages: 205 }), /205 页/)
 })
 
 test('视觉复核固定提供方，受限预设走子代理，容量不足或预设携带工具时走无工具模型', async () => {

@@ -137,11 +137,13 @@ func (u *Upload) Publish(ctx context.Context, digest string, check func(string, 
 	if _, err := u.file.Seek(0, io.SeekStart); err != nil {
 		return "", err
 	}
-	b, err := io.ReadAll(io.LimitReader(u.file, u.size+1))
+	b := make([]byte, u.size)
+	_, err := io.ReadFull(u.file, b)
 	if err != nil {
 		return "", err
 	}
-	if int64(len(b)) != u.size || Hash(b) != digest {
+	var extra [1]byte
+	if n, end := u.file.Read(extra[:]); n != 0 || end != io.EOF || Hash(b) != digest {
 		return "", ErrConflict
 	}
 	if err = check(u.target, b); err != nil {

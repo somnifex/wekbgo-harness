@@ -8,9 +8,9 @@ WeKBGo-Harness 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-ha
 
 ## 版本与下载
 
-**[0.5.0 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.5.0)**　[下载 Windows x64 插件](https://github.com/somnifex/wekbgo-harness/releases/download/v0.5.0/wekbgo-harness-0.5.0.tgz) · [PDF 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.5.0/wekbgo-harness-user-guide-0.5.0.pdf) · [离线 HTML 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.5.0/wekbgo-harness-user-guide-0.5.0.html) · [SHA256SUMS](https://github.com/somnifex/wekbgo-harness/releases/download/v0.5.0/SHA256SUMS)
+**[0.10.1 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.1)**　[下载 Windows x64 插件](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.1/wekbgo-harness-0.10.1.tgz) · [PDF 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.1/wekbgo-harness-user-guide-0.10.1.pdf) · [离线 HTML 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.1/wekbgo-harness-user-guide-0.10.1.html) · [SHA256SUMS](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.1/SHA256SUMS)
 
-**0.8.3 候选版** 尚未公开发布。下文介绍候选版功能，使用 0.5.0 时请查阅上方同版手册。参见[本版变化](CHANGELOG.md#wekbgo-harness-083待发布)和[候选包校验值](docs/harness/README.md#083-候选验证记录)。
+[本版变化](CHANGELOG.md#wekbgo-harness-01012026-12-30) · [发行包校验值](docs/harness/README.md#0101-发行验证记录) · [升级与回退](docs/harness/user-guide.md#如何升级和回退)
 
 ## 功能
 
@@ -21,7 +21,10 @@ WeKBGo-Harness 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-ha
 - **文档管理**　在目录树中浏览，按类型、处理状态和多个标签筛选，按名称或更新时间排序。每页默认 50 条，可改为 30 或 100 条。
 - **笔记与原件**　在管理页新建和编辑 Markdown，查看 PDF 和图片，批量移动、重新解析或移入回收站。回收站位于库内的隐藏目录，恢复时不会覆盖同名文件。
 - **任务中心**　跨库查看当前进度，按文件回查解析报告。切库不停止任务。离页时已保存的文件可继续解析，未传完的文件需重新选择。
-- **识别与复核**　按需使用 DSH 视觉模型识别扫描页和图片。表格或表单识别有误时，可改用纯文字转录当前页或全文。[转录失败后](docs/harness/user-guide.md#转录失败后继续使用知识库)仍可检索已索引内容。
+- **图片检索**　在智能解析中开启图片分离后，可按画面内容检索插图、核对原页，在对话中引用图片。图表描述保留可辨读数、单位和变化趋势。复杂流程图概括主要节点、分支及结果。
+- **识别与复核**　按需使用 DSH 视觉模型识别扫描页和图片。支持逐页核对、跳过与撤销，可对照原页[校正图片描述](docs/harness/user-guide.md#人工校正图片描述)和 PDF 正文并更新索引。表格或表单识别有误时，可改用纯文字转录当前页或全文。[转录失败后](docs/harness/user-guide.md#转录失败后继续使用知识库)仍可检索已索引内容。
+
+[图片分离与智能理解](docs/harness/user-guide.md#分离与检索插图)默认关闭。开启后可用图中内容检索插图、对照关联正文和 PDF 原页，在对话中引用图片。
 
 ## 快速开始
 
@@ -29,7 +32,7 @@ WeKBGo-Harness 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-ha
 
 以下示例适用于 **Windows x64**，已在 DeepSeek Harness（DSH）`0.4.0-rc.1` 上验证。请先安装 DSH 桌面版。详细步骤见[图文用户手册](docs/harness/user-guide.md)，同版 HTML 和 PDF 可独立离线阅读。
 
-1. 选择[正式版下载](#版本与下载)或本地候选包 `dist/wekbgo-harness/0.8.3/wekbgo-harness-0.8.3.tgz`，用同版 `SHA256SUMS` 核验，**无需解压**。候选附件不随源码分发。
+1. 从[发行版](#版本与下载)下载插件包 `wekbgo-harness-0.10.1.tgz`，用同版 `SHA256SUMS` 核验，**无需解压**。
 2. 按住 Shift 并右键单击压缩包，复制文件路径。
 3. 在 DSH 打开 **插件 → 添加插件**，粘贴路径，去掉首尾的双引号，点 **安装 → 立即启用**。
 
@@ -59,7 +62,7 @@ Windows 下可使用普通账号运行，无需安装系统服务。遇到原生
 
 - 笔记和原件保存在本地。隐藏目录 `.wekbgo` 包含索引、解析缓存、断点和笔记历史。升级前停用插件，备份 DSH 配置和完整知识库目录。
 - **移除登记** 保留磁盘文件。**永久删除** 需输入库名确认，会删除整个目录及全部内容。清空选库不会删除已进入对话历史的内容。
-- 检索结果会交给当前聊天模型。远程嵌入和重排可能发送查询、资料或候选片段；远程解析可能发送页图或整份原件。授权前请核对范围与接收方，密钥交由 DSH 托管。
+- 检索结果会交给当前聊天模型。远程嵌入和重排可能发送查询、资料或候选片段；远程解析只传图片和必要上下文，PDF 在本机渲染，禁止发送 PDF 原件和分片。授权前请核对范围与接收方，密钥交由 DSH 托管。
 
 ## 源码构建
 

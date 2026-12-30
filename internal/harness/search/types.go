@@ -27,6 +27,9 @@ type Page struct {
 }
 
 type Region struct {
+	Manual                 bool
+	Offset                 int
+	Caption, Context       string
 	Kind, Text, Attachment string
 	Box                    []float64
 	Review                 bool
@@ -47,16 +50,21 @@ type CellPart struct {
 }
 
 type Source struct {
-	TableBox   []float64   `json:"tableBox,omitempty"`
-	CellBoxes  [][]float64 `json:"cellBoxes,omitempty"`
-	CellParts  []CellPart  `json:"cellParts,omitempty"`
-	Kind       string      `json:"kind,omitempty"`
-	Attachment string      `json:"attachment,omitempty"`
-	Box        []float64   `json:"box,omitempty"`
-	Table      int         `json:"table,omitempty"`
-	Row        int         `json:"row,omitempty"`
-	Headers    []string    `json:"headers,omitempty"`
-	Cells      []string    `json:"cells,omitempty"`
+	Manual        bool        `json:"manual,omitempty"`
+	Caption       string      `json:"caption,omitempty"`
+	Generated     bool        `json:"generated,omitempty"`
+	Related       []string    `json:"related,omitempty"`
+	FigureContext string      `json:"figureContext,omitempty"`
+	TableBox      []float64   `json:"tableBox,omitempty"`
+	CellBoxes     [][]float64 `json:"cellBoxes,omitempty"`
+	CellParts     []CellPart  `json:"cellParts,omitempty"`
+	Kind          string      `json:"kind,omitempty"`
+	Attachment    string      `json:"attachment,omitempty"`
+	Box           []float64   `json:"box,omitempty"`
+	Table         int         `json:"table,omitempty"`
+	Row           int         `json:"row,omitempty"`
+	Headers       []string    `json:"headers,omitempty"`
+	Cells         []string    `json:"cells,omitempty"`
 }
 
 type Query struct {

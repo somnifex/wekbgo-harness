@@ -87,7 +87,7 @@ export function createDocuments(config, getWorker) {
         rows.push({ path, to, key, revision: item.revision, state: '等待中' })
         targets.push(path + (to ? ' → ' + to : '') + (mode === 'restore' ? ' · ' + key.slice(-8) : mode === 'parse' ? ' · 使用库内原件，无需重传' : ''))
       }
-      if (channels.size) targets.push(...channels, '每份文件解析预算 ' + config.parseBudget + ' 次')
+      if (channels.size) targets.push(...channels)
       pending = { token: randomUUID(), rows, signature, expires: Date.now() + 60000 }
       return { targets, token: pending.token }
     }

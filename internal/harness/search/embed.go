@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -251,6 +252,8 @@ func (m model) rerank(ctx context.Context, query string, hits []Hit) ([]Hit, err
 	if len(out.Results) != n {
 		return nil, errors.New("重排结果不完整")
 	}
+	// 给融合结果里最靠前的关键词证据保留一个位置，避免设备编号和短实体被重排完全挤出。
+	lexical := slices.IndexFunc(hits[:n], func(h Hit) bool { return slices.Contains(h.Channels, "keyword") })
 	reordered := make([]Hit, 0, len(hits))
 	seen := map[int]bool{}
 	for _, r := range out.Results {
@@ -261,7 +264,11 @@ func (m model) rerank(ctx context.Context, query string, hits []Hit) ([]Hit, err
 		h := hits[*r.Index]
 		h.Score = *r.Score
 		h.Channels = append(h.Channels, "rerank")
-		reordered = append(reordered, h)
+		if *r.Index == lexical && len(reordered) > 1 {
+			reordered = slices.Insert(reordered, 1, h)
+		} else {
+			reordered = append(reordered, h)
+		}
 	}
 	return append(reordered, hits[n:]...), nil
 }
