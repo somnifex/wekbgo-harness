@@ -4,7 +4,31 @@
 
 ## 交付范围
 
+[WeKBGo-Harness 0.10.2 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.2) 面向 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。发布日期为 2026-12-30。
+
 [WeKBGo-Harness 0.10.1 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.1) 面向 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。发布日期为 2026-12-30。
+
+## 0.10.2 发行验证记录
+
+| 文件名 | 字节数 | sha256 |
+| --- | ---: | --- |
+| wekbgo-harness-0.10.2.tgz | 51598420 | 635cce20a15c88a87f427ac88452cdb44188e3d9db085b8ecdfae65996f176a7 |
+| wekbgo-harness-user-guide-0.10.2.html | 2870922 | cf1b1c9aa431024d32e25d20bb11af64cc20a7b35a5357b08cf14196c59f6ea7 |
+| wekbgo-harness-user-guide-0.10.2.pdf | 2338168 | 4b3174db1795e3bacf3fa6c09643fdaccf0f87684b8bba1813edc54176eabbf8 |
+
+正式包与候选包仅插件 README 中的下载说明不同。正式包复验使用隔离 DSH。原生程序 SHA-256 为 47af346074d3d7d0088dd9d26ebb631b7d65b33bd2a978321f4a906d2f3598c1。
+
+- 在隔离 DSH 中用 0.8.3 把本库识别质量设为精细。原地升级至 0.10.1 后，全局可保存，本库勾选 Windows 兼容模式时误报“请检查服务地址、模型和凭据”。继续升级至 0.10.2 后，同一库保存成功，重开设置后兼容模式和精细预设均保留。单独修改表格设置、全部恢复继承也通过。见本机 `build/settings-fix/release-settings.log`。
+- Node 24.22.3 的 101 项测试、插件相关 Go 短测与 vet 通过。归档包通过 0.10.1 原地升级、独立恢复备份和 DSH Web 回归，覆盖凭据轮换、双窗口保存、会话选库、导入与检索。原生程序和模型与 0.10.1 逐文件摘要相同。本次未调用在线模型。
+- 隔离 DSH 重拍安装、启用、运行状态与基本信息截图。手册含 25 节和 44 张截图，离线 HTML 在 375 和 1280 像素宽度下目录跳转正常、无横向溢出。PDF 共 27 页。
+
+### 0.10.2 历史候选附件
+
+| 文件名 | 字节数 | sha256 |
+| --- | ---: | --- |
+| wekbgo-harness-0.10.2.tgz | 51598460 | 2a9e233c4fdf6459d35b9662b076804a249f070335a622d2cd29cbbafc44d5c9 |
+| wekbgo-harness-user-guide-0.10.2.html | 2870860 | 1a2392639ab93b7408dd9e16a82300338cc7496deee402de8a66409618facb21 |
+| wekbgo-harness-user-guide-0.10.2.pdf | 2339553 | 7219f2c64a11d827d1f4273f691161ff2afa7b065b761d71a2acb70ccea7115b |
 
 ## 0.10.1 发行验证记录
 
@@ -18,7 +42,7 @@
 
 原生程序 SHA-256 为 47af346074d3d7d0088dd9d26ebb631b7d65b33bd2a978321f4a906d2f3598c1。离线手册含 25 节、44 张脱敏截图。
 
-## 当前验证
+## 0.10.1 验证结果
 
 - 归档包通过 0.10.0 原地升级、独立备份恢复、宿主重启和卸载、双窗口检索、会话撤权、批量导入与窄屏回归。见本机 build/review-upgrade.log。离线 HTML 在 375 与 1280 像素宽度下无横向溢出，目录和图片完整。PDF 共 27 页，已核对页脚与图文边界。
 

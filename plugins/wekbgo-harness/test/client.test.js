@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { defaults } from '../lib/config.js'
+import { managementRoute } from '../lib/management.js'
 
 function find(node, match) {
   if (!node || typeof node !== 'object') return
@@ -74,6 +75,35 @@ test('Windows 运行时兼容默认未选并沿用草稿提交', async () => {
   assert.equal(requests.find(row => row.op === 'validateSettings').args.windowsCompatibility, true)
   assert.deepEqual(JSON.parse(JSON.stringify(submitted)), { ops: [{ op: 'set', path: ['windowsCompatibility'], value: true }], revision: 3 })
   assert.ok(text(page.draw()).includes('已保存'))
+  page.close()
+})
+
+test('旧库在基本信息保存兼容模式和恢复解析继承时不提交已移除的用量上限', async () => {
+  const recognition = { recognitionQuality:'precise', visionEdge:3072, recognitionScope:'complex', keepImages:false }
+  const row = { root:'~/示例', name:'示例', registration:'id', pageGrant:'grant',
+    recognition:{ ...recognition, parseBudget:128, outputBudget:524288 } }
+  const value = { ...defaults, root:row.root, parser:'smart', libraries:[row] }
+  const route = managementRoute(value, assert.fail, undefined, { libraries:value.libraries })
+  const form = { state:{ value, revision:1, status:'ready', writable:true }, async mutate(ops) {
+    for (const op of ops) value[op.path[0]] = op.value
+    this.state.revision++
+    return true
+  } }
+  const page = clientHarness({ fetch: (url, options) => route.fetch(new Request('http://localhost' + url, options)) }).settings(form)
+  const save = () => page.draw().props.onSubmit({ preventDefault() {} })
+  find(page.draw(), item => item.type === 'select' && !item.props.name).props.onChange({ target:{value:row.root} })
+  input(page.draw(), 'windowsCompatibility').props.onChange({ target:{checked:true} })
+  await save()
+  assert.equal(text(find(page.draw(), item => item.props?.role === 'status')), '已保存')
+  assert.equal(value.windowsCompatibility, true)
+  assert.equal(value.libraries[0], row)
+  input(page.draw(), 'keepTables').props.onChange({ target:{checked:false} })
+  await save()
+  assert.deepEqual({ ...value.libraries[0].recognition }, { ...recognition, keepTables:false })
+  assert.equal(value.libraries[0].pageGrant, 'grant')
+  find(page.draw(), item => item.type === 'button' && text(item) === '全部恢复继承').props.onClick()
+  await save()
+  assert.equal(value.libraries[0].recognition, undefined)
   page.close()
 })
 

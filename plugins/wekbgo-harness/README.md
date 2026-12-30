@@ -6,11 +6,13 @@
 
 ## 安装与构建
 
-1. 从 [GitHub 发行页](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.1) 下载 `wekbgo-harness-0.10.1.tgz`，用同版 `SHA256SUMS` 核对校验值，**无需解压**。
+1. 从 [GitHub 发行页](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.2) 下载 `wekbgo-harness-0.10.2.tgz`，用同版 `SHA256SUMS` 核对校验值，**无需解压**。
 2. 按住 Shift 并右键单击压缩包，复制文件路径。
 3. 在 Windows x64 的 DSH 桌面版打开 **插件 → 添加插件**，粘贴路径，去掉首尾的双引号，点 **安装 → 立即启用**。
 
 **Windows 升级**　先等待后台任务结束，备份配置和完整知识库。请先停用旧版，等组件显示 **已关闭** 后再添加新版包。若安装详情出现 `ERR_PNPM_EPERM` 和 `bin` 路径，请完全退出 DSH，重新打开后保持插件停用再试。无需删除库或索引。
+
+**旧库设置保存失败**　若全局可以保存，进入旧库却提示“请检查服务地址、模型和凭据”，升级到 0.10.2 后重新保存。插件会忽略旧版识别质量预设中已废弃的累计用量上限，保留本库的模型和识别质量。无需重填密钥或恢复全部继承。
 
 从 0.8.2 起，Windows 在 `%LOCALAPPDATA%\WeKBGo-Harness\runtime` 按 SHA-256 保存原生程序运行副本，每个不同的程序约占 61 MiB。启动时校验包内程序并逐字节核对副本。停用插件并退出 DSH 后可以清理该目录，下次启动时自动重建。
 

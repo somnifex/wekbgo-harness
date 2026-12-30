@@ -2,6 +2,12 @@
 
 [插件首页](README.md) · [发布指南](docs/harness/release.md) · [服务端历史](#wekbgo-服务端)
 
+## WeKBGo-Harness 0.10.2（2026-12-30）
+
+[下载发行版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.2) · [升级与回退](docs/harness/user-guide.md#如何升级和回退) · [验证记录](docs/harness/README.md#0102-发行验证记录)
+
+- 修复旧库保存设置时误报“请检查服务地址、模型和凭据”的问题。保存时忽略旧版识别质量预设中的两项累计用量上限，保留本库有效设置。无需重建索引或重配凭据。
+
 ## WeKBGo-Harness 0.10.1（2026-12-30）
 
 [下载发行版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.1) · [升级与回退](docs/harness/user-guide.md#如何升级和回退) · [验证记录](docs/harness/README.md)

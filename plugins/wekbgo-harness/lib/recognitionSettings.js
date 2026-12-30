@@ -18,6 +18,9 @@ export function hasOverride(values, group) {
 
 export function updateOverrides(saved, changes, reset, current) {
   const next = { ...saved }
+  // 旧库的质量预设含已废弃的累计上限，不能随本库设置重新提交。
+  delete next.parseBudget
+  delete next.outputBudget
   for (const [group, keys] of Object.entries(recognitionGroups)) {
     if (reset.includes(group)) for (const key of keys) delete next[key]
     if (hasOverride(changes, group)) {
