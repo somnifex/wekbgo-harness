@@ -104,7 +104,7 @@
             rows.length>1 ? h('select',{'aria-label':'选择插图',value:current.key,disabled:locked,onChange:event=>pick(rows[event.currentTarget.selectedIndex])},
               rows.map(row=>h('option',{key:row.key,value:row.key},location(row)+' · '+(row.anchor || '图片 '+row.number)+' · '+(row.manual?'人工校正':labels[row.status])))) : h('small',null,location(current)),
             current.caption && h('h3',null,current.caption),
-            h('div',{className:'wk-bar'},h('strong',null,current.manual || !current.description?'图片描述':'AI 图片描述'),h('span',{className:'wk-kind'},current.manual?'人工校正':labels[current.status])),
+            h('div',{className:'wk-bar'},h('strong',null,current.manual || !current.description?'图片描述':'AI 图片描述'),statusLabel(current.manual ? '人工校正' : labels[current.status])),
             current.issue && h('p',{role:'status',className:'wk-issue'},current.issue),
             current.status==='detected' && h('p',null,'如需裁图和描述，请在智能解析中开启“图片分离与智能理解”，再从文档菜单选择“补充图片理解”。'),
             editing ? h(CorrectionEditor,{label:'图片描述',initial:current.description || '',limit:2000,allowSame:current.status!=='ready',save:correct,cancel:()=>edit(false),saving}) :

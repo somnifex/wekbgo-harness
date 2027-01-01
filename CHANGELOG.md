@@ -2,6 +2,14 @@
 
 [插件首页](README.md) · [发布指南](docs/harness/release.md) · [服务端历史](#wekbgo-服务端)
 
+## WeKBGo-Harness 0.10.4（2027-01-01）
+
+[下载发行版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.4) · [升级与回退](docs/harness/user-guide.md#如何升级和回退) · [验证记录](docs/harness/README.md#0104-发行验证记录)
+
+- 知识库首页突出新建和导入，集中显示分组、搜索和排序。任务中心用文字和颜色区分进度与异常，便于查找需要处理的文件。
+- 调整设置导航、阅读面板和图库的布局，统一浅色、深色和窄屏下的按钮、焦点与状态提示。保留原有数据、权限和操作。
+- 更新图文手册及离线 HTML、PDF，补充插件设计规范和窄屏回归检查。
+
 ## WeKBGo-Harness 0.10.3（2026-12-30）
 
 [下载发行版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.3) · [升级与回退](docs/harness/user-guide.md#如何升级和回退) · [验证记录](docs/harness/README.md#0103-发行验证记录)

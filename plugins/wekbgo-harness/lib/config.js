@@ -37,7 +37,7 @@ export const choices = {
 export { recognitionFields }
 
 export function configSchema(Schema) {
-  // 名录仅供界面使用，不参与运行时比对，收藏和置顶不会中止任务。
+  // 按库比较登记标识和生效配置，避免收藏或置顶中止正在运行的任务。
   const fields = Object.fromEntries(Object.entries(defaults).map(([field, value]) => {
     const schema = choices[field] ? Schema.union(choices[field]) : Schema[typeof value]()
     return [field, schema.default(value).volatile()]

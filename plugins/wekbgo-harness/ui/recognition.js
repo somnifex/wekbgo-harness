@@ -1,7 +1,7 @@
     function CapabilityList({ info }) {
       if (!info) return h('small', { role: 'status' }, '正在检查识别能力…')
       if (info.error) return h('small', { role:'alert' }, info.error)
-      const state = (label, ok) => h('div', { className:'wk-bar' }, label, h('strong', null, ok == null ? '检测失败' : ok ? '可用' : '未检测到'))
+      const state = (label, ok) => h('div', { className:'wk-bar' }, label, statusLabel(ok == null ? '检测失败' : ok ? '可用' : '未检测到'))
       return h('div', { className:'wk-capabilities' }, state('PDF 文字读取', info.pdf), state('PDF 页面转图片', info.render), state('图片读取', info.image),
         h('div', { className:'wk-bar' }, 'AI 文字识别', h('strong', null, info.model || (['smart','vlm'].includes(info.mode) ? '请配置支持图片的 DSH 模型' : '当前模式未启用'))),
         h('div', { className:'wk-bar' }, '离线文字识别', h('strong', null, info.ocr ? '已安装' : info.model ? '可选，无需安装' : '未检测到')),

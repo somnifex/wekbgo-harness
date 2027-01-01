@@ -4,11 +4,28 @@
 
 ## 交付范围
 
+[WeKBGo-Harness 0.10.4 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.4) 面向 Windows x64，发布日期为 2027-01-01。验证宿主为 DeepSeek Harness 0.4.0-rc.1。
+
 [WeKBGo-Harness 0.10.3 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.3) 面向 Windows x64，发布日期为 2026-12-30。完整桌面宿主验收使用 DeepSeek Harness 0.4.0-rc.1，另以 0.4.0-rc.2 的工具和审批模块验证模拟会话。
 
 [WeKBGo-Harness 0.10.2 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.2) 面向 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。发布日期为 2026-12-30。
 
 [WeKBGo-Harness 0.10.1 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.1) 面向 Windows x64，验证宿主为 DeepSeek Harness 0.4.0-rc.1。发布日期为 2026-12-30。
+
+## 0.10.4 发行验证记录
+
+| 文件名 | 字节数 | sha256 |
+| --- | ---: | --- |
+| wekbgo-harness-0.10.4.tgz | 51755113 | b1301c4b9cf58c588f52e537cd6cd15ea907e045e5d67c53b19bccbec80fbef5 |
+| wekbgo-harness-user-guide-0.10.4.html | 3214223 | 7cdcc4cb0b475f7baee2da3d9847d076b19988e99b7c0fb7805a646dd82146a2 |
+| wekbgo-harness-user-guide-0.10.4.pdf | 2530072 | 208d24b2d5074a0a1982210c527bb0c7d03250b211e752dabbe4ecd1d2b3381f |
+
+2027-01-01 使用合成资料和隔离配置验证。原生程序 SHA-256 为 `461548720efc58977bc0290988d8d5bb3fbfb9dd5d26e9a657ca198b91ec4267`。包内 315 个文件，已核对原生程序摘要、asInvoker 清单、模型、技能和许可。未访问个人知识库或在线模型。日志保存在本机 `build/verification-0.10.4/`。
+
+- **代码检查**　Node 24.22.3 的 102 项测试、2 项 Python 测试、插件相关 Go 短测和 vet 通过。
+- **界面与手册**　在隔离宿主安装、启用并核对版本。更新操作截图，离线 HTML 在 360、820、1280 像素宽度下无横向溢出，26 节目录和 45 张内嵌图片通过检查。A4 PDF 共 28 页，已检查渲染、页码和内容边界。抽查浅色和深色下的主按钮、辅助文字和五种状态，对比度均超过 4.5∶1。
+- **归档回归**　依次通过智能解析、图库与原页、351 条旧缓存记录切换、待处理图库与人工补写、浏览器复核、升级和完整 Web 流程。由 0.10.3 原地升级并在独立目录还原旧版备份，核对原件、配置、笔记、任务和检索。验证会话隔离、撤权、双窗口设置、跨库导入及窄屏操作。
+- **复测说明**　首次 Web 验收中，并发识别的第 4 页先于第 2 页到达。改为分批核对请求页码和次数。第二次在检索结果出现前匹配到旧列表的状态元素，改为等待包含路径、页码和命中片段的按钮。两处均只调整测试，使用同一归档包完成复验。详见 `archive-web.log`、`archive-web-retest.log` 和 `archive-web-final.log`。
 
 ## 0.10.3 发行验证记录
 

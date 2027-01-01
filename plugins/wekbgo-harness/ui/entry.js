@@ -45,9 +45,9 @@ window.__ModuleLoader__.load({
       ScanText: [["path",{"d":"M3 7V5a2 2 0 0 1 2-2h2"}],["path",{"d":"M17 3h2a2 2 0 0 1 2 2v2"}],["path",{"d":"M21 17v2a2 2 0 0 1-2 2h-2"}],["path",{"d":"M7 21H5a2 2 0 0 1-2-2v-2"}],["path",{"d":"M7 8h8"}],["path",{"d":"M7 12h10"}],["path",{"d":"M7 16h6"}]],
       Layers: [["path",{"d":"M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"}],["path",{"d":"M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"}],["path",{"d":"M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"}]],
     }
-    function icon(name, size = 16, filled = false) {
+    function icon(name, size = 18, filled = false) {
       return h('svg', { width: size, height: size, viewBox: '0 0 24 24', 'aria-hidden': true,
-        stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', fill: filled ? 'currentColor' : 'none' },
+        stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', fill: filled ? 'currentColor' : 'none' },
         icons[name].map(([tag, attrs], key) => h(tag, { ...attrs, key })))
     }
     const actionIcons = {
@@ -57,7 +57,8 @@ window.__ModuleLoader__.load({
       导入文件夹:'Folder', 新建笔记:'Plus', 查看任务:'ListChecks', 检索:'Search', 目录:'Folder',
     }
     const button = (label, onClick, disabled = false) => h('button', { type: 'button', onClick, disabled },
-      actionIcons[label] && icon(actionIcons[label],15), label)
+      actionIcons[label] && icon(actionIcons[label]), label)
+    const statusLabel = (label, state = label) => label && h('span', { className: 'wk-status', 'data-state': state }, label)
     const panelId = 'wekbgo-harness'
     const rootExample = 'D:\\WeKnowledge\\项目资料 或 ~/WeKnowledge'
     class ManagementError extends Error {
@@ -67,7 +68,7 @@ window.__ModuleLoader__.load({
       }
     }
     const tool = (name, label, onClick, disabled, pressed) => h('button', { type: 'button', className: 'wk-icon',
-      'aria-label': label, title: label, onClick, disabled, 'aria-pressed': pressed }, icon(name, 16, pressed && name === 'Star'))
+      'aria-label': label, title: label, onClick, disabled, 'aria-pressed': pressed }, icon(name, 18, pressed && name === 'Star'))
     const setting = (key, value) => ({ op: 'set', path: [key], value })
     const directoryName = root => root.split(/[\\/]/).filter(Boolean).pop() || root
     function catalog({ root, libraries = [], librariesInitialized }) {

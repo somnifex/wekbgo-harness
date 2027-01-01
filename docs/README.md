@@ -16,9 +16,10 @@
 | 导入原件 | [导入、取消与恢复任务](../plugins/wekbgo-harness/README.md#导入与任务) · [文档解析与 MinerU](../plugins/wekbgo-harness/README.md#文档解析) |
 | 检索资料 | [选择向量模型、重建与回退](../plugins/wekbgo-harness/README.md#向量检索) · [完全权限下的检索与审批](harness/user-guide.md#在对话中选择资料) · [会话工具](../plugins/wekbgo-harness/README.md#会话工具) |
 | 保护数据 | [备份与外部服务](../README.md#数据与隐私) · [模型来源](../plugins/wekbgo-harness/README.md#模型来源) |
-| 开发与发布 | [构建与测试](../CONTRIBUTING.md#插件开发) · [0.10.3 发行验证与摘要](harness/README.md#0103-发行验证记录) · [发布与回退](harness/release.md) |
+| 插件界面设计 | [设计规范、组件用法和验收清单](../design.md) |
+| 开发与发布 | [构建与测试](../CONTRIBUTING.md#插件开发) · [0.10.4 发行验证与摘要](harness/README.md#0104-发行验证记录) · [发布与回退](harness/release.md) |
 | 图片 | [分离与检索插图](harness/user-guide.md#分离与检索插图) · [查看图片与原页](harness/user-guide.md#查看图片与原页) · [只有插图位置时如何查看](harness/user-guide.md#只有插图位置时如何查看) |
-| 近期验证 | [0.10.2](harness/README.md#0102-发行验证记录) · [0.10.1](harness/README.md#0101-发行验证记录) · [0.10.0](harness/verification-0.10.0.md) · [0.9.0](harness/verification-0.9.0.md) |
+| 近期验证 | [0.10.3](harness/README.md#0103-发行验证记录) · [0.10.2](harness/README.md#0102-发行验证记录) · [0.10.1](harness/README.md#0101-发行验证记录) · [0.10.0](harness/verification-0.10.0.md) · [0.9.0](harness/verification-0.9.0.md) |
 | 历史验证 | [0.8.3](harness/verification-0.8.3.md) · [0.8.2](harness/verification-0.8.2.md) · [0.8.1](harness/verification-0.8.1.md) · [0.8.0](harness/verification-0.8.0.md) · [0.7.0](harness/verification-0.7.0.md) · [0.5.0](harness/verification-0.5.0.md) · [0.4.0](harness/verification-0.4.0.md) |
 | 早期验证与基准 | [0.3.0](harness/verification-0.3.0.md) · [0.2.2](harness/verification-0.2.2.md) · [0.2.0](harness/verification-0.2.0.md) · [0.1.0 测试与检索基准](harness/verification-0.1.0.md) · [原始耗时数据](harness/benchmark.csv) |
 

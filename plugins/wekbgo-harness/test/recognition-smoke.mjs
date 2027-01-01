@@ -351,7 +351,8 @@ export async function testRecognition(ctx, anchor, fixtures) {
     await upload('source.pdf'); await finish(); assert.equal(calls.length,0)
     await upload('scan.pdf'); await finish('skip','retained'); assert.equal(calls.length,0)
     await upload('mix.pdf'); await finish('remember',key ? 'done':'review')
-    assert.deepEqual(calls,[2,4])
+    // 同一文件的页图并发识别，按批次核对页码和次数，保留实际请求顺序供诊断。
+    assert.deepEqual([...calls].sort((a,b) => a-b), [2,4])
     let job = await call('status')
     assert.equal(job.report.indexedPages,key ? 4 : 3)
     if (!key) {
@@ -359,7 +360,7 @@ export async function testRecognition(ctx, anchor, fixtures) {
       job = await waitForTask(100)
       assert.equal(job.report.indexedPages,4)
       assert.equal(job.report.sources[4], 'VLM 纯文字转录')
-      assert.deepEqual(calls,[2,4,4])
+      assert.deepEqual(calls.slice(2), [4])
     }
     assert.match((await call('kb_read',{path:job.path,page:2})).content,/压力容器安全检查/)
     const hits=await call('kb_search',{query:'压力容器安全检查',mode:'hybrid'})
@@ -368,8 +369,9 @@ export async function testRecognition(ctx, anchor, fixtures) {
     assert.ok((await call('components')).granted)
     if (!key) {
       await upload('features.pdf'); await finish()
-      assert.deepEqual(calls,[2,4,4,2,4])
+      assert.deepEqual(calls.slice(3).sort((a,b) => a-b), [2,4])
       await upload('table.png'); await finish()
+      assert.deepEqual(calls.slice(5), [1])
       const service = ctx.get('settings')
       const ns = 'wekbgo-harness'
       const revision = service.describe().find(row => row.ns === ns).revision
@@ -380,7 +382,7 @@ export async function testRecognition(ctx, anchor, fixtures) {
       assert.notEqual(session,old)
       assert.equal((await call('components')).granted,false)
       await upload('formula.png'); await finish('skip','retained')
-      assert.deepEqual(calls,[2,4,4,2,4,1])
+      assert.equal(calls.length, 6)
     }
     console.log('DSH 智能解析通过，实际调用页面',calls)
   } finally { cleanup() }

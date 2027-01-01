@@ -8,15 +8,15 @@ WeKBGo-Harness 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-ha
 
 ## 版本与下载
 
-**[0.10.3 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.3)**　[下载 Windows x64 插件](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.3/wekbgo-harness-0.10.3.tgz) · [PDF 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.3/wekbgo-harness-user-guide-0.10.3.pdf) · [离线 HTML 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.3/wekbgo-harness-user-guide-0.10.3.html) · [SHA256SUMS](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.3/SHA256SUMS)
+**[0.10.4 正式版](https://github.com/somnifex/wekbgo-harness/releases/tag/v0.10.4)**　[下载 Windows x64 插件](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.4/wekbgo-harness-0.10.4.tgz) · [PDF 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.4/wekbgo-harness-user-guide-0.10.4.pdf) · [离线 HTML 手册](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.4/wekbgo-harness-user-guide-0.10.4.html) · [SHA256SUMS](https://github.com/somnifex/wekbgo-harness/releases/download/v0.10.4/SHA256SUMS)
 
-本版修复查看仅含坐标的插图时面板白屏的问题。在 DSH 禁止审批的会话中，需要外发的混合检索自动改查已选库的本地关键词索引。写入和模型外发仍需批准。
+本版更新知识库首页、任务中心、设置和阅读面板。可从首页直接新建知识库、导入资料，在窄窗口中切换分组、查看任务和核对原文。
 
-[版本变化](CHANGELOG.md#wekbgo-harness-01032026-12-30) · [正式版校验值](docs/harness/README.md#0103-发行验证记录) · [升级与回退](docs/harness/user-guide.md#如何升级和回退)
+[版本变化](CHANGELOG.md#wekbgo-harness-01042027-01-01) · [正式版校验值](docs/harness/README.md#0104-发行验证记录) · [升级与回退](docs/harness/user-guide.md#如何升级和回退)
 
 ## 功能
 
-- **多库管理**　从侧栏或设置页管理本地目录，支持收藏、置顶和最近访问排序。各库独立保存索引和任务记录，切换管理库不影响对话选库或后台任务。
+- **多库管理**　首页按“置顶”和“我的知识库”分组，卡片显示库名、描述和已获取的文档统计。可按名称、描述或目录搜索，按最近访问或名称排序。切换管理库不影响对话选库或后台任务。
 - **按对话选库**　默认不选，可单选或跨库查找。结果标注来源，写入时只操作指定的库。
 - **检索与阅读**　组合 SQLite 全文检索与向量检索，按目录或标签筛选，回到原文核对章节、页码和表格。
 - **导入与整理**　多选文件或递归导入文件夹，先保存整批原件和目录结构，再后台解析。进度可折叠并显示逐项阶段和失败原因，待复核文件可直达页图。支持失败重试、收件箱归档、重复笔记整理、链接修复和版本恢复。
@@ -34,7 +34,7 @@ WeKBGo-Harness 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-ha
 
 以下示例适用于 **Windows x64**，已在 DeepSeek Harness（DSH）`0.4.0-rc.1` 上验证。请先安装 DSH 桌面版。详细步骤见[图文用户手册](docs/harness/user-guide.md)，同版 HTML 和 PDF 可独立离线阅读。
 
-1. 从[发行版](#版本与下载)下载 `wekbgo-harness-0.10.3.tgz`，用同版 `SHA256SUMS` 核验，**无需解压**。
+1. 从[发行版](#版本与下载)下载 `wekbgo-harness-0.10.4.tgz`，用同版 `SHA256SUMS` 核验，**无需解压**。
 2. 按住 Shift 并右键单击压缩包，复制文件路径。
 3. 在 DSH 打开 **插件 → 添加插件**，粘贴路径，去掉首尾的双引号，点 **安装 → 立即启用**。
 

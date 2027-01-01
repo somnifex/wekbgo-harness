@@ -67,9 +67,12 @@ export async function webSmoke(server, dir, tarball) {
     }
     const guide = async (name, target = workspace.locator('.wk-content')) => {
       if (!process.env.WEKBGO_SCREENSHOTS) return
-      const hidden = await target.evaluate((el, root) => {
+      const hidden = await target.evaluate((el, { root, profile }) => {
         const mask = []
         for (const node of el.querySelectorAll('*')) {
+          if (!node.childElementCount && node.textContent === profile) {
+            mask.push([node, node.textContent]); node.textContent = '默认工作区'
+          }
           if (node instanceof HTMLInputElement && node.value.includes(root)) {
             mask.push([node, node.value, 'value'])
             node.value = node.value.replaceAll(root, '~/示例')
@@ -79,8 +82,8 @@ export async function webSmoke(server, dir, tarball) {
           }
         }
         el.__restore = () => mask.forEach(([node, text, key = 'textContent']) => node[key] = text)
-        return el.innerText.includes(root)
-      }, dir)
+        return el.innerText.includes(root) || el.innerText.includes(profile)
+      }, { root: dir, profile: basename(dir) })
       assert.equal(hidden, false)
       await target.screenshot({ animations: 'disabled', path: join(process.env.WEKBGO_SCREENSHOTS, 'guide-' + name + '.png') })
       await target.evaluate(el => { el.__restore(); delete el.__restore })
@@ -111,7 +114,7 @@ export async function webSmoke(server, dir, tarball) {
       await click('wekbgo-harness')
       await page.getByText('运行中',{exact:true}).first().waitFor({timeout:30000})
       await page.getByText('v'+pkg.version,{exact:true}).first().waitFor()
-      await capture('guide-enabled')
+      await guide('enabled', page.locator('body'))
       console.log('隔离宿主安装并启用',pkg.version)
       return
     }
@@ -355,6 +358,8 @@ export async function webSmoke(server, dir, tarball) {
         async function importSample(name) {
           const samplePath = join(dir, name)
           await copyFile(join(process.env.WEKBGO_SMART_FIXTURES, 'mix.pdf'), samplePath)
+          // 从任务页切回文档时要等目录加载结束，隐藏的文件输入框不会跟随按钮禁用。
+          await workspace.getByRole('button', { name: '导入文件', exact: true }).click({ trial: true })
           await workspace.getByLabel('选择导入文件', { exact: true }).setInputFiles(samplePath)
           if (name === '设备检查.pdf') await guide('preview', workspace.locator('.wk-preview'))
           await action('确认导入')
@@ -612,7 +617,7 @@ export async function webSmoke(server, dir, tarball) {
       await workspace.getByText('回收站为空').waitFor()
       await action('文档')
       await workspace.getByText('共 2 条').waitFor()
-      for (const width of [375, 820, 1280]) {
+      for (const width of [360, 375, 820, 1280]) {
         await page.setViewportSize({width, height:880})
         await page.waitForFunction(() => {
           const panel = document.querySelector('.wk-panel')
@@ -624,9 +629,10 @@ export async function webSmoke(server, dir, tarball) {
       }
       await workspace.getByRole('searchbox').fill('离心泵')
       await action('检索')
-      await workspace.locator('.kb-row span').first().waitFor()
+      const weeklyHit = workspace.getByRole('button', { name: /周检[.]md · 第 1 页 · .*离心泵/ })
+      await weeklyHit.waitFor()
       await guide('search')
-      await workspace.locator('.kb-row').filter({hasText:'周检.md'}).locator('span').first().click()
+      await weeklyHit.click()
       await workspace.locator('pre').filter({ hasText: '离心泵' }).waitFor()
       await guide('read')
       await action('返回')
@@ -668,8 +674,15 @@ export async function webSmoke(server, dir, tarball) {
       await dialog.getByText('WeKBGo-Harness v' + pkg.version, { exact: true }).waitFor()
       assert.equal(await dialog.getByRole('checkbox', { name: 'Windows 兼容模式', exact: true }).isChecked(), false)
       assert.equal(await dialog.locator('.wk-library').count(), 2)
+      const nav = dialog.locator('nav')
+      assert.ok(await nav.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '宽屏设置导航应完整展示')
       await capture('catalog')
       await guide('catalog', dialog)
+      await page.setViewportSize({ width: 360, height: 800 })
+      assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '窄屏设置弹窗不应横向溢出')
+      await nav.getByRole('button', { name: '重排', exact: true }).click()
+      await nav.getByRole('button', { name: '基本信息', exact: true }).click()
+      await page.setViewportSize({ width: 1280, height: 880 })
       assert.equal(await dialog.locator('[name=listPageSize]').inputValue(), '50')
       const previousInstance = await current(second)
       await dialog.locator('[name=listPageSize]').selectOption('30')
@@ -759,6 +772,8 @@ export async function webSmoke(server, dir, tarball) {
         await dialog.waitFor({ state: 'hidden' })
       }
       await click('新会话')
+      const composer = chatButton.locator('xpath=ancestor::*[.//*[normalize-space(text())="标准模式"]][1]')
+      await guide('composer', composer)
       await chatButton.click()
       const chooser = page.getByRole('dialog', { name: '选择知识库' })
       await chooser.getByRole('checkbox').first().waitFor()
@@ -785,14 +800,24 @@ export async function webSmoke(server, dir, tarball) {
         data: { op: 'selection', args: { sessionId } },
       })).json()).ids
       await page.locator('.wk-chat .wk-trigger').filter({ hasText: '2' }).first().waitFor()
+      await guide('chatready', composer)
       await openWorkspace()
       await page.emulateMedia({ colorScheme: 'dark' })
       await capture('libraries-dark')
       await page.emulateMedia({ colorScheme: 'light' })
-      for (const width of [820, 375, 1280]) {
+      for (const width of [820, 360, 375, 1280]) {
         await page.setViewportSize({ width, height: 880 })
         await capture('libraries-' + width)
         assert.ok(await workspace.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+        assert.ok(await workspace.getByLabel('排序', {exact:true}).evaluate(el => {
+          const original = el.getBoundingClientRect().width
+          const copy = el.cloneNode(true)
+          copy.style.position = 'absolute'
+          el.after(copy)
+          const intrinsic = copy.getBoundingClientRect().width
+          copy.remove()
+          return original >= intrinsic - 1
+        }), '搜索框不应挤压排序选项')
       }
       // 在原生程序收到解析结果之前检查原件落盘、同库浏览及跨库切换。
       const received = Promise.withResolvers()
